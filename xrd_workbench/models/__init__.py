@@ -2,7 +2,7 @@
 
 from .cell_phase import CellPhaseDocument
 from .analysis import MeasurementAnalysis, SessionPeak
-from .background import BackgroundAnchors
+from .background import BackgroundAnchors, FittedBackground
 from .correction import CorrectionRequest, RESULT_MODES, validate_result_mode
 from .crystal import (
     CifData,
@@ -88,6 +88,7 @@ __all__ = [
     "WORKSPACES",
     "CellPhaseDocument",
     "BackgroundAnchors",
+    "FittedBackground",
     "MeasurementAnalysis",
     "SessionPeak",
     "ComparisonAssembly",

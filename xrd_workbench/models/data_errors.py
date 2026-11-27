@@ -113,10 +113,10 @@ class XRDDataError(ValueError):
                 "Unit-cell parameters are missing from the CIF: "
                 + ", ".join(self.context.get("fields", ()))
             ),
-            "crystal_non_p1_without_symmetry": (
-                "The CIF declares a non-P1 space group but contains no explicit "
-                "symmetry operations. Calculating it as P1 would be incorrect."
-            ),
+            "crystal_symmetry_unsupported": "Unrecognised space-group setting: {space_group}.",
+            "crystal_symmetry_conflict": "Conflicting space-group declarations: {space_group}.",
+            "crystal_symmetry_metric": "The cell parameters are incompatible with the space-group setting: {space_group}.",
+            "crystal_symmetry_ambiguous": "Ambiguous space-group setting: {space_group}.",
             "crystal_d_000": "The interplanar spacing is undefined for (0 0 0).",
             "pole_d_positive": "The d limits must be positive.",
             "pole_d_order": "The lower d limit cannot exceed the upper limit.",
@@ -132,4 +132,7 @@ class XRDDataError(ValueError):
             issues = self.context.get("issues", ())
             detail = "; ".join(str(issue) for issue in issues)
             return f"Could not read a one-dimensional scan from XRDML: {detail}"
-        return messages.get(self.code, self.code)
+        message = messages.get(self.code, self.code)
+        if self.code.startswith("crystal_symmetry_"):
+            return message.format(space_group=self.context["space_group"])
+        return message

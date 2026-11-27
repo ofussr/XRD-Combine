@@ -70,7 +70,7 @@ _PRESETS_BY_KEY = {preset.key: preset for preset in PRESETS}
 
 @dataclass
 class RadiationSettings:
-    """One source of truth shared by every diffraction calculation."""
+    """One source of truth for diffraction calculations within one workspace."""
 
     profile_key: str = "cu_ka1"
     custom_lines: list[RadiationTuple] = field(

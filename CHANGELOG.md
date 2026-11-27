@@ -1,5 +1,29 @@
 # Changelog
 
+## 3.0.3
+
+Changes since 3.0.2:
+
+- Open, duplicate or close Viewer, Structures, Pole figures and RSM tabs from
+  the tab menu. Each tab has its own assignments, settings and radiation.
+  Viewer replacements affect only the current tab. Projects save the open tabs,
+  their order and the active tab; 3.0.2 project and tab files still open.
+- Refine peaks and a spline background together over the full scan. Preparing
+  a peak leaves the current background untouched. Failed or cancelled fits keep
+  the previous result. Background tools handle steps and selected regions.
+- Open cell indexing directly from the detected-peak table. Reworked
+  Boultif–Louër and Visser searches report candidates and line assignments.
+  Boultif–Louër also reports search coverage. Export a text report or add a
+  candidate to the project with its crystal system and centring carried
+  into the cell editor.
+- Save reference peaks to the user's data directory. Add or clear pending input
+  before saving so a new row cannot be silently lost.
+- Resolve CIF symmetry from an unambiguous space-group setting when explicit
+  operations are missing. Use unit-cell-gui 0.3.x for structure rendering;
+  both WBOIT modes are off by default.
+
+See [the 3.0.3 release notes](RELEASE_NOTES_3.0.3.md) for details.
+
 ## 3.0.2 — 2026-10-19
 
 Cell Phase editing:

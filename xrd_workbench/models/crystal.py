@@ -12,6 +12,7 @@ from typing import Sequence
 
 import numpy as np
 
+from .cif_symmetry import HM_TAGS, HALL_TAGS, cif_symmetry
 from .data_errors import XRDDataError
 
 
@@ -322,6 +323,7 @@ class CrystalStructure:
     atoms: list[CrystalAtom]
     space_group: str
     formula: str
+    symmetry_expressions: tuple[str, ...] = ()
 
     @classmethod
     def from_cif(cls, cif: CifData) -> "CrystalStructure":
@@ -342,39 +344,12 @@ class CrystalStructure:
         )
         direct = direct_basis(a, b, c, alpha, beta, gamma)
         reciprocal = np.linalg.inv(direct).T
-        space_group = (
-            cif.get(
-                "_space_group_name_h-m_alt",
-                "_symmetry_space_group_name_h-m",
-                default="not specified",
-            )
-            or "not specified"
+        space_group = next(
+            (text for tag in (*HM_TAGS, *HALL_TAGS)
+             if (text := cif.get(tag)) and text.strip().casefold() not in {".", "?", "not specified"}),
+            "not specified",
         )
-        expressions = cif.loop_column(
-            "_space_group_symop_operation_xyz",
-            "_symmetry_equiv_pos_as_xyz",
-        )
-        if not expressions:
-            group_key = space_group.strip("'\"").replace(" ", "").lower()
-            number = cif.get(
-                "_space_group_it_number",
-                "_symmetry_int_tables_number",
-                default="",
-            )
-            if group_key not in {"", "p1", "1", "notspecified"} or number not in {
-                None,
-                "",
-                "1",
-                "1.0",
-                ".",
-                "?",
-            }:
-                raise XRDDataError(
-                    "crystal_non_p1_without_symmetry",
-                    space_group=space_group,
-                )
-            expressions = ["x,y,z"]
-        symmetry = [parse_symmetry_operation(item, metric=direct.T @ direct) for item in expressions]
+        expressions, symmetry = cif_symmetry(cif, direct.T @ direct)
         atoms = expanded_atoms(cif, symmetry)
         formula = cif.get("_chemical_formula_sum", default="not specified") or "not specified"
         return cls(
@@ -391,6 +366,7 @@ class CrystalStructure:
             atoms,
             space_group,
             formula,
+            expressions,
         )
 
     def reciprocal_vector(self, hkl: Sequence[int]) -> np.ndarray:

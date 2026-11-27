@@ -912,6 +912,14 @@ class PyQtGraphViewerPlot(QWidget):
         self.scan_plot_item.addItem(item)
         return item
 
+    def add_scan_marker(self, x_value: float, colour: str) -> object:
+        """A vertical dotted marker, e.g. a background step position."""
+        line = pg.InfiniteLine(pos=float(x_value), angle=90,
+                               pen=pg.mkPen(colour, width=1.2, style=Qt.PenStyle.DotLine))
+        line.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self.scan_plot_item.addItem(line, ignoreBounds=True)
+        return line
+
     def add_peak_shade(self, x_values, background, top, colour: str) -> None:
         """Draw a saved fitted component faintly above its local background."""
 

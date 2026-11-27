@@ -133,6 +133,8 @@ class Candidate:
     n20: int | None
     q20: float | None
     zero_shift_deg: float
+    merit_lines: int | None = None   # N of M(N) and F(N); 20 for M20
+    centring: str = "P"              # lattice centring of ``cell`` (P, A, B, C, I, F, R)
     equivalent_ranks: tuple[int, ...] = ()
     diagnostics: dict = field(default_factory=dict, compare=False)
 

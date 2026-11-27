@@ -7,12 +7,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 import uuid
+import copy
 
 from .analysis import MeasurementAnalysis
 from .viewer import ViewerState
 from .pole_state import PolesState
 from .rsm_state import RSMState
 from .structures_state import StructuresState
+from .radiation import RadiationSettings
 
 
 VIEWER = "viewer"
@@ -43,30 +45,191 @@ class ProjectDocument:
 ProjectListener = Callable[[str, ProjectDocument | None, str | None], None]
 
 
+def workspace_state(kind):
+    return {VIEWER: ViewerState, STRUCTURES: StructuresState,
+            POLES: PolesState, RSM: RSMState}[kind]()
+
+
+@dataclass
+class WorkspaceInstance:
+    uid: str
+    kind: str
+    state: Any
+    assigned: set[str] = field(default_factory=set)
+    radiation: RadiationSettings = field(default_factory=RadiationSettings)
+    analysis: MeasurementAnalysis = field(default_factory=MeasurementAnalysis)
+    overrides: dict[str, ProjectDocument] = field(default_factory=dict)
+
+
+def copy_instance(instance, documents, *, uid=None):
+    """Copy accepted workspace data, sharing only project source payloads."""
+    memo = {}
+    for document in documents.values():
+        for value in (document, document.payload, getattr(document.payload, 'crystal', None),
+                      getattr(document.payload, 'diffraction', None)):
+            if value is not None:
+                memo[id(value)] = value
+    overrides = copy.deepcopy(instance.overrides)
+    for key, document in instance.overrides.items():
+        memo[id(document)] = overrides[key]
+        memo[id(document.payload)] = overrides[key].payload
+    result = WorkspaceInstance(uid or instance.uid, instance.kind,
+        copy.deepcopy(instance.state, memo), instance.assigned.copy(),
+        copy.deepcopy(instance.radiation), overrides=overrides)
+    for peak in instance.analysis.peaks:
+        result.analysis.put_peak(peak)
+    for source, background in instance.analysis.backgrounds:
+        result.analysis.set_background(source, background)
+    result.analysis.reserve_peak_numbers(instance.analysis.next_peak_number)
+    return result
+
+
+class WorkspaceContext:
+    """Project API scoped to one workspace; source documents remain shared."""
+
+    def __init__(self, project, uid):
+        object.__setattr__(self, 'project', project)
+        object.__setattr__(self, 'uid', uid)
+
+    @property
+    def instance(self):
+        return self.project.instances[self.uid]
+
+    @property
+    def documents(self):
+        return {**self.project.documents, **self.instance.overrides}
+
+    @property
+    def assignments(self):
+        return {kind: self.instance.assigned if kind == self.instance.kind else set()
+                for kind in WORKSPACES}
+
+    @property
+    def analysis(self):
+        return self.instance.analysis
+
+    def __getattr__(self, name):
+        if name in WORKSPACES:
+            return self.instance.state if name == self.instance.kind else getattr(self.project, name)
+        return getattr(self.project, name)
+
+    def __setattr__(self, name, value):
+        if name == self.instance.kind:
+            self.instance.state = value
+        else:
+            object.__setattr__(self, name, value)
+
+    def _target(self, workspace):
+        return self.uid if workspace == self.instance.kind else workspace
+
+    def _workspace_state(self, workspace):
+        return self.project._workspace_state(self._target(workspace))
+
+    def assign(self, uid, workspace, enabled=True, *, additive=False):
+        return self.project.assign(uid, self._target(workspace), enabled, additive=additive)
+
+    def is_assigned(self, uid, workspace):
+        return self.project.is_assigned(uid, self._target(workspace))
+
+    def can_assign(self, uid, workspace):
+        return self.project.can_assign(uid, self._target(workspace))
+
+    def assignment_error(self, uid, workspace):
+        return self.project.assignment_error(uid, self._target(workspace))
+
+    def assigned_documents(self, workspace, *, kind=None):
+        return self.project.assigned_documents(self._target(workspace), kind=kind)
+
+    def replace_scan(self, uid, scan):
+        return self.project.replace_working_scan(uid, self.uid, scan)
+
+
 class ProjectStore:
     """Store project objects once and track their workspace assignments."""
 
     def __init__(self) -> None:
-        self.analysis = MeasurementAnalysis()
-        self.viewer = ViewerState()
-        self.poles = PolesState()
-        self.rsm = RSMState()
-        self.structures = StructuresState()
+        self.instances = OrderedDict((kind, WorkspaceInstance(kind, kind, workspace_state(kind)))
+                                     for kind in WORKSPACES)
+        self.active_instance = VIEWER
         self.documents: OrderedDict[str, ProjectDocument] = OrderedDict()
-        self.assignments: dict[str, set[str]] = {
-            workspace: set() for workspace in WORKSPACES
-        }
         self._source_keys: dict[tuple[str, str, int], str] = {}
         self._listeners: list[ProjectListener] = []
 
     def _workspace_state(self, workspace: str):
-        return {VIEWER: self.viewer, POLES: self.poles, RSM: self.rsm,
-                STRUCTURES: self.structures}[workspace]
+        return self.instance(workspace).state
+
+    def instance(self, uid):
+        if uid in self.instances:
+            return self.instances[uid]
+        for item in self.instances.values():
+            if item.kind == uid:
+                return item
+        raise KeyError(f'Unknown workspace: {uid}')
+
+    def context(self, uid):
+        return WorkspaceContext(self, self.instance(uid).uid)
+
+    @property
+    def assignments(self):
+        return {uid: instance.assigned for uid, instance in self.instances.items()}
+
+    @property
+    def analysis(self):
+        return self.instance(VIEWER).analysis
+
+    viewer = property(lambda self: self.instance(VIEWER).state,
+                      lambda self, value: setattr(self.instance(VIEWER), 'state', value))
+    structures = property(lambda self: self.instance(STRUCTURES).state,
+                          lambda self, value: setattr(self.instance(STRUCTURES), 'state', value))
+    poles = property(lambda self: self.instance(POLES).state,
+                     lambda self, value: setattr(self.instance(POLES), 'state', value))
+    rsm = property(lambda self: self.instance(RSM).state,
+                   lambda self, value: setattr(self.instance(RSM), 'state', value))
+
+    def create_instance(self, source, *, duplicate=False):
+        if len(self.instances) >= 256:
+            raise ValueError('A project supports at most 256 workspace instances')
+        previous = self.instance(source)
+        uid = uuid.uuid4().hex
+        item = (copy_instance(previous, self.documents, uid=uid) if duplicate else
+                WorkspaceInstance(uid, previous.kind, workspace_state(previous.kind)))
+        entries = list(self.instances.items())
+        index = list(self.instances).index(previous.uid) + 1
+        entries.insert(index, (uid, item))
+        self.instances = OrderedDict(entries)
+        return item
+
+    def replace_working_scan(self, uid, workspace, scan):
+        from dataclasses import replace
+        item = self.instance(workspace)
+        if item.kind != VIEWER or uid not in item.assigned or self.documents[uid].kind != SCAN:
+            raise ValueError('The scan is not assigned to this Viewer')
+        document = replace(self.documents[uid], payload=scan, name=scan.name)
+        item.overrides[uid] = document
+        item.state.sync_document(document)
+        item.analysis.invalidate_measurement(uid)
+        self._emit('replaced', document, item.uid)
+        return document
+
+    def can_close_instance(self, uid):
+        item = self.instances[uid]
+        return sum(other.kind == item.kind for other in self.instances.values()) > 1
+
+    def close_instance(self, uid):
+        """Discard one workspace, retaining a creation entry point for each kind."""
+        if not self.can_close_instance(uid):
+            raise ValueError('The last workspace of each kind must remain open')
+        order = list(self.instances)
+        index = order.index(uid)
+        if self.active_instance == uid:
+            self.active_instance = order[index + 1] if index + 1 < len(order) else order[index - 1]
+        return self.instances.pop(uid)
 
     def _sync_assigned_states(self, document: ProjectDocument) -> None:
-        for workspace in WORKSPACES:
-            if self.is_assigned(document.uid, workspace):
-                self._workspace_state(workspace).sync_document(document)
+        for item in self.instances.values():
+            if document.uid in item.assigned:
+                item.overrides.pop(document.uid, None)
+                item.state.sync_document(document)
 
     def subscribe(self, listener: ProjectListener) -> None:
         if listener not in self._listeners:
@@ -95,6 +258,7 @@ class ProjectStore:
         }.get(workspace, set())
 
     def assignment_error(self, uid, workspace):
+        workspace = self.instance(workspace).kind
         document = self.documents[uid]
         if not self.compatible(document.kind, workspace):
             return ValueError(f"{document.kind} is not compatible with {workspace}")
@@ -237,8 +401,10 @@ class ProjectStore:
         document.source = Path(payload.source)
         document.payload = payload
         self._sync_assigned_states(document)
-        self.rsm.invalidate_phase(uid)
-        self.analysis.invalidate_phase(uid)
+        for item in self.instances.values():
+            if item.kind == RSM:
+                item.state.invalidate_phase(uid)
+            item.analysis.invalidate_phase(uid)
         self._emit("replaced", document)
         return document
 
@@ -250,12 +416,14 @@ class ProjectStore:
         *,
         additive: bool = False,
     ) -> None:
+        item = self.instance(workspace)
+        workspace_id, workspace = item.uid, item.kind
         document = self.documents[uid]
         if enabled:
             error = self.assignment_error(uid, workspace)
             if error is not None:
                 raise error
-        assigned = self.assignments[workspace]
+        assigned = item.assigned
         changed = False
         if enabled:
             exclusive_kinds: set[str] = set()
@@ -285,8 +453,8 @@ class ProjectStore:
                     other_rocking = other.kind == SCAN and angular_axis(other.payload.axis_name) == 'omega'
                     if rocking != other_rocking:
                         assigned.remove(other_uid)
-                        self.rsm.remove(other_uid)
-                        self._emit('unassigned', other, workspace)
+                        item.state.remove(other_uid)
+                        self._emit('unassigned', other, workspace_id)
             for other_uid in tuple(assigned):
                 other = self.documents.get(other_uid)
                 if (
@@ -295,23 +463,24 @@ class ProjectStore:
                     and other.kind in exclusive_kinds
                 ):
                     assigned.remove(other_uid)
-                    self._workspace_state(workspace).remove(other_uid)
-                    self._emit("unassigned", other, workspace)
+                    item.state.remove(other_uid)
+                    self._emit("unassigned", other, workspace_id)
             if uid not in assigned:
                 assigned.add(uid)
-                self._workspace_state(workspace).sync_document(document)
+                item.state.sync_document(document)
                 changed = True
         elif uid in assigned:
             assigned.remove(uid)
-            self._workspace_state(workspace).remove(uid)
+            item.state.remove(uid)
+            item.overrides.pop(uid, None)
             if workspace == VIEWER and document.kind == SCAN:
-                self.analysis.invalidate_measurement(uid)
+                item.analysis.invalidate_measurement(uid)
             changed = True
         if changed:
-            self._emit("assigned" if enabled else "unassigned", document, workspace)
+            self._emit("assigned" if enabled else "unassigned", document, workspace_id)
 
     def is_assigned(self, uid: str, workspace: str) -> bool:
-        return uid in self.assignments.get(workspace, set())
+        return uid in self.instance(workspace).assigned
 
     def assigned_documents(
         self,
@@ -319,9 +488,10 @@ class ProjectStore:
         *,
         kind: str | None = None,
     ) -> list[ProjectDocument]:
-        assigned = self.assignments.get(workspace, set())
+        item = self.instance(workspace)
+        assigned = item.assigned
         return [
-            document
+            item.overrides.get(uid, document)
             for uid, document in self.documents.items()
             if uid in assigned and (kind is None or document.kind == kind)
         ]
@@ -335,7 +505,8 @@ class ProjectStore:
         document.name = scan.name
         document.source = Path(scan.source)
         self._sync_assigned_states(document)
-        self.analysis.invalidate_measurement(uid)
+        for item in self.instances.values():
+            item.analysis.invalidate_measurement(uid)
         self._emit("replaced", document)
         return document
 
@@ -349,8 +520,11 @@ class ProjectStore:
         document.name = cleaned
         if document.kind == SCAN:
             document.payload.name = cleaned
-        if self.is_assigned(uid, VIEWER):
-            self.viewer.sync_document(document)
+        for item in self.instances.values():
+            if item.kind == VIEWER and uid in item.assigned:
+                current = item.overrides.get(uid, document)
+                current.name = cleaned
+                item.state.sync_document(current)
         self._emit("renamed", document)
         return document
 
@@ -361,10 +535,12 @@ class ProjectStore:
         for child in self.documents.values():
             if child.parent_uid == uid:
                 child.parent_uid = None
-        for workspace in WORKSPACES:
-            self._workspace_state(workspace).remove(uid)
-        self.rsm.invalidate_phase(uid, removed=True)
-        self.analysis.invalidate_document(uid)
+        for item in self.instances.values():
+            item.state.remove(uid)
+            item.overrides.pop(uid, None)
+            if item.kind == RSM:
+                item.state.invalidate_phase(uid, removed=True)
+            item.analysis.invalidate_document(uid)
         for workspace, assigned in self.assignments.items():
             if uid in assigned:
                 assigned.remove(uid)

@@ -1,0 +1,24 @@
+{
+  "source": "synthetic; no measured diffractogram",
+  "reference_application_version": "3.0.3a7",
+  "true_cell": [
+    4.435960459530326,
+    4.431574042475252,
+    3.2,
+    90.0,
+    90.0,
+    90.0
+  ],
+  "wavelength_angstrom": 1.5405929,
+  "line_count": 20,
+  "search_settings": {
+    "systems": [
+      "orthorhombic"
+    ],
+    "min_cell_length": 3.0,
+    "max_cell_length": 4.5,
+    "max_cell_volume": 100.0,
+    "max_domains_per_system": 100000,
+    "max_spurious_search_lines": 0
+  }
+}

@@ -1,5 +1,7 @@
 """Qt commands for portable project and workspace files."""
 from pathlib import Path
+import hashlib
+import json
 
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QAction, QKeySequence
@@ -8,6 +10,8 @@ from PySide6.QtWidgets import QFileDialog, QMessageBox
 from ..atom_styles import apply_session_colours, palette, custom_colours
 from ..localization import get_language, set_language, localised, tr
 from ..models.project import VIEWER
+from ..models.radiation import RadiationSettings
+from ..io.session_codec import encode
 from ..services.sessions import (PROJECT_EXTENSION, TAB_EXTENSION, SessionFormatError,
     SessionCancelled, write_session, load_session, merge_tab, read_manifest)
 from .plot_renderer import pyqtgraph_available
@@ -16,6 +20,32 @@ from .import_messages import import_error_text
 
 
 class SessionActions:
+    def _workspace_results_signature(self, uid):
+        """Fingerprint only results that would disappear with this workspace.
+
+        Sources remain in Project data; presentation changes alone do not
+        require a destructive-close prompt. Keep checkpoints outside session
+        files and mark them only after successful saves or loads.
+        """
+        item = self.project.instance(uid)
+        transforms = {}
+        if item.kind == VIEWER:
+            for key, plot in item.state.items.items():
+                values = (plot.x_shift, plot.x_scale, plot.y_shift, plot.y_factor, plot.shift_omega)
+                if values != (0., 1., 0., 1., True):
+                    transforms[key] = values
+        working = {key: (doc.payload.name, doc.payload.axis_name,
+                        doc.payload.metadata.get('processing_steps', []))
+                   for key, doc in item.overrides.items()}
+        if not (item.analysis.peaks or item.analysis.backgrounds or working or transforms):
+            return None
+        data = encode((item.analysis.peaks, item.analysis.backgrounds, working, transforms))
+        return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+    def _remember_workspace_results(self, uids):
+        for uid in uids:
+            self._saved_workspace_results[uid] = self._workspace_results_signature(uid)
+
     def add_session_actions(self, menu):
         for action in getattr(self, 'session_actions', {}).values():
             action.setShortcut(QKeySequence())
@@ -39,16 +69,33 @@ class SessionActions:
     def reset_tab(self):
         from ..services.workspace_reset import default_workspace
         workspace = self.current_workspace()
-        old_state = self.project._workspace_state(workspace)
+        instance = self.project.instance(workspace)
+        kind = instance.kind
+        context = self.project.context(workspace)
+        old_state, old_radiation = instance.state, instance.radiation
         old_page = self.pages[workspace]
-        state = default_workspace(self.project, workspace)
-        setattr(self.project, workspace, state)
+        state = default_workspace(context, kind)
+        instance.state, instance.radiation = state, RadiationSettings()
         try:
             page = self._make_workspace_page(workspace)
         except Exception:
-            setattr(self.project, workspace, old_state)
+            instance.state, instance.radiation = old_state, old_radiation
             raise
-        if workspace == VIEWER:
+        index = self.sections.indexOf(old_page)
+        blocked = self.sections.blockSignals(True)
+        self.sections.removeTab(index)
+        self.pages[workspace] = page
+        self.sections.insertTab(index, page, tr(page.title_key))
+        self.sections.tabBar().setTabData(index, workspace)
+        self.sections.setCurrentIndex(index)
+        self.sections.blockSignals(blocked)
+        self._retire_workspace_page(old_page, kind)
+        self._update_workspace_titles()
+        self._workspace_changed(index)
+        return True
+
+    def _retire_workspace_page(self, old_page, kind):
+        if kind == VIEWER:
             old_page.close_indexing()
             old_page.close_phase_calculations()
             old_page.analysis.unsubscribe(old_page._analysis_listener)
@@ -60,21 +107,19 @@ class SessionActions:
         # Stop page-owned delayed work before hiding the replaced widget.
         for timer in old_page.findChildren(QTimer):
             timer.stop()
-        index = self.sections.indexOf(old_page)
-        blocked = self.sections.blockSignals(True)
-        self.sections.removeTab(index)
-        self.pages[workspace] = page
-        self.sections.insertTab(index, page, tr(page.title_key))
-        self.sections.setCurrentIndex(index)
-        self.sections.blockSignals(blocked)
-        page.radiation_selector.radiation_changed.connect(
-            lambda source=workspace: self._sync_radiation_pages(source))
         old_page.hide()
-        if workspace == VIEWER and old_page._phase_thread_pool.activeThreadCount():
+        # Keep retired workers owned by the window until deferred disposal.
+        # Otherwise closing the window before the poll timer fires can leave
+        # an orphan top-level page receiving later palette/style events.
+        old_page.setParent(self)
+        def busy():
+            return (old_page._phase_thread_pool.activeThreadCount()
+                    + old_page._analysis_thread_pool.activeThreadCount())
+        if kind == VIEWER and busy():
             # Deleting QThreadPool waits for its workers. Retire asynchronously.
             timer = QTimer(self)
             def retire():
-                if old_page._phase_thread_pool.activeThreadCount() == 0:
+                if busy() == 0:
                     timer.stop()
                     old_page.deleteLater()
                     timer.deleteLater()
@@ -82,8 +127,6 @@ class SessionActions:
             timer.start(50)
         else:
             old_page.deleteLater()
-        self.project_panel.refresh()
-        return True
 
     def _session_filter(self, tab=False):
         return ('XRD Combine tab (*' + TAB_EXTENSION + ')' if tab else
@@ -93,7 +136,7 @@ class SessionActions:
         normal = self.normalGeometry() if self.isMaximized() else self.geometry()
         return {'language': get_language(), 'theme': self.theme_controller.mode,
             'renderer': self.plot_renderer_controller.mode, 'atom_palette': palette(),
-            'atom_colours': custom_colours(), 'workspace': self.current_workspace(),
+            'atom_colours': custom_colours(), 'workspace': self.project.instance(self.current_workspace()).kind,
             'window_size': [normal.width(), normal.height()], 'maximized': self.isMaximized(),
             'drawer_visible': self._drawer_visible,
             'panel_width': max(220, min(900, self._project_panel_width)),
@@ -111,7 +154,7 @@ class SessionActions:
     def _save_session(self, path, *, tab):
         if path is None:
             path, _ = QFileDialog.getSaveFileName(self, tr('session.save_tab' if tab else 'session.save_project'),
-                self.current_workspace() + TAB_EXTENSION if tab else str(self._project_path or 'project' + PROJECT_EXTENSION),
+                self.sections.tabText(self.sections.currentIndex()) + TAB_EXTENSION if tab else str(self._project_path or 'project' + PROJECT_EXTENSION),
                 self._session_filter(tab))
         if not path:
             return False
@@ -127,6 +170,7 @@ class SessionActions:
             return False
         if not tab:
             self._project_path = path.resolve()
+        self._remember_workspace_results([self.current_workspace()] if tab else self.project.instances)
         self.statusBar().showMessage(tr('session.saved', path=str(path)), 8000)
         return True
 
@@ -151,8 +195,12 @@ class SessionActions:
                     'Выберите файл отдельной вкладки.' if tab else 'Выберите файл всего проекта.'))
             loaded = load_session(path, self.file_service, resolver=resolver or self._resolve_session_source)
             if tab:
-                loaded = merge_tab(self.project, loaded)
+                target = self._target_workspace(loaded.scope)
+                loaded = merge_tab(self.project, loaded, target=target)
             self._install_session(loaded)
+            if not tab:
+                self._saved_workspace_results.clear()
+            self._remember_workspace_results([target] if tab else self.project.instances)
         except SessionCancelled:
             return False
         except (OSError, ValueError, TypeError) as error:
@@ -205,7 +253,6 @@ class SessionActions:
             'project_panel', 'project_rail', 'expand_button', 'add_button', 'project_splitter', '_project_panel_width')
         previous = {name: getattr(self, name) for name in names}
         appearance = self._application_state()
-        previous_workspace = self.current_workspace()
         old_central = self.centralWidget()
         new_central = None
         self.setUpdatesEnabled(False)
@@ -228,14 +275,9 @@ class SessionActions:
             raise
         finally:
             self.setUpdatesEnabled(True)
-        old_viewer = previous['pages'][VIEWER]
-        old_viewer.close_indexing()
-        old_viewer.close_phase_calculations()
-        for dialog in tuple(old_viewer._peak_table_dialogs.values()):
-            dialog.close()
-        substrate = getattr(old_viewer, '_substrate_dialog', None)
-        if substrate is not None:
-            substrate.close()
+        previous['sections'].blockSignals(True)
+        for uid, page in previous['pages'].items():
+            self._retire_workspace_page(page, previous['project'].instance(uid).kind)
         previous['project'].unsubscribe(self._project_event)
         previous['project'].unsubscribe(previous['project_panel']._store_event)
         previous['structure_preparation'].close()
@@ -245,8 +287,9 @@ class SessionActions:
         old_central.deleteLater()
         self.project.subscribe(self._project_event)
         application = loaded.application
-        workspace = application.get('workspace', loaded.scope if loaded.scope in self.WORKSPACES else previous_workspace)
-        self.sections.setCurrentIndex(self.WORKSPACES.index(workspace))
+        self._last_workspaces = {}
+        self._activate_workspace(self.project.active_instance)
+        self._workspace_changed(self.sections.currentIndex())
         self._drawer_visible = application.get('drawer_visible', self._drawer_visible)
         self.project_panel.setVisible(self._drawer_visible)
         self.project_rail.setVisible(not self._drawer_visible)

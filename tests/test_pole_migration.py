@@ -295,7 +295,7 @@ if PYSIDE_AVAILABLE:
 
 @unittest.skipUnless(PYSIDE_AVAILABLE, 'PySide6 QtWidgets runtime is unavailable')
 class PoleQtIntegrationTests(unittest.TestCase):
-    def test_native_controls_bind_phase_rotations_and_shared_radiation(self):
+    def test_native_controls_bind_phase_rotations_and_independent_radiation(self):
         from xrd_workbench.ui_qt.main_window import MainWindow
         from xrd_workbench.models.project import VIEWER, STRUCTURES
         from PySide6.QtWidgets import QLineEdit
@@ -315,11 +315,11 @@ class PoleQtIntegrationTests(unittest.TestCase):
             np.testing.assert_allclose(calc.user_rotation, euler_matrix(27., 0., 0.), atol=1e-12)
             calc.joint_rotation_check.click()
             self.assertTrue(calc.overlay_layer.coupled_to_primary)
-            window.radiation_settings.select_custom([('custom', .8, 1.)])
+            pole_page.radiation_settings.select_custom([('custom', .8, 1.)])
             pole_page.radiation_selector.radiation_changed.emit()
             app.processEvents()
-            self.assertEqual(window.pages[VIEWER].radiation_selector.combo.currentData(), 'other')
-            self.assertEqual(window.pages[STRUCTURES].radiation_selector.combo.currentData(), 'other')
+            self.assertEqual(window.pages[VIEWER].radiation_selector.combo.currentData(), 'cu_ka1')
+            self.assertEqual(window.pages[STRUCTURES].radiation_selector.combo.currentData(), 'cu_ka1')
             self.assertAlmostEqual(calc.get_wavelength(), .8)
             store.assign(a.uid, POLES, False)
             self.assertIs(calc.cif_document, b.payload)

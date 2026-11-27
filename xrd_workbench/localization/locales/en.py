@@ -26,6 +26,8 @@ STRINGS: dict[str, str] = {
     "qt.theme_dark": "Dark",
     "qt.theme_save_error": "Could not save the colour scheme setting.",
     "qt.reference_edit_note": "Double-click a name or angle to edit it. Changes are stored only when you click Save.",
+    "qt.reference_clear_fields": "Clear fields",
+    "qt.reference_unadded_draft": "Add the new reference peak or clear the fields before saving.",
     "qt.reference_invalid": "Row {row}: enter a name and a finite numeric 2θ value.",
     "qt.reference_duplicate": "Row {row}: the name “{name}” already exists. Use a different name or edit the existing entry.",
     "text.view_along_h_k_l_normal": "View along (h k l) normal",
@@ -459,6 +461,16 @@ STRINGS: dict[str, str] = {
     "qt.correction_saved": "Shifted data saved as {name}.",
     "qt.correction_peak_aligned": "Peak centre {centre}° aligned to {target}°; X shift {shift}°.",
     "qt.radiation_other": "Other…",
+    "workspace.new": "Open new",
+    "workspace.duplicate": "Duplicate",
+    "workspace.close": "Close",
+    "workspace.close_last": "Keep at least one tab of each type open.",
+    "workspace.close_unsaved": "Close {title}? Unsaved processing and analysis in this tab will be lost. Sources remain in Project data.",
+    "qt.debug_transparency": "3D transparency",
+    "qt.debug_oit_rotate": "Weighted Blended OIT when rotating",
+    "qt.debug_oit_always": "Weighted Blended OIT always",
+    "qt.debug_oit_note": "Applies to all 3D views in colour mode. Always takes priority. Settings are remembered between application launches.",
+    "workspace.limit": "A project can contain at most 256 tabs.",
 }
 
 __all__ = ["STRINGS"]

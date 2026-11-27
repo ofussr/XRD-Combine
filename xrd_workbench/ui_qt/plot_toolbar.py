@@ -6,6 +6,7 @@ import matplotlib as mpl
 from matplotlib.backends.backend_qtagg import NavigationToolbar2QT
 from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import QFileDialog, QMessageBox
+from shiboken6 import isValid
 
 from ..localization import tr
 
@@ -20,7 +21,7 @@ class PlotToolbar(NavigationToolbar2QT):
         if event.type() in (QEvent.Type.PaletteChange, QEvent.Type.StyleChange):
             actions = getattr(self, '_actions', {})
             for _text, _tooltip, image, callback in self.toolitems:
-                if image and callback in actions:
+                if image and callback in actions and isValid(actions[callback]):
                     actions[callback].setIcon(self._icon(image + '.png'))
 
     def save_figure(self, *args):

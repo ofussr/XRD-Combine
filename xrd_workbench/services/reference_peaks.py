@@ -12,9 +12,16 @@ from typing import Mapping
 
 
 def reference_peak_path() -> Path:
-    """Use the same editable database in both interfaces and frozen builds."""
+    """Locate the legacy/bundled database, used only as a read-only fallback.
+
+    The Qt interface supplies its own per-user write destination. Keep this
+    resource lookup independent of Qt, including PyInstaller's resource root.
+    """
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent / "pivo.json"
+        adjacent = Path(sys.executable).parent / "pivo.json"
+        if adjacent.is_file():
+            return adjacent
+        return Path(getattr(sys, "_MEIPASS", adjacent.parent)) / "pivo.json"
     return Path(__file__).resolve().parents[1] / "pivo.json"
 
 
@@ -41,13 +48,22 @@ def validate_reference_peaks(rows) -> dict[str, float]:
     return result
 
 
-def read_reference_peaks(path: str | Path) -> dict[str, float]:
+def read_reference_peaks(
+    path: str | Path, *, fallback_path: str | Path | None = None,
+) -> dict[str, float]:
+    """Read the user's database, falling back only when that file is absent.
+
+    An empty or damaged existing database must not silently resurrect the
+    bundled entries. The fallback is copied into user storage on first save.
+    """
     try:
         with Path(path).open("r", encoding="utf-8") as stream:
             data = json.load(stream)
         if not isinstance(data, dict):
             return {}
         return validate_reference_peaks(data.items())
+    except FileNotFoundError:
+        return read_reference_peaks(fallback_path) if fallback_path is not None else {}
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         return {}
 
@@ -58,6 +74,7 @@ def write_reference_peaks(
 ) -> None:
     normalized = validate_reference_peaks(data.items())
     destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
     # Keep the former file intact if writing or replacing fails.
     temporary = None
     try:

@@ -4,7 +4,7 @@
 
 <h1 align="center">XRD Combine</h1>
 
-Current release: **3.0.2**.
+Current version: **3.0.3**.
 
 XRD Combine is a desktop application for viewing, comparing, correcting, and
 interpreting X-ray diffraction data. It brings measured scans, crystal
@@ -53,6 +53,11 @@ Quoted or multiline CIF values retain their literal meaning, including text
 that resembles a CIF command. Independent coincident atom components retain
 their individual occupancies and isotropic displacement parameters. Symmetry
 operations must preserve the lattice and agree with the cell metric.
+An explicit operation list takes precedence. Without one, XRD Combine uses a
+Hall or Hermann–Mauguin symbol or an International Tables number and any
+stated setting, provided they identify a single set of operations compatible
+with the cell. Ambiguous or conflicting declarations are reported. When
+there is no symmetry declaration, the legacy P1 fallback still applies.
 
 If a source changes during import, the import is rejected before new objects
 are added to the project. Retry after the source finishes updating. XRDML files
@@ -63,10 +68,28 @@ new output has been written successfully.
 ## Main workspace
 
 Files are opened in the **Project data** panel and can then be assigned to the
-appropriate page with their checkboxes. The workspace is divided into four
-main pages. The panel width and all three table-column widths can be adjusted
+appropriate tab instance with their checkboxes. There are four workspace types:
+Viewer, Structures, Pole figures and RSM. The panel width and all three table-column widths can be adjusted
 with the mouse and are preserved between sessions. Multiple measurements read
 from one source file are collected under an expandable source-file node.
+
+Right-click a tab heading and choose **Open new** for an empty tab of the same
+type, or **Duplicate** for an independent copy of its accepted data, analysis,
+settings, orientation, navigation and active subtab. The menu targets the
+heading clicked, including an inactive tab. Numbered headings distinguish
+instances; drag headings to change their order.
+
+**Close** removes the clicked instance and keeps its sources in Project data.
+Unsaved processing or analysis requires confirmation; cancelling keeps the tab
+open. At least one tab of each type remains available. Closing an active tab
+selects its neighbour on the right, or on the left when it was the last tab.
+
+Each instance has its own radiation profile and source assignments. Project data
+shows assignments for the active instance. Viewer processing in **Replace** mode
+changes only that instance's working measurement and clears its dependent
+analysis. Other Viewers and the project source retain their data. **Add** creates
+a separate project document assigned to the current Viewer. Hiding a curve keeps
+its analysis; unassigning it clears its local analysis and working replacement.
 
 ### Viewer
 
@@ -88,15 +111,15 @@ another measurement preserves the current selection.
 - align data using selected peaks or stored reference reflections;
 - search a selected interval for up to six distinguishable Voigt peaks,
   preview the profiles, and confirm individual components;
-- use **Draw peak** to specify a peak's center, height, and full width at half
-  maximum (FWHM), then accept it without automatic fitting;
-- use **Do Fit** to refine accepted and manually drawn peaks against the
-  measurement;
-- calculate a background for each measurement and coordinate axis, set
-  anchor spacing in source-axis units, and exclude anchors by selecting an
-  interval;
-- inspect peak positions, heights, FWHM, and integrated profile areas in a
-  separate peak table for each measurement;
+- use **Draw peak** to add a component by its center, height, and full width
+  at half maximum (FWHM) and the background level beneath it — also under an
+  existing peak; **Redraw selected…** in the peak table redraws an existing one;
+- use **Do Fit** to refine every accepted peak together with the background;
+- calculate a background for each measurement and coordinate axis, review
+  automatically found background steps, straighten the background across a
+  region, or leave a region (e.g. a saturated substrate peak) out of the fit;
+- inspect peak positions, heights, FWHM, and integrated profile areas with
+  their standard errors in a separate peak table for each measurement;
 - assign hkl indices using loaded CIF or Cell Phase structures, and control
   the shaded profile of each peak with its **Fill** checkbox;
 - match existing peaks with expected Kα2 or Kβ positions and review the
@@ -172,12 +195,50 @@ plots. Oriented scan coordinates remain in degrees; d-spacing display is
 available for the powder 2θ mode.
 
 Peak search limits candidate centers to the selected interval while fitting
-their tails against neighbouring measured points. Confirming a detected group
-jointly refines nearby overlapping components and can adjust the background
-locally; distant accepted groups retain their parameters. **Do Fit** refines
-the accepted groups without detecting new peaks. Background estimation aims
-to retain broad scattering bands while separating narrower peaks, and local
-fit corrections fade into the existing background outside each group.
+their tails against neighbouring measured points. A confirmed or drawn peak is
+added as a *prepared* component: its table row is grey, its outline dashed, and
+the shared background is not changed. A drawn peak's height is measured from
+the drawn background level, minus any accepted peaks already present there;
+the level itself is kept as a soft hint for the fit.
+
+**Do Fit** refines all peaks of the measurement axis together with a smooth
+spline background, over the whole scan and starting from the original data.
+Near each peak the background is not allowed to bend more sharply than about
+four peak widths, so a broad feature that you have declared a peak is not
+absorbed back into the background. Raw integer counts use Poisson weights;
+other data use a noise law estimated from the scan, so negative points are
+handled. Unaccepted reflections elsewhere lose influence automatically. The
+result is accepted only when the refinement converges; otherwise the previous
+results remain and a message explains why. Repeating Do Fit on unchanged data
+gives the same result within a small fraction of each error.
+
+Refinements run in the background. While one runs, **Refining: …** and
+**Cancel** appear beside the status line, and the controls that change this
+measurement's peaks or background are locked; plotting, zooming and other
+measurements remain available. The result is applied only if the peaks and
+background it was based on are unchanged; fill and hkl edits are kept.
+
+Each peak is symmetric unless the data clearly need an asymmetric (split)
+profile, with different low- and high-angle widths. The **Asymmetry** column
+shows the left/right width ratio; unchecking it keeps that peak symmetric. An
+asymmetric peak and two unresolved neighbours can look alike, so check flagged
+peaks.
+
+**Find background** first looks for sharp steps: filter absorption edges in the
+white-radiation tail of strong reflections (Ni for Cu, Fe for Co, Zr for Mo,
+V for Cr, Mn for Fe), attenuator or detector range changes. Found steps are
+listed with checkboxes; unchecked ones are remembered and not suggested again,
+and a step can be added by its approximate position. **Background steps…**
+reopens the list.
+
+**Background change scale** is the narrowest bend the background may form away
+from peaks, in source-axis units (degrees for 2θ; presets 1, 2, 3, 5, 8; new
+measurements use 3°). A larger scale keeps the background away from weak peaks
+that are not in the table; a smaller one suits a broad drawn peak on a steeply
+changing background. Changing it refits the background.
+**Straighten background in region…** bridges the background straight across an
+interval whose points still refine the peaks; **Ignore region in fit…** removes
+an interval altogether. See FITTING_SPEC.md for the full behaviour.
 
 Accepted peaks, backgrounds, spectral classifications, and hkl assignments
 belong to the project model for the current session. Hiding a graph with the
@@ -187,9 +248,10 @@ though the measurement itself remains in the project. This applies both to
 the project's Viewer checkbox and to Viewer's Remove/Clear actions; assigning
 the measurement again starts with no accepted peaks or background. Replacing
 or deleting measurement data also clears its analysis. Deleting a phase or
-editing its cell clears only hkl assignments linked to that phase. Project and Viewer-tab files preserve these accepted results. Symmetric Voigt profiles
-and the chosen background can leave visible residuals for asymmetric or missing
-features.
+editing its cell clears only hkl assignments linked to that phase. Project and Viewer-tab files preserve these accepted results. A broad peak lying on a
+background that itself changes on a comparable scale (a steep low-angle rise)
+cannot be separated from it by the data alone; the fit then reports a large
+area error rather than a confident value.
 
 Viewer presentation settings also belong to the project: dataset order, active
 source axes, visibility, colours, correction previews, selected dataset,
@@ -204,17 +266,37 @@ defaults while preserving its colour and visibility. Save a project or Viewer-ta
 for Cu. These actions classify existing table entries without adding peaks
 or running a new fit. Custom radiation is not classified automatically.
 
-**Experimental cell indexing** is hidden by default. Enable **Toggle
-indexation** under **About > Debug**, then open **Detected peaks… > Index
-cell…**. Choose Visser or Boultif–Louër, review the primary peaks and search
-constraints, run the calculation in the background, and inspect candidate
-cells and residuals. A selected candidate opens the existing Cell Phase editor;
-accepted hkl assignments return to the peak table. The choice is remembered,
-and disabling it closes indexing windows and hides the command.
+**Cell indexing** opens from **Detected peaks… > Index cell…** (enabled when
+the measurement has primary peaks and no fit is running). **Peaks and settings**
+contains the search parameters, input peaks and method notes. **Candidates**
+uses the window for the candidate and reflection tables; drag their divider
+to change their relative heights. Choose Visser or
+Boultif–Louër, review the primary peaks, their tolerances (optionally 3σ of the
+Do Fit centre errors, at least 0.01°), the wavelength (Kα1 or the weighted Kα
+mean when the radiation has Kα2) and the search limits, run the calculation in
+the background with progress shown, and inspect candidate cells, M(N)/F(N) and
+residuals. **Add cell to project…** opens the Cell Phase editor with a
+starting group compatible with the candidate's cell and centring. You can
+choose a different group in the editor. Accepting the unchanged cell brings
+its hkl assignments back to the peak table. **Save report…** keeps a text record of the run, including its
+search settings, coverage, candidates and the lines of the selected cell.
 
-These implementations use bounded searches and do not guarantee finding the
-correct or unique lattice. Apply corrections to the measurement and refit
-peaks before indexing; visual plot transforms are excluded. See
+Boultif–Louër (implemented from Boultif & Louër 1991 and 2004) searches every
+cell within the limits, optionally with an a-priori zero-shift estimate and zero
+refinement. After a run it states what was covered: the planned volume range
+completed, a stop after the first credible solution (the default; **Scan every
+volume shell** continues), or a stop at the domain budget with the volume
+reached. A search that is not complete does not exclude cells it did not reach.
+Visser
+(implemented from Visser 1969) combines the best zones of the pattern into
+lattices and determines the Bravais type; it is not exhaustive and needs
+accurate first lines. Their deviations from the papers are described in
+INDEXING.md. Positions alone cannot separate cells that predict the same lines,
+so review the alternatives. Indexing receives the positions and heights shown in
+the peak table, including an unapplied correction preview from Processing; the
+d-spacing display mode is not applied. A line above the peak table and in the
+indexing window states whether a correction is applied, previewed or absent,
+and changing the correction marks open indexing results as out of date. See
 [INDEXING.md](INDEXING.md) for the workflow, validation and scientific limits.
 
 ### Structures
@@ -417,7 +499,7 @@ and window state are outside project and tab save/load.
 
 **File > Reset tab** restores default settings for the active workspace while
 retaining its assigned sources. It resets calculation options, display settings,
-orientation, source selections within controls and navigation. The active
+orientation, radiation, source selections within controls and navigation. The active
 Experimental/Calculated subtab remains selected. Other workspaces keep their
 settings.
 
@@ -432,19 +514,25 @@ on the interface thread.
 Use **File > Save project** (`Ctrl+S`) or **Save project as…** (`Ctrl+Shift+S`)
 for a complete `.xrdproject` file. **Open project…** (`Ctrl+O`) replaces the
 current project with the saved documents, workspace assignments and accepted
-settings. **Save current tab…** creates an `.xrdtab` for Viewer, Structures,
-Pole figures or RSM. **Load tab…** restores the section named in that file;
-it does not depend on which section is currently open. Its previous assignments
-are replaced, while the other sections and their analysis remain in the project.
+settings, all tab instances, their order and the active tab.
+**Save current tab…** creates an `.xrdtab` for the current instance of Viewer,
+Structures, Pole figures or RSM. **Load tab…** replaces the active instance when
+its type matches the file. Otherwise it targets the most recently active
+instance of that type, or the initial instance. Its previous assignments
+are replaced, while the other instances and their analysis remain in the project.
 Existing project objects are reused when their source and correction recipe match;
 a different saved version is imported separately.
 
-Files contain source paths and checksums, workspace settings, accepted peaks,
-background anchors, spectral relationships and hkl assignments. Original scan
+Files contain source paths and checksums, workspace settings, accepted peaks
+with their errors, the background model and its steps and regions, spectral
+relationships and hkl assignments. 3.0.3 writes session schema 4 and reads
+schemas 1–3, including 3.0.2 files. For schemas 1 and 2, the saved background
+is shown unchanged until Do Fit or Find background recalculates it. Original scan
 and CIF contents are **not embedded**. Manually defined Cell Phases are stored
 as cell parameters and a space-group setting. Applied corrections are recorded
-as ordered operations, including the axis used at each step, and replayed from
-the original scan when loading. A new corrected curve remains linked to its
+as ordered operations, including the axis used at each step. Shared source
+recipes are restored once; local Viewer replacements replay their additional
+operations once. A new corrected curve remains linked to its
 parent measurement. PyQtGraph plot formatting also restores line width, custom axis labels, grids,
 legend and tick visibility in Viewer and calculated patterns. Numeric source
 arrays, calculated caches, widgets, unfinished input, active dialogs, pending
@@ -456,16 +544,18 @@ computer. Relative paths are tried first; the original absolute path is also
 stored. If a file cannot be found, use **Locate file…**, skip that source or
 cancel loading. If its contents changed, choose the original file or explicitly
 use the changed data. Using changed data retains applicable settings and replays
-saved corrections, but clears dependent accepted analysis, hkl assignments,
+project-source corrections, but discards local working replacements and clears dependent accepted analysis, hkl assignments,
 source-specific orientation and navigation. Skipping an unavailable source also
 omits its derived curves and unavailable relationships. Cancelling or failing
 source/format validation leaves the current project open.
 
-A complete project also restores radiation, active workspace, language, theme,
+A complete project also restores each instance's radiation, active workspace, language, theme,
 plot renderer, atom palette/custom colours, window size and project-panel layout.
-Loading a tab keeps the current application appearance. Radiation is shared by
-all sections, so a tab file restores its saved radiation profile for the whole
-project. Comparison remains outside these files and uses its existing bound
+Loading a tab keeps the current application appearance and changes radiation
+only in the destination instance. Version-1 project and tab files from 3.0.2
+remain readable. Their shared radiation is copied into separate settings for
+each initial workspace. New saves use version 2; older applications require
+their original version-1 files. Comparison remains outside these files and uses its existing bound
 presets. Save/load does not reopen its window or alter its composition.
 
 The files use versioned JSON and can be inspected in a text editor. Writes
@@ -512,8 +602,9 @@ python -m xrd_workbench.bruker_raw measurement.raw --json report.json
 
 ## Installation
 
-Python 3.10 or newer is recommended. Using a dedicated virtual environment is
-strongly advised.
+Python 3.12 or newer is required by the numerical dependencies. Using a dedicated
+virtual environment is strongly advised. The dependency baseline is NumPy 2.5.4,
+SciPy 1.18.1 and unit-cell-gui 0.3.0.
 
 ```bash
 python -m pip install -r requirements.txt
@@ -576,14 +667,25 @@ XRD Combine includes Russian, English, and French interface languages, along
 with system, light, and dark application themes. Radiation settings and stored
 reference peaks can be configured from the application menus.
 
+The reference-peak editor saves `pivo.json` in the per-user data directory
+chosen by Qt (`%LOCALAPPDATA%\XRD Combine` on Windows), so saving does not
+require write access to the installation. Until the first save, it reads the
+existing list beside the EXE, or the bundled list. Saving preserves those
+entries and your edits in the user copy; subsequent launches use that copy.
+An intentionally empty user list remains empty. The legacy file is not modified.
+Add a new peak to the table or clear the input fields before saving.
+
 Compiled Windows builds also provide experimental per-user file associations
 under **About > Debug**. XRDML, RAW, XY, and CIF associations can be registered
 or removed without administrator rights. The application does not claim the
 generic XML, TXT, DAT, or CSV extensions.
 
-The same Debug dialog contains **Toggle indexation** for the experimental
-indexing interface. It is off until explicitly enabled and changes are applied
-with **OK**.
+**3D transparency** in Debug controls Weighted Blended OIT for every structure
+view and pole-figure structure preview. Shift + right-click on the 3D canvas
+opens the same controls directly. Both options are off by default and changes
+take effect on confirmation. If both are enabled, **Always** takes priority.
+Saved preferences apply in colour mode independently of project files and are
+retained between launches, display changes, scene rebuilds and tab restoration.
 
 Closing the main application window, including through the File menu, asks
 for confirmation. **Cancel** leaves the application open.
@@ -639,7 +741,9 @@ See `VALIDATION.md` for the validation record supplied with this release.
 ## Documentation
 
 - [CHANGELOG.md](CHANGELOG.md) — consolidated release history;
-- [GITHUB_RELEASE_NOTES_3.0.2.md](GITHUB_RELEASE_NOTES_3.0.2.md) — changes since 3.0.1;
+- [RELEASE_NOTES_3.0.3.md](RELEASE_NOTES_3.0.3.md) — what is new in 3.0.3 compared with 3.0.2;
+- [INDEXING.md](INDEXING.md) — indexing workflow, algorithm, search status, deviations and limits;
+- [FITTING_SPEC.md](FITTING_SPEC.md) — specification of the peak and background refinement;
 - `VALIDATION.md` — automated and manual validation record;
 - `ARCHITECTURE.md` — internal module boundaries and design notes;
 - `THIRD_PARTY_NOTICES.txt` — notices for bundled third-party components.

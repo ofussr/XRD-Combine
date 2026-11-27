@@ -1,0 +1,324 @@
+{
+  "format": "xrd-combine-session",
+  "schema_version": 1,
+  "application_version": "3.0.2",
+  "scope": "poles",
+  "documents": [
+    {
+      "uid": "798266a5b0ee418c8bb547a280208919",
+      "kind": "cif",
+      "name": "Si",
+      "parent_uid": null,
+      "source": {
+        "relative": "источники/silicon.cif",
+        "absolute": "/legacy-xrd-fixture/источники/silicon.cif",
+        "sha256": "b3e66a26f5db5aef5fef8cc8f0c13c1243ac04d6ea9dc19885a3d6665ec5aab4"
+      },
+      "recipe": {},
+      "derived": false
+    },
+    {
+      "uid": "f82ddc4aabf54416b62979257f3205e4",
+      "kind": "cell_phase",
+      "name": "ручная ячейка",
+      "parent_uid": null,
+      "source": null,
+      "recipe": {
+        "hall_number": 1,
+        "cell": [
+          4,
+          4,
+          4,
+          90,
+          90,
+          90
+        ],
+        "name": "ручная ячейка"
+      },
+      "derived": false
+    }
+  ],
+  "assignments": {
+    "poles": [
+      "798266a5b0ee418c8bb547a280208919",
+      "f82ddc4aabf54416b62979257f3205e4"
+    ]
+  },
+  "states": {
+    "poles": {
+      "model": "PolesState",
+      "fields": {
+        "calculated": {
+          "model": "CalculatedPoleState",
+          "fields": {
+            "preview": {
+              "model": "StructureViewState",
+              "fields": {
+                "uid": "798266a5b0ee418c8bb547a280208919",
+                "initialized": false,
+                "center_hkl": {
+                  "tuple": [
+                    0,
+                    1,
+                    0
+                  ]
+                },
+                "base_rotation": {
+                  "array": [
+                    [
+                      1.0,
+                      0.0,
+                      0.0
+                    ],
+                    [
+                      0.0,
+                      1.0,
+                      0.0
+                    ],
+                    [
+                      0.0,
+                      0.0,
+                      1.0
+                    ]
+                  ]
+                },
+                "user_rotation": {
+                  "array": [
+                    [
+                      1.0,
+                      0.0,
+                      0.0
+                    ],
+                    [
+                      0.0,
+                      1.0,
+                      0.0
+                    ],
+                    [
+                      0.0,
+                      0.0,
+                      1.0
+                    ]
+                  ]
+                },
+                "view_name": "hkl",
+                "camera": {
+                  "model": "StructureCamera",
+                  "fields": {
+                    "zoom": 1.0,
+                    "pan": {
+                      "tuple": [
+                        0.1,
+                        -0.2
+                      ]
+                    }
+                  }
+                },
+                "atom_component_visibility": {},
+                "atom_component_colours": {},
+                "polyhedron_site_visibility": {},
+                "polyhedron_site_colours": {},
+                "polyhedron_opaque_sites": {
+                  "set": []
+                },
+                "show_atoms": true,
+                "show_external_atoms": true,
+                "show_bonds": true,
+                "show_cell": true,
+                "show_basis": true,
+                "show_polyhedra": false,
+                "engraving": false,
+                "hatching": true,
+                "hatch_density": 22,
+                "hatch_grip": 50,
+                "atom_scale_percent": 100
+              }
+            },
+            "primary_uid": "798266a5b0ee418c8bb547a280208919",
+            "overlay_uid": "f82ddc4aabf54416b62979257f3205e4",
+            "center_hkl": {
+              "tuple": [
+                0,
+                1,
+                0
+              ]
+            },
+            "base_rotation": {
+              "array": [
+                [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  1.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            "user_rotation": {
+              "array": [
+                [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  1.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            "selected_hkl": {
+              "tuple": [
+                2,
+                2,
+                0
+              ]
+            },
+            "selected_layer_index": 0,
+            "overlay_layer": {
+              "model": "CalculatedPoleLayer",
+              "fields": {
+                "colour": "#d65f3c",
+                "opacity_percent": 70.0,
+                "size_percent": 100.0,
+                "center_hkl": {
+                  "tuple": [
+                    0,
+                    1,
+                    0
+                  ]
+                },
+                "base_rotation": {
+                  "array": [
+                    [
+                      1.0,
+                      0.0,
+                      0.0
+                    ],
+                    [
+                      0.0,
+                      1.0,
+                      0.0
+                    ],
+                    [
+                      0.0,
+                      0.0,
+                      1.0
+                    ]
+                  ]
+                },
+                "user_rotation": {
+                  "array": [
+                    [
+                      1.0,
+                      0.0,
+                      0.0
+                    ],
+                    [
+                      0.0,
+                      1.0,
+                      0.0
+                    ],
+                    [
+                      0.0,
+                      0.0,
+                      1.0
+                    ]
+                  ]
+                },
+                "selected_hkl": null,
+                "coupled_to_primary": false,
+                "initialized": false
+              }
+            },
+            "initialized": false,
+            "single_colour_mode": null,
+            "max_index": 4,
+            "wavelength": 1.5406,
+            "d_range": {
+              "tuple": [
+                1.0,
+                13.0
+              ]
+            },
+            "two_theta_range": null,
+            "range_mode": "d",
+            "projection": "stereographic",
+            "labels": false,
+            "label_leaders": false,
+            "coincident_outlines": false,
+            "angle_labels": true,
+            "show_structure": false,
+            "basis_visible": true,
+            "size_by_d": false,
+            "color_mode": "uniform",
+            "primary_colour": "#2d6da3",
+            "primary_opacity": 100.0,
+            "primary_size": 100.0,
+            "global_size": 100.0,
+            "overlay_colour": "#d65f3c",
+            "overlay_opacity": 70.0,
+            "overlay_size": 100.0,
+            "joint_rotation": false,
+            "matplotlib_view": null,
+            "pyqtgraph_view": null
+          }
+        },
+        "experimental": {
+          "model": "ExperimentalPoleState",
+          "fields": {
+            "uid": null,
+            "source_uids": {
+              "tuple": []
+            },
+            "manual_angles": null,
+            "intensity_limits": null,
+            "display_mode": "colour",
+            "scale_mode": "linear",
+            "fill_colour": "#2a788e",
+            "zoom_factor": 1.0,
+            "matplotlib_view": null,
+            "pyqtgraph_view": null
+          }
+        },
+        "active_tab": 0
+      }
+    }
+  },
+  "viewer_items": [],
+  "radiation": {
+    "model": "RadiationSettings",
+    "fields": {
+      "profile_key": "co_ka12",
+      "custom_lines": [
+        {
+          "tuple": [
+            "Custom 1",
+            1.54056,
+            1.0
+          ]
+        }
+      ]
+    }
+  },
+  "analysis": {
+    "peaks": [],
+    "backgrounds": [],
+    "next_peak_number": 51
+  },
+  "application": {}
+}

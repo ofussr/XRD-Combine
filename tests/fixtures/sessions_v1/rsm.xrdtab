@@ -1,0 +1,222 @@
+{
+  "format": "xrd-combine-session",
+  "schema_version": 1,
+  "application_version": "3.0.2",
+  "scope": "rsm",
+  "documents": [
+    {
+      "uid": "683aaad7019447e2a76217fd50a243ea",
+      "kind": "scan",
+      "name": "scan",
+      "parent_uid": null,
+      "source": {
+        "relative": "источники/scan.xy",
+        "absolute": "/legacy-xrd-fixture/источники/scan.xy",
+        "sha256": "b51ba41f452d8f856e696fb8bcba0b43430d4cc4aee97e2fd6310300a41577c5"
+      },
+      "recipe": {
+        "index": 0,
+        "axis_name": "2Theta",
+        "text_axis": "2Theta",
+        "axis_assumed": false,
+        "steps": []
+      },
+      "derived": false
+    },
+    {
+      "uid": "798266a5b0ee418c8bb547a280208919",
+      "kind": "cif",
+      "name": "Si",
+      "parent_uid": null,
+      "source": {
+        "relative": "источники/silicon.cif",
+        "absolute": "/legacy-xrd-fixture/источники/silicon.cif",
+        "sha256": "b3e66a26f5db5aef5fef8cc8f0c13c1243ac04d6ea9dc19885a3d6665ec5aab4"
+      },
+      "recipe": {},
+      "derived": false
+    },
+    {
+      "uid": "f82ddc4aabf54416b62979257f3205e4",
+      "kind": "cell_phase",
+      "name": "ручная ячейка",
+      "parent_uid": null,
+      "source": null,
+      "recipe": {
+        "hall_number": 1,
+        "cell": [
+          4,
+          4,
+          4,
+          90,
+          90,
+          90
+        ],
+        "name": "ручная ячейка"
+      },
+      "derived": false
+    }
+  ],
+  "assignments": {
+    "rsm": [
+      "683aaad7019447e2a76217fd50a243ea",
+      "798266a5b0ee418c8bb547a280208919"
+    ]
+  },
+  "states": {
+    "rsm": {
+      "model": "RSMState",
+      "fields": {
+        "experimental": {
+          "model": "ExperimentalRSMState",
+          "fields": {
+            "manual_angles": {
+              "tuple": [
+                9,
+                0.1,
+                12
+              ]
+            },
+            "derived_angle": "last",
+            "coordinates": "angular",
+            "extent": "real",
+            "scale": "linear",
+            "colour_map": "viridis",
+            "phase_uid": "f82ddc4aabf54416b62979257f3205e4",
+            "overlay_enabled": true,
+            "orientation": {
+              "model": "RSMOrientation",
+              "fields": {
+                "surface": {
+                  "tuple": [
+                    0,
+                    0,
+                    1
+                  ]
+                },
+                "inplane": {
+                  "tuple": [
+                    1,
+                    0,
+                    0
+                  ]
+                },
+                "max_index": 8,
+                "tolerance": 0.02
+              }
+            },
+            "viewports": {}
+          }
+        },
+        "calculated": {
+          "model": "CalculatedRSMState",
+          "fields": {
+            "uid": "798266a5b0ee418c8bb547a280208919",
+            "orientation": {
+              "model": "RSMOrientation",
+              "fields": {
+                "surface": {
+                  "tuple": [
+                    0,
+                    0,
+                    1
+                  ]
+                },
+                "inplane": {
+                  "tuple": [
+                    1,
+                    0,
+                    0
+                  ]
+                },
+                "max_index": 8,
+                "tolerance": 0.02
+              }
+            },
+            "target_mode": "hkl",
+            "targets": {
+              "hkl": {
+                "tuple": [
+                  2,
+                  2,
+                  0
+                ]
+              },
+              "angles": {
+                "tuple": [
+                  22.5,
+                  45.0
+                ]
+              },
+              "q": {
+                "tuple": [
+                  0.0,
+                  3.0
+                ]
+              }
+            },
+            "coordinates": "angular",
+            "spans": {
+              "angular": {
+                "tuple": [
+                  1.0,
+                  1.0
+                ]
+              },
+              "q": {
+                "tuple": [
+                  0.1,
+                  0.1
+                ]
+              }
+            },
+            "labels": true,
+            "target_marker": true,
+            "has_calculated": true,
+            "viewports": {
+              "angular": {
+                "tuple": [
+                  {
+                    "tuple": [
+                      30,
+                      31
+                    ]
+                  },
+                  {
+                    "tuple": [
+                      60,
+                      61
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "active_tab": 0
+      }
+    }
+  },
+  "viewer_items": [],
+  "radiation": {
+    "model": "RadiationSettings",
+    "fields": {
+      "profile_key": "co_ka12",
+      "custom_lines": [
+        {
+          "tuple": [
+            "Custom 1",
+            1.54056,
+            1.0
+          ]
+        }
+      ]
+    }
+  },
+  "analysis": {
+    "peaks": [],
+    "backgrounds": [],
+    "next_peak_number": 51
+  },
+  "application": {}
+}

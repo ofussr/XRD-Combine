@@ -1,5 +1,6 @@
 """Background continuity, editable anchors, and peak fitting integration."""
 
+from dataclasses import replace
 import unittest
 
 import numpy as np
@@ -38,8 +39,11 @@ class BackgroundTests(unittest.TestCase):
                 encoded['fields'].update({key: encode(value) for key, value in kwargs.items()})
                 with self.assertRaises(SessionFormatError):
                     decode(encoded)
-        valid = background.with_local_level(1., 5., .5).with_fit_correction(x, np.array([0., 1., 0.]))
+        # Backgrounds saved by 3.0.3a2 and older keep their edits when reloaded.
+        valid = BackgroundAnchors('X', .5, x, np.ones(3), local_levels=((1., .5, 4., 0.),),
+                                  fit_correction_x=x, fit_correction_y=np.array([0., 1., 0.]))
         np.testing.assert_allclose(decode(encode(valid)).values(x), valid.values(x))
+        np.testing.assert_allclose(valid.values(x), [1., 6., 1.])
 
     def test_auto_background_does_not_track_the_narrow_peak(self):
         background = estimate_background(self.x, self.y, axis_name="2Theta", spacing=.12)
@@ -49,7 +53,7 @@ class BackgroundTests(unittest.TestCase):
 
     def test_excluded_support_points_bridge_a_region_without_losing_raw_data(self):
         background = estimate_background(self.x, self.y, axis_name="2Theta", spacing=.12)
-        trimmed = background.without_region(23, 25)
+        trimmed = replace(background, excluded=((23, 25),))
         active_x, active_y = trimmed.active_anchors()
         self.assertTrue(np.all((active_x < 23) | (active_x > 25)))
         self.assertEqual(len(trimmed.source_x), len(background.source_x))
@@ -62,7 +66,7 @@ class BackgroundTests(unittest.TestCase):
     def test_spacing_controls_anchor_count_and_preserves_exclusions(self):
         coarse = estimate_background(self.x, self.y, axis_name="2Theta", spacing=.5)
         finer = estimate_background(self.x, self.y, axis_name="2Theta", spacing=.1,
-                                    excluded=coarse.without_region(23, 25).excluded)
+                                    excluded=((23, 25),))
         self.assertGreater(len(finer.source_x), len(coarse.source_x))
         self.assertFalse(np.any((finer.active_anchors()[0] >= 23) &
                                 (finer.active_anchors()[0] <= 25)))
@@ -129,12 +133,12 @@ class BackgroundTests(unittest.TestCase):
         np.testing.assert_allclose(result.background, np.interp(result.x, x, background))
         self.assertAlmostEqual(result.peaks[0].center, 24, delta=.002)
 
-    def test_drawn_peak_corrects_only_local_common_background(self):
+    def test_saved_local_level_corrects_only_local_common_background(self):
         x = np.linspace(21, 23, 1201)
         source_x = np.linspace(21, 23, 9)
         old = BackgroundAnchors("2Theta", .25, source_x,
                                 np.full_like(source_x, 140.0))
-        adjusted = old.with_local_level(22, 90, .4)
+        adjusted = replace(old, local_levels=((22., .4, -50., 0.),))
         self.assertAlmostEqual(adjusted.values(np.asarray([22]))[0], 90.0)
         for place in (21.0, 21.59, 22.41, 23.0):
             np.testing.assert_allclose(adjusted.values(np.asarray([place])),
@@ -142,7 +146,7 @@ class BackgroundTests(unittest.TestCase):
         # Both ends join the original line without a new slope discontinuity.
         self.assertLess(abs(adjusted.values(np.asarray([21.6001]))[0] -
                             adjusted.values(np.asarray([21.5999]))[0]), .001)
-        self.assertEqual(len(old.local_levels), 0)  # Preview does not mutate it.
+        self.assertEqual(len(old.local_levels), 0)
 
         y = 90 + 55 * voigt_profile(x - 22, .025, .015) / voigt_profile(
             0, .025, .015)
@@ -156,11 +160,11 @@ class BackgroundTests(unittest.TestCase):
         self.assertAlmostEqual(float(np.interp(22.05, fit.x, fit.peaks[0].profile)),
                                27.5, delta=.1)
 
-    def test_local_reconstruction_ignores_peak_contaminated_anchors(self):
+    def test_saved_local_reconstruction_ignores_peak_contaminated_anchors(self):
         x = np.array([21.0, 21.5, 21.9, 22.0, 22.1, 22.5, 23.0])
         y = np.array([100., 100., 190., 240., 190., 100., 100.])
         old = BackgroundAnchors("2Theta", .1, x, y)
-        updated = old.with_local_level(22, 100, .4, excluded_half_width=.11)
+        updated = replace(old, local_levels=((22., .4, 0., .11),))
         self.assertAlmostEqual(updated.values(np.array([22]))[0], 100)
         self.assertLess(updated.values(np.array([22.1]))[0], 125)
         np.testing.assert_allclose(updated.values(np.array([21.5, 22.5])),

@@ -87,174 +87,9 @@ class VoigtRegionFit:
     fitted: np.ndarray
     background: np.ndarray
     peaks: tuple[VoigtPeak, ...]
-    background_delta: np.ndarray | None = None
 
 
 MAX_MANUAL_PEAKS = 6
-
-
-def refit_voigt_peaks(coordinates: np.ndarray, intensities: np.ndarray,
-                      background: np.ndarray,
-                      seeds: list[tuple[float, float, float, float]], *,
-                      refine_background: bool = False) -> VoigtRegionFit:
-    """Refine accepted components and, optionally, a smooth local background.
-
-    Seeds contain (center, height, sigma, gamma) in the scan's native units.
-    No peak detection or model selection takes place here. Peak order is kept
-    so callers can retain their table IDs and assignments.
-    """
-    if least_squares is None:
-        raise XRDDataError("peak_fit_scipy")
-    x = np.asarray(coordinates, dtype=float)
-    y = np.asarray(intensities, dtype=float)
-    base = np.asarray(background, dtype=float)
-    if x.shape != y.shape or x.shape != base.shape or x.ndim != 1:
-        raise ValueError("Scan and background must have matching one-dimensional axes")
-    if len(seeds) == 0 or x.size < 12 or not np.all(np.isfinite(x + y + base)):
-        raise XRDDataError("peak_fit_points")
-    if np.any(np.diff(x) <= 0):
-        raise XRDDataError("peak_fit_axis")
-    if refine_background:
-        preliminary = refit_voigt_peaks(x, y, base, seeds)
-        step = float(np.median(np.diff(x)))
-        def shoulder_correction(fit: VoigtRegionFit, current_base: np.ndarray,
-                                *, downward_only: bool = False) -> np.ndarray:
-            intervals = []
-            for peak in sorted(fit.peaks, key=lambda p: p.center):
-                radius = max(1.2, 10.0 * peak.fwhm)
-                left = max(float(x[0]), peak.center - radius)
-                right = min(float(x[-1]), peak.center + radius)
-                if intervals and left <= intervals[-1][1]:
-                    intervals[-1] = (intervals[-1][0], max(intervals[-1][1], right))
-                else:
-                    intervals.append((left, right))
-            excluded = np.zeros(x.size, dtype=bool)
-            for peak in fit.peaks:
-                excluded |= np.abs(x - peak.center) <= max(1.5 * peak.fwhm, 8.0 * step)
-            correction = np.zeros_like(x)
-            residual_y = y - fit.fitted
-            for left, right in intervals:
-                window = (x >= left) & (x <= right)
-                eligible = window & ~excluded
-                if np.count_nonzero(eligible) < 12:
-                    continue
-                bin_width = max(.20, (right - left) / 35.0, 8.0 * step)
-                edges = np.arange(left, right + bin_width, bin_width)
-                support_x, support_y = [], []
-                for a, b in zip(edges[:-1], edges[1:]):
-                    sample = eligible & (x >= a) & (x < b)
-                    if np.count_nonzero(sample) >= 4:
-                        support_x.append(float(np.median(x[sample])))
-                        support_y.append(float(np.median(residual_y[sample])))
-                if len(support_x) < 2:
-                    continue
-                raw = np.interp(x[window], support_x, support_y)
-                smoothed = gaussian_filter1d(raw, sigma=max(1.0, .22 / step))
-                taper = np.sin(np.pi * np.clip(
-                    (x[window] - left) / (right - left), 0, 1)) ** 2
-                proposed = smoothed * taper
-                if downward_only:
-                    proposed = np.minimum(proposed, 0.0)
-                correction[window] += np.clip(
-                    proposed, -.95 * current_base[window],
-                    0.0 if downward_only else .35 * current_base[window])
-            return correction
-
-        correction = shoulder_correction(preliminary, base)
-        if not np.any(np.abs(correction) > 1e-9):
-            return preliminary
-        provisional_seeds = [(p.center, p.height, p.sigma, p.gamma)
-                             for p in preliminary.peaks]
-        refined = refit_voigt_peaks(x, y, base + correction, provisional_seeds)
-        # A second, downward-only pass removes excess background beneath the
-        # long tails that remain after the peak widths are refined.
-        remaining = shoulder_correction(refined, base + correction, downward_only=True)
-        remaining[np.abs(correction) < 1e-9] = 0.0
-        if np.any(remaining < -1e-9):
-            correction += remaining
-            seeds_after = [(p.center, p.height, p.sigma, p.gamma)
-                           for p in refined.peaks]
-            refined = refit_voigt_peaks(x, y, base + correction, seeds_after)
-        return VoigtRegionFit(refined.x, refined.fitted, refined.background,
-                              refined.peaks, correction)
-    step = float(np.median(np.diff(x)))
-    span = float(x[-1] - x[0])
-    minimum = max(step / 5.0, span * 1e-8)
-    order = sorted(range(len(seeds)), key=lambda index: seeds[index][0])
-    start, lower, upper = [], [], []
-    for position, index in enumerate(order):
-        centre, height, sigma, gamma = map(float, seeds[index])
-        if not np.all(np.isfinite([centre, height, sigma, gamma])) or not x[0] < centre < x[-1]:
-            raise XRDDataError("peak_fit_axis")
-        sigma = max(sigma, minimum * 1.01)
-        gamma = max(gamma, minimum * 1.01)
-        width = max(sigma + gamma, step)
-        left = x[0] if position == 0 else (centre + seeds[order[position - 1]][0]) / 2.0
-        right = x[-1] if position == len(order) - 1 else (centre + seeds[order[position + 1]][0]) / 2.0
-        centre_low = max(float(left), centre - max(1.5 * width, 3.0 * step))
-        centre_high = min(float(right), centre + max(1.5 * width, 3.0 * step))
-        width_high = max(5.0 * width, 4.0 * step)
-        start.extend([max(height, 1e-8), centre, sigma, gamma])
-        lower.extend([0.0, centre_low, minimum, minimum])
-        upper.extend([np.inf, centre_high, width_high, width_high])
-
-    # The stored profiles extend across the full scan, but distant points
-    # contain no useful information about a narrow peak. Restrict the
-    # optimizer to the peak neighbourhoods to keep long scans responsive.
-    fit_mask = np.zeros(x.size, dtype=bool)
-    for centre, _height, sigma, gamma in seeds:
-        radius = max(30.0 * (sigma + gamma), 30.0 * step)
-        fit_mask |= np.abs(x - centre) <= radius
-    fit_x, fit_y, fit_base = x[fit_mask], y[fit_mask], base[fit_mask]
-
-    def component(values, height, centre, sigma, gamma):
-        return height * voigt_profile(values - centre, sigma, gamma) / voigt_profile(
-            0.0, sigma, gamma)
-
-    # An accepted subset must not stretch a selected component across another
-    # obvious, as-yet-unaccepted reflection. Keep each accepted core, but
-    # exclude strong unexplained positive maxima farther from every core.
-    seed_model = fit_base.copy()
-    core = np.zeros(fit_x.size, dtype=bool)
-    for centre, height, sigma, gamma in seeds:
-        seed_model += component(fit_x, height, centre, sigma, gamma)
-        core |= np.abs(fit_x - centre) <= max(4.0 * (sigma + gamma), 6.0 * step)
-    unexplained = (~core & (fit_y - seed_model > .15 * max(seed[1] for seed in seeds)))
-    fit_x, fit_y, fit_base = fit_x[~unexplained], fit_y[~unexplained], fit_base[~unexplained]
-
-    floor = max(1.0, float(np.percentile(fit_y, 10)))
-    weights = 1.0 / np.maximum(fit_y, floor) ** .7
-
-    def residual(parameters):
-        total = fit_base.copy()
-        for offset in range(0, len(parameters), 4):
-            total += component(fit_x, *parameters[offset:offset + 4])
-        return (total - fit_y) * weights
-
-    initial = np.asarray(start)
-    initial_error = float(np.dot(residual(initial), residual(initial)))
-    result = least_squares(residual, initial, bounds=(lower, upper),
-                           x_scale="jac", max_nfev=700)
-    fitted_error = float(np.dot(result.fun, result.fun))
-    if not np.all(np.isfinite(result.x)) or not np.isfinite(fitted_error):
-        raise XRDDataError("peak_fit_flat")
-    parameters = result.x if fitted_error <= initial_error else initial
-    by_original = [None] * len(seeds)
-    for position, index in enumerate(order):
-        height, centre, sigma, gamma = map(float, parameters[4 * position:4 * position + 4])
-        profile = component(x, height, centre, sigma, gamma)
-        half_maximum = voigt_profile(0.0, sigma, gamma) / 2.0
-        half_span = brentq(
-            lambda delta: voigt_profile(delta, sigma, gamma) - half_maximum,
-            0.0, 10.0 * (sigma + gamma),
-        )
-        by_original[index] = VoigtPeak(
-            centre, height, height / voigt_profile(0.0, sigma, gamma),
-            sigma, gamma, 2.0 * half_span, profile,
-        )
-    peaks = tuple(by_original)
-    return VoigtRegionFit(x, base + sum((peak.profile for peak in peaks),
-                                        np.zeros_like(x)), base, peaks)
 
 
 def fit_voigt_region(coordinates: np.ndarray, intensities: np.ndarray,
@@ -330,7 +165,7 @@ def fit_voigt_region(coordinates: np.ndarray, intensities: np.ndarray,
         map(int, maxima), peak_widths(smoothed, maxima, rel_height=0.5)[0] * step
     ))
     min_width = max(step / 5.0, spread * 1e-7)
-    max_width = spread / 2.0
+    max_fwhm = spread / 2.0
 
     def component(values, height, center, sigma, gamma):
         return height * voigt_profile(values - center, sigma, gamma) / voigt_profile(
@@ -351,12 +186,12 @@ def fit_voigt_region(coordinates: np.ndarray, intensities: np.ndarray,
         for index in indices:
             seed_width = max(step, half_widths[index] / 3.0)
             guess += [max(float(residual_y[index] - baseline[index]), signal * 0.02), float(x[index]),
-                      min(seed_width, max_width * 0.8),
-                      min(seed_width, max_width * 0.8)]
+                      min(seed_width, max_fwhm * 0.8),
+                      min(seed_width, max_fwhm * 0.8)]
             lower += [0.0, float(x[0]) if search_bounds is None else search_low,
                       min_width, min_width]
             upper += [np.inf, float(x[-1]) if search_bounds is None else search_high,
-                      max_width, max_width]
+                      max_fwhm, max_fwhm]
         result = least_squares(
             lambda parameters: model(parameters, x) - residual_y,
             guess,
@@ -470,6 +305,5 @@ def companion_two_theta(primary_two_theta: float, primary_wavelength: float,
 
 __all__ = ["fit_gaussian_peak", "fit_voigt_region", "draw_voigt_peak",
            "drawn_voigt_profile",
-           "refit_voigt_peaks",
            "VoigtPeak", "VoigtRegionFit",
            "MAX_MANUAL_PEAKS", "companion_two_theta"]

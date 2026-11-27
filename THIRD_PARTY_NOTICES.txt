@@ -83,9 +83,10 @@ available. Binary distributors must retain the applicable Qt, PySide6,
 Shiboken6 and bundled third-party license texts from the exact release used.
 https://doc.qt.io/qtforpython-6/licenses.html
 
-unit-cell-gui — MIT License. Reusable unit-cell QPainter renderer and hatching
-engine authored by Mikhail Mirushchenko and distributed separately through
-PyPI. XRD Combine 3.0 uses it as a runtime dependency.
+unit-cell-gui — MIT License. Reusable unit-cell OpenGL renderer and hatching engine authored by Mikhail Mirushchenko and distributed separately through
+PyPI. XRD Combine 3.0 uses it as a runtime dependency. The wheel's
+unit_cell_gui distribution metadata includes its own notices and the
+licences for its bundled Rust dependencies.
 https://pypi.org/project/unit-cell-gui/
 
 PyInstaller is used only as a build tool.  Its bootloader exception permits

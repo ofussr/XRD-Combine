@@ -16,8 +16,13 @@ def estimate_background(
     axis_name: str,
     spacing: float,
     excluded: tuple[tuple[float, float], ...] = (),
+    steps: tuple[float, ...] = (),
 ) -> BackgroundAnchors:
     """Estimate a background that retains broad bands but excludes narrow peaks.
+
+    ``steps`` are positions of sharp background steps. Each segment between
+    steps is estimated separately, so a step stays sharp instead of being
+    smeared over the smoothing window.
 
     The median of each X interval removes raw counting noise. A running local
     percentile ignores features narrower than its physical window, while wide
@@ -27,6 +32,9 @@ def estimate_background(
     """
     x = np.asarray(coordinates, dtype=float)
     y = np.asarray(intensities, dtype=float)
+    if steps:
+        return _estimate_segments(x, y, axis_name=axis_name, spacing=spacing,
+                                  excluded=excluded, steps=steps)
     valid = np.isfinite(x) & np.isfinite(y)
     x, y = x[valid], y[valid]
     if x.size < 3 or not np.isfinite(spacing) or spacing <= 0:
@@ -73,3 +81,25 @@ def estimate_background(
     unique = np.r_[True, np.diff(anchor_x) > 0]
     return BackgroundAnchors(axis_name, float(spacing), anchor_x[unique],
                              anchor_y[unique], excluded)
+
+
+def _estimate_segments(x, y, *, axis_name, spacing, excluded, steps):
+    valid = np.isfinite(x) & np.isfinite(y)
+    x, y = x[valid], y[valid]
+    order = np.argsort(x, kind="stable")
+    x, y = x[order], y[order]
+    cuts = sorted(float(p) for p in steps if x[0] < float(p) < x[-1])
+    bounds = [x[0] - 1.0, *cuts, x[-1] + 1.0]
+    anchor_x, anchor_y = [], []
+    for low, high in zip(bounds[:-1], bounds[1:]):
+        inside = (x > low) & (x <= high) if low != bounds[0] else (x >= x[0]) & (x <= high)
+        if np.count_nonzero(inside) < 3:
+            continue
+        part = estimate_background(x[inside], y[inside], axis_name=axis_name,
+                                   spacing=spacing, excluded=excluded)
+        anchor_x.append(part.source_x)
+        anchor_y.append(part.source_y)
+    if not anchor_x:
+        raise ValueError("Background requires at least three points between steps")
+    return BackgroundAnchors(axis_name, float(spacing), np.concatenate(anchor_x),
+                             np.concatenate(anchor_y), excluded)

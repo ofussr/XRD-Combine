@@ -1,0 +1,243 @@
+{
+  "format": "xrd-combine-session",
+  "schema_version": 1,
+  "application_version": "3.0.2",
+  "scope": "structures",
+  "documents": [
+    {
+      "uid": "798266a5b0ee418c8bb547a280208919",
+      "kind": "cif",
+      "name": "Si",
+      "parent_uid": null,
+      "source": {
+        "relative": "источники/silicon.cif",
+        "absolute": "/legacy-xrd-fixture/источники/silicon.cif",
+        "sha256": "b3e66a26f5db5aef5fef8cc8f0c13c1243ac04d6ea9dc19885a3d6665ec5aab4"
+      },
+      "recipe": {},
+      "derived": false
+    }
+  ],
+  "assignments": {
+    "structures": [
+      "798266a5b0ee418c8bb547a280208919"
+    ]
+  },
+  "states": {
+    "structures": {
+      "model": "StructuresState",
+      "fields": {
+        "uid": "798266a5b0ee418c8bb547a280208919",
+        "active_tab": 0,
+        "viewer": {
+          "model": "StructureViewState",
+          "fields": {
+            "uid": "798266a5b0ee418c8bb547a280208919",
+            "initialized": false,
+            "center_hkl": {
+              "tuple": [
+                0,
+                1,
+                0
+              ]
+            },
+            "base_rotation": {
+              "array": [
+                [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  1.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            "user_rotation": {
+              "array": [
+                [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  1.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            "view_name": "a*",
+            "camera": {
+              "model": "StructureCamera",
+              "fields": {
+                "zoom": 1.8,
+                "pan": {
+                  "tuple": [
+                    0.0,
+                    0.0
+                  ]
+                }
+              }
+            },
+            "atom_component_visibility": {
+              "Si1:Si": false
+            },
+            "atom_component_colours": {},
+            "polyhedron_site_visibility": {},
+            "polyhedron_site_colours": {},
+            "polyhedron_opaque_sites": {
+              "set": []
+            },
+            "show_atoms": true,
+            "show_external_atoms": true,
+            "show_bonds": true,
+            "show_cell": true,
+            "show_basis": true,
+            "show_polyhedra": false,
+            "engraving": false,
+            "hatching": true,
+            "hatch_density": 22,
+            "hatch_grip": 50,
+            "atom_scale_percent": 100
+          }
+        },
+        "pattern": {
+          "model": "StructureCalculationState",
+          "fields": {
+            "minimum": 5.0,
+            "maximum": 120.0,
+            "threshold": 0.1,
+            "fwhm": 0.15,
+            "style": "sticks",
+            "sort_column": -1,
+            "sort_descending": false,
+            "column_widths": {
+              "tuple": [
+                190,
+                90,
+                90,
+                90,
+                85,
+                75,
+                60,
+                80,
+                110,
+                90
+              ]
+            },
+            "selected_reflection": null,
+            "viewport": {
+              "tuple": [
+                {
+                  "tuple": [
+                    21,
+                    45
+                  ]
+                },
+                {
+                  "tuple": [
+                    0,
+                    100
+                  ]
+                }
+              ]
+            },
+            "appearance": {
+              "model": "PlotAppearance",
+              "fields": {
+                "line_width": 2.0,
+                "grid_enabled": true,
+                "grid_alpha": 0.1,
+                "legend_enabled": true,
+                "x_major_ticks": true,
+                "x_minor_ticks": false,
+                "y_major_ticks": true,
+                "y_minor_ticks": false,
+                "custom_x_label": "",
+                "custom_y_label": ""
+              }
+            }
+          }
+        },
+        "table": {
+          "model": "StructureCalculationState",
+          "fields": {
+            "minimum": 5.0,
+            "maximum": 120.0,
+            "threshold": 0.1,
+            "fwhm": 0.15,
+            "style": "sticks",
+            "sort_column": -1,
+            "sort_descending": false,
+            "column_widths": {
+              "tuple": [
+                190,
+                90,
+                90,
+                90,
+                85,
+                75,
+                60,
+                80,
+                110,
+                90
+              ]
+            },
+            "selected_reflection": null,
+            "viewport": null,
+            "appearance": {
+              "model": "PlotAppearance",
+              "fields": {
+                "line_width": 2.0,
+                "grid_enabled": true,
+                "grid_alpha": 0.1,
+                "legend_enabled": true,
+                "x_major_ticks": true,
+                "x_minor_ticks": false,
+                "y_major_ticks": true,
+                "y_minor_ticks": false,
+                "custom_x_label": "",
+                "custom_y_label": ""
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "viewer_items": [],
+  "radiation": {
+    "model": "RadiationSettings",
+    "fields": {
+      "profile_key": "co_ka12",
+      "custom_lines": [
+        {
+          "tuple": [
+            "Custom 1",
+            1.54056,
+            1.0
+          ]
+        }
+      ]
+    }
+  },
+  "analysis": {
+    "peaks": [],
+    "backgrounds": [],
+    "next_peak_number": 51
+  },
+  "application": {}
+}

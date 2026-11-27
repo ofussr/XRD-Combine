@@ -18,10 +18,9 @@ from indexing_fixtures import CELLS, reciprocal
 @pytest.mark.parametrize("kind,position,error", [("two_theta", 90, .001), ("d", 2, 1e-6), ("q", .25, 1e-8)])
 def test_explicit_uncertainty_is_not_inflated(engine, kind, position, error):
     indexer = engine()
-    options = {"zero_shift_deg": 0} if engine is BoultifLouerIndexer else {}
-    precise = indexer._prepare_peaks([Peak(position, uncertainty=error)],
-                                    input_kind=kind, wavelength=1.5406, **options)[0]
-    fallback = indexer._prepare_peaks([Peak(position)], input_kind=kind, wavelength=1.5406, **options)[0]
+    tolerance = lambda peak: float(indexer._prepare([peak], kind, 1.5406).tol0[0])
+    precise = type("Prepared", (), {"q_tolerance": tolerance(Peak(position, uncertainty=error))})
+    fallback = type("Prepared", (), {"q_tolerance": tolerance(Peak(position))})
     assert precise.q_tolerance < fallback.q_tolerance / 10
     if kind == "two_theta":
         q = lambda angle: (2 * math.sin(math.radians(angle / 2)) / 1.5406)**2

@@ -58,16 +58,38 @@ existing ProjectFileService. Saved projects/tabs retain SessionActions routing.
 
 ## Main components
 
-- `xrd_workbench.models.project` owns documents, assignments, identity,
-  replacement history, and project events.
-- `xrd_workbench.models.analysis.MeasurementAnalysis`, owned by `ProjectStore`,
-  is the single owner of accepted peaks, stable peak IDs, spectral relationships,
+- `xrd_workbench.models.project` owns shared source documents and the ordered
+  `WorkspaceInstance` registry. Each instance owns assignments, accepted state,
+  radiation, analysis and local working replacements. `WorkspaceContext` scopes
+  the existing page-facing project API to one stable instance identity. The
+  default-type properties remain compatibility aliases for the initial instances.
+- `xrd_workbench.models.analysis.MeasurementAnalysis`, owned by each workspace instance,
+  is the single owner of that instance's accepted peaks, stable peak IDs, spectral relationships,
   hkl assignments and per-measurement/per-axis backgrounds. `SessionPeak` and
-  `BackgroundAnchors` live in `models`; numeric arrays are read-only snapshots.
+  the background models live in `models`; numeric arrays are read-only snapshots.
+  `FittedBackground` (spline coefficients, accepted and rejected steps, excluded
+  and ignored intervals) is written by the refinement; `BackgroundAnchors` is
+  kept to show backgrounds saved in session schemas 1 and 2 until recalculated.
   Collections are read through snapshots and changed through the model API.
   Model events coalesce compound edits before updating the Viewer and tables.
-  `services.analysis` owns joint peak-fit orchestration, background recalculation
-  and companion suggestions. Failed group fits commit no partial result.
+  `services.analysis` owns Do Fit, background recalculation, step suggestions
+  and companion suggestions. Both refinements call `services.joint_fit`: one
+  penalised-spline background plus all Voigt or split-Voigt peaks of a
+  measurement axis, with peak-dependent background stiffness, model-based noise
+  weights, robust treatment of unaccepted reflections, level hints from drawn
+  peaks, background steps and ignored intervals. Linear parameters are solved
+  exactly (variable projection); only centres, widths and asymmetry ratios are
+  optimised. Asymmetric profiles are chosen automatically by a score test.
+  Only converged results are committed, once. `services.background_steps`
+  detects β-filter edges of strong reflections and other sharp steps; the UI
+  shows them for confirmation (`ui_qt.background_steps_dialog`). Peaks accepted
+  from a search or a drawing are stored with `refined=False` until Do Fit.
+  The behaviour is specified in FITTING_SPEC.md. A refinement is split into
+  `prepare_fit` (snapshot on the GUI thread), `run_fit` (pure, run by Viewer in
+  its analysis QThreadPool with a cancellation event) and `commit_fit` (GUI
+  thread; rejects stale results by a signature of the fit-relevant peak fields
+  and the background identity, keeping fill/hkl edits). The optimiser uses
+  Kaufman's variable-projection Jacobian and windowed sparse profiles.
   Project replacement/removal invalidates measurement results or phase-linked
   hkl before project notifications, even when no Viewer exists. Workspace
   unassignment of a scan from Viewer clears its analysis on all axes while
@@ -82,6 +104,16 @@ existing ProjectFileService. Saved projects/tabs retain SessionActions routing.
   scan readers with the project model and records source checksums at import.
   `services.correction` appends replayable per-axis operations to scan metadata;
   cumulative scalar metadata alone is not used to reconstruct corrected scans.
+- `services.reference_peaks` validates, reads and atomically writes reference
+  peak dictionaries without Qt imports. Its legacy resource locator is used
+  only as a read-only fallback. `ui_qt.reference_peaks` chooses the write
+  destination with `QStandardPaths.GenericDataLocation` and the fixed
+  `XRD Combine/pivo.json` suffix, independently of the current executable or
+  QApplication name. Viewer correction and the editor use the same destination.
+  Only a missing user file falls back to the old portable/bundled list;
+  saving creates the user copy, including an empty list. An existing malformed
+  file is not silently replaced with defaults. Reference lists are user-wide,
+  separate from project/tab persistence.
 - `models.viewer.PlotAppearance` holds accepted PyQtGraph custom labels,
   line width, grid/legend and tick visibility. Viewer and structure calculation
   state own separate instances; the plot adapter reads and writes those fields.
@@ -105,7 +137,7 @@ existing ProjectFileService. Saved projects/tabs retain SessionActions routing.
   issues and installs replacement pages only after successful model restoration.
   Old store listeners, auxiliary analysis windows and workers are detached.
   Whole-project files include validated application appearance; tab files keep
-  current appearance and restore shared radiation. Appearance restoration does
+  current appearance and restore the destination instance's radiation. Appearance restoration does
   not overwrite global language/theme/renderer/atom-colour preferences.
 - `xrd_workbench.models.scan` and `xrd_workbench.io` own one-dimensional scan
   data, axis selection, cloning, and format readers/writers.
@@ -114,12 +146,12 @@ existing ProjectFileService. Saved projects/tabs retain SessionActions routing.
   `ScanPath` records per-point drive motion and `MeasurementGeometry` records
   the inner and outer dimensions of a complete measurement.
 - `xrd_workbench.models.viewer` owns toolkit-independent viewer presentation
-  state and numeric navigation geometry. `ProjectStore.viewer` owns its lifetime,
+  state and numeric navigation geometry. The Viewer instance owns its lifetime,
   independently of `ViewerPage`. Assignment creates working scan clones before
   notifications; replacement refreshes clones and angle contexts in the model.
   Unassignment/removal clears object-local presentation and geometry settings.
   Visibility, colours, order, active axes, correction previews, peak-sum display,
-  selection, processing result mode and default background spacing live here.
+  selection, processing result mode and default background spacing (shown as the background change scale, 4 × spacing) live here.
   Plot state contains scales, wavelength, phase rendering parameters, accepted
   manual limit entries and the current measurement/phase viewports. Viewports
   use display coordinates shared by both renderers: log limits remain physical
@@ -127,7 +159,7 @@ existing ProjectFileService. Saved projects/tabs retain SessionActions routing.
   record pan/zoom changes and restore views after their initial draw. Rendering
   caches, source-identity bookkeeping and worker requests are runtime data, excluded from the project-file format.
 - `xrd_workbench.models.pole_state` defines accepted calculated and experimental
-  pole-figure state. `ProjectStore.poles` owns phase/source UIDs, layer roles,
+  pole-figure state. Each Pole figures instance owns phase/source UIDs, layer roles,
   centring, orientation matrices, display settings, accepted ranges and manual
   experimental geometry. Unassignment, replacement and overlay promotion happen
   before notifications, including when no pole page exists. Removing a primary
@@ -141,7 +173,7 @@ existing ProjectFileService. Saved projects/tabs retain SessionActions routing.
   expand one axis to fit the saved view. The compact structure preview owns a
   separate `StructureViewState` in the calculated pole state; its orientation
   still follows the pole controller.
-- `xrd_workbench.models.structures_state`, owned by `ProjectStore.structures`,
+- `xrd_workbench.models.structures_state`, owned by each Structures instance,
   holds the assigned phase, structure orientation, component/site visibility and
   styling, display options and numeric camera state. Pan is normalized to canvas
   width/height so a different widget size preserves relative displacement.
@@ -152,7 +184,7 @@ existing ProjectFileService. Saved projects/tabs retain SessionActions routing.
   `(hkl, radiation, wavelength)`, and active subtab. Replacement/unassignment
   clears source-local geometry, styles, navigation, selection and reflection
   caches before notifications. General display/calculation options remain.
-- `xrd_workbench.models.rsm_state`, owned by `ProjectStore.rsm`, holds effective
+- `xrd_workbench.models.rsm_state`, owned by each RSM instance, holds effective
   experimental sources, accepted XY angle series and the derived field, coordinate
   mode, intensity scale, colour map, extent, overlay phase and sample orientation.
   Calculated state holds the source, accepted orientation, target, per-coordinate
@@ -228,17 +260,30 @@ existing ProjectFileService. Saved projects/tabs retain SessionActions routing.
   comparison, reference-peak editor, application themes, and Qt controls.
 - `xrd_workbench.ui_qt.plot_renderer` selects PyQtGraph by default and owns the
   persisted diagnostic Matplotlib override exposed from the About window.
-- `xrd_workbench.indexing` contains GUI-independent, experimental Visser and
+- `xrd_workbench.indexing` contains the GUI-independent Visser and
   Boultif–Louër numerical methods, shared scientific models, service validation,
   bibliography, and Niggli reduction. Its public residual convention is
-  observed minus calculated. Original candidate bases and hkl are retained;
-  reduced metrics and verified integer basis transforms identify equivalents.
-- `ui_qt.debug_features` owns the persisted, initially disabled indexation
-  opt-in. `ui_qt.indexing_dialog` snapshots primary session peaks through the
+  observed minus calculated. `dichotomy` is the exhaustive interval search in
+  reciprocal-metric space (no I/O, no refinement); `indexing_boultif_louer`
+  prepares lines, runs the system/shell strategy, refines, reviews and ranks;
+  `lattice` holds calculated lines with cell-derived index ranges, one-to-one
+  matching, M(N)/F(N) and reduced-cell comparison shared by both methods;
+  `zero_shift` is the reflection-pair estimate. Progress is reported to the
+  service through a plain callback receiving dictionaries. Boultif–Louër
+  records a status per system and zero hypothesis (`completed`,
+  `stopped_after_solution`, `domain_limit`) with the volume covered; the
+  service derives `search_status` and `exhaustive_search` from them (Visser:
+  `zone_search`, never exhaustive).
+- Indexing is available by default: the peak table always offers
+  **Index cell…**; the former `debug/indexation_enabled` QSettings key is no
+  longer read. `ui_qt.indexing_dialog` snapshots primary session peaks through the
   Viewer adapter and uses a Python worker plus GUI timer polling. Workers
   receive no Qt objects; cancellation checks occur in numerical loops.
   Viewer invalidates changed sources and transfers accepted assignments by
   stable peak ID after the existing Cell Phase editor confirms the phase.
+  Its input page groups settings and peaks in a vertical splitter;
+  a separate results page splits the candidate and reflection tables. Numeric
+  fields keep their natural width, and notes stay on the input page.
   `pyqtgraph_pole` is the calculated-pole surface;
   `pyqtgraph_experimental` draws the original measured polar cells;
   `pyqtgraph_viewer` renders the main one-dimensional Viewer. The shared
@@ -290,7 +335,54 @@ calculations. A hidden Viewer with a running QThreadPool is retired after that
 pool completes, avoiding a blocking pool destructor in the reset command.
 Accepted project analysis and source objects are not modified by a reset.
 
+## Tab identity and persistence
+
+`MainWindow.pages` and tab-bar data use stable instance IDs. The model registry
+records tab order and the active ID. Context menus capture the clicked header's
+ID before an action runs; imports capture their destination instance. Navigation
+targets the current or most recently used instance of the requested type.
+
+`WorkspaceContext.replace_scan` creates a local source-document overlay and
+refreshes the instance's working scan. The shared project document is unchanged.
+Unassignment clears the overlay and local analysis. Explicit project-source
+changes invalidate dependent state across all instances. Default workspace
+recreation reattaches the overlays, retaining accepted corrections and analysis.
+Page-owned workers, listeners and auxiliary windows are retired per instance.
+
+Session schema 4 contains source records once and an ordered `tabs` list. Each
+record contains its ID/type, assignments, accepted state, radiation, Viewer item
+settings, analysis and additional working-scan correction steps. Runtime caches
+and callbacks remain excluded. Local correction histories must extend the shared
+source recipe; only the suffix is replayed over the restored common source.
+Acceptance of a changed source drops local replacements and stale analysis.
+
+The existing explicit typed codec and ownership validator validate each instance.
+Sources are verified and reconstructed before accepted states are attached. Schema
+1 uses the retained legacy loader and copies its shared radiation into separate
+instance models. Single-tab loading stages a full store copy, remaps only source
+identities, and replaces one destination instance while preserving its ID/order.
+The incoming tab's radiation belongs only to that destination.
+
 `ui_qt.hkl_editor` supplies the shared labelled Miller-index controls.
 Measured pole and rocking services transform only acquired samples using the
 existing four-circle and RSM geometry. Grid readers and powder/structure
 calculations keep their existing algorithms.
+
+## Tab closure and rendering policy
+
+`ProjectStore.close_instance` preserves at least one instance of each type and
+chooses the next active identity by tab order. The shell removes and retires the
+clicked page, clears its navigation target and keeps all project documents.
+Queued imports with a removed target are discarded. Runtime result fingerprints
+cover accepted peaks/backgrounds, local correction recipes and unapplied Viewer
+transforms. Successful project saves/loads checkpoint all instances; single-tab
+saves/loads checkpoint that instance only. These fingerprints are never written
+to session files.
+
+`DebugFeatures` persists the two WBOIT flags in application QSettings. All
+`StatefulCrystalCanvas` widgets bind to the same controller. The canvas injects
+the policy on every `set_display_options`, including full DisplayOptions
+replacement. This also covers new/restored widgets without work on every paint
+frame. The host subclass suppresses the library's local quality menu; unit-cell-gui
+itself is unchanged. The library retains its colour-only and Always-priority
+rendering rules.

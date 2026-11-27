@@ -1,4 +1,4 @@
-"""PySide6 controls for the shared radiation-settings model."""
+"""PySide6 controls for one workspace's radiation-settings model."""
 
 from __future__ import annotations
 

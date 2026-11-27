@@ -1,4 +1,4 @@
-"""Validated common API around the two experimental numerical methods."""
+"""Validated common API around the two indexing methods."""
 
 from dataclasses import asdict, replace
 import math
@@ -7,6 +7,7 @@ import numpy as np
 from . import indexing_visser as visser
 from . import indexing_boultif_louer as dichotomy
 from .models import Candidate, IndexingCancelled, IndexingError, IndexingRequest, IndexingResult
+from .lattice import primitive_reciprocal
 from .reduction import cell_from_metric, matrix_tuple, reduce_metric
 
 METHODS = {"visser": visser, "boultif_louer": dichotomy}
@@ -37,7 +38,8 @@ def _metric_system(direct):
     return "triclinic"
 
 
-def run_indexing(request: IndexingRequest, cancel=None) -> IndexingResult:
+def run_indexing(request: IndexingRequest, cancel=None, progress=None) -> IndexingResult:
+    """``progress`` (optional) receives dictionaries describing the search stage."""
     def check():
         if cancel is not None and cancel.is_set():
             raise IndexingCancelled()
@@ -64,7 +66,7 @@ def run_indexing(request: IndexingRequest, cancel=None) -> IndexingResult:
         settings = request.settings or visser.VisserSettings()
         if not isinstance(settings, visser.VisserSettings):
             raise IndexingError("invalid_settings", reason="VisserSettings required")
-        required = settings.search_peak_count
+        required = settings.min_required_peaks
     else:
         settings = request.settings or dichotomy.BoultifLouerSettings()
         if not isinstance(settings, dichotomy.BoultifLouerSettings):
@@ -73,18 +75,24 @@ def run_indexing(request: IndexingRequest, cancel=None) -> IndexingResult:
     if len(enabled) < required:
         raise IndexingError("too_few_lines", required=required, actual=len(enabled))
     try:
-        indexer = (visser.VisserIndexer if request.method == "visser"
-                   else dichotomy.BoultifLouerIndexer)(settings, cancel_check=check)
-        raw = indexer.index(tuple(p for _, p in enabled), input_kind=request.input_kind,
-                            wavelength=wavelength)
+        if request.method == "visser":
+            indexer = visser.VisserIndexer(settings, cancel_check=check, progress=progress)
+        else:
+            indexer = dichotomy.BoultifLouerIndexer(settings, cancel_check=check, progress=progress)
     except ValueError as error:
         raise IndexingError("invalid_settings", reason=str(error)) from error
+    # Only settings validation belongs to the invalid_settings message. An
+    # unexpected error during the search must reach the calculation boundary.
+    raw = indexer.index(tuple(p for _, p in enabled), input_kind=request.input_kind,
+                        wavelength=wavelength)
     candidates = []
     for candidate in raw.candidates:
         check()
         reciprocal = np.asarray(candidate.reciprocal_metric)
         direct = np.linalg.inv(reciprocal)
-        reduced = reduce_metric(reciprocal)
+        centring = getattr(candidate, "centring", "P")
+        # The reduced cell is that of the lattice: the primitive cell of a centred one.
+        reduced = reduce_metric(primitive_reciprocal(reciprocal, centring))
         lines = []
         for line in candidate.indexed_lines:
             original_index, peak = enabled[line.observed_index]
@@ -105,19 +113,33 @@ def run_indexing(request: IndexingRequest, cancel=None) -> IndexingResult:
             tuple(lines), unindexed, candidate.indexed_search_lines, candidate.m20,
             getattr(candidate, "f20", None), getattr(candidate, "n20", getattr(candidate, "n20_possible", None)),
             candidate.q20, getattr(candidate, "zero_shift_deg", 0.0),
+            merit_lines=getattr(candidate, "merit_lines", None), centring=centring,
             diagnostics={"rms_normalized_residual": candidate.rms_normalized_residual,
                          "mean_abs_delta_q": candidate.mean_abs_delta_q,
-                         "spurious_search_lines": getattr(candidate, "spurious_search_lines", None)}))
+                         "spurious_search_lines": getattr(candidate, "spurious_search_lines", None),
+                         "equivalent_descriptions": getattr(candidate, "equivalent_descriptions", 0)}))
     # Mark equivalent representations without concealing alternative candidates.
     candidates = [replace(c, equivalent_ranks=tuple(other.rank for other in candidates
                   if other.rank != c.rank and np.allclose(c.reduced.direct_metric,
                   other.reduced.direct_metric, rtol=1e-6, atol=1e-5))) for c in candidates]
     module = METHODS[request.method]
-    references = ((module.VISSER_PUBLICATION, module.DE_WOLFF_PUBLICATION)
-                  if request.method == "visser" else (*module.METHOD_PUBLICATIONS,
-                  module.DE_WOLFF_PUBLICATION, module.SMITH_SNYDER_PUBLICATION))
+    if request.method == "visser":
+        references = (module.VISSER_PUBLICATION, module.DE_WOLFF_PUBLICATION,
+                      module.SMITH_SNYDER_PUBLICATION)
+    else:
+        references = (*module.METHOD_PUBLICATIONS, module.DE_WOLFF_PUBLICATION,
+                      module.SMITH_SNYDER_PUBLICATION)
+        if settings.estimate_zero_shift:
+            references += (module.ZERO_SHIFT_PUBLICATION,)
     diagnostics = asdict(raw.diagnostics)
-    diagnostics.update(settings=asdict(settings), experimental=True, exhaustive_search=False,
+    # The dichotomy search covers its volume range only when every system and
+    # zero hypothesis completed its plan (no early stop after a solution, no
+    # domain limit). Visser's zone method never claims completeness.
+    if request.method == "boultif_louer":
+        status = diagnostics["search_status"]
+    else:
+        status = diagnostics["search_status"] = "zone_search"
+    diagnostics.update(settings=asdict(settings), exhaustive_search=status == "completed",
                        disabled_peak_ids=[p.peak_id for p in request.peaks if not p.enabled],
                        delta_convention="observed - calculated")
     return IndexingResult(raw.method_id, raw.method_name, references, request,

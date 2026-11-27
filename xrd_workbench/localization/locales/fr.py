@@ -26,6 +26,8 @@ STRINGS: dict[str, str] = {
     "qt.theme_dark": "Sombre",
     "qt.theme_save_error": "Impossible d’enregistrer le thème.",
     "qt.reference_edit_note": "Double-cliquez sur un nom ou un angle pour le modifier. Les changements sont enregistrés uniquement avec Enregistrer.",
+    "qt.reference_clear_fields": "Effacer les champs",
+    "qt.reference_unadded_draft": "Ajoutez le nouveau pic de référence ou effacez les champs avant d’enregistrer.",
     "qt.reference_invalid": "Ligne {row} : saisissez un nom et une valeur numérique 2θ finie.",
     "qt.reference_duplicate": "Ligne {row} : le nom « {name} » existe déjà. Utilisez un autre nom ou modifiez l’entrée existante.",
     "text.view_along_h_k_l_normal": "Vue selon la normale (h k l)",
@@ -459,6 +461,16 @@ STRINGS: dict[str, str] = {
     "qt.correction_saved": "Les données décalées ont été enregistrées sous {name}.",
     "qt.correction_peak_aligned": "Centre du pic {centre}° aligné sur {target}° ; décalage X {shift}°.",
     "qt.radiation_other": "Autre…",
+    "workspace.new": "Ouvrir une nouvelle section",
+    "workspace.duplicate": "Dupliquer",
+    "workspace.close": "Fermer",
+    "workspace.close_last": "Conserver au moins un onglet de chaque type.",
+    "workspace.close_unsaved": "Fermer {title} ? Le traitement et l’analyse non enregistrés dans cet onglet seront perdus. Les sources restent dans les données du projet.",
+    "qt.debug_transparency": "Transparence 3D",
+    "qt.debug_oit_rotate": "Weighted Blended OIT pendant la rotation",
+    "qt.debug_oit_always": "Weighted Blended OIT en permanence",
+    "qt.debug_oit_note": "S’applique à toutes les vues 3D en mode couleur. Le mode permanent est prioritaire. Les réglages sont conservés entre les lancements.",
+    "workspace.limit": "Un projet peut contenir au maximum 256 onglets.",
 }
 
 __all__ = ["STRINGS"]

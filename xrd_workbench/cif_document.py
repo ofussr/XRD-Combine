@@ -142,16 +142,30 @@ def _localized_crystal_error(error: XRDDataError) -> str:
             f"Des paramètres de maille sont absents du CIF : {joined}",
             f"В CIF отсутствуют параметры ячейки: {joined}",
         )
-    if error.code == "crystal_non_p1_without_symmetry":
-        group = error.context.get("space_group", "")
-        return localised(
-            f"The CIF declares the non-P1 space group {group!r} but contains no "
-            "explicit symmetry operations. Calculating it as P1 would be incorrect.",
-            f"Le CIF déclare le groupe d’espace non P1 {group!r}, mais ne contient "
-            "aucune opération de symétrie explicite. Un calcul en P1 serait incorrect.",
-            f"В CIF указана непримитивная группа {group!r}, но отсутствуют явные "
-            "операции симметрии. Расчёт как P1 был бы некорректен.",
-        )
+    symmetry_messages = {
+        "crystal_symmetry_unsupported": (
+            "Unrecognised space-group setting: {group}. Supply explicit symmetry operations.",
+            "Réglage du groupe d’espace non reconnu : {group}. Fournissez les opérations de symétrie.",
+            "Не удалось распознать установку пространственной группы: {group}. Укажите операции симметрии явно.",
+        ),
+        "crystal_symmetry_conflict": (
+            "Conflicting space-group declarations: {group}.",
+            "Déclarations de groupe d’espace contradictoires : {group}.",
+            "Противоречивые обозначения пространственной группы: {group}.",
+        ),
+        "crystal_symmetry_metric": (
+            "The cell parameters are incompatible with the space-group setting: {group}.",
+            "Les paramètres de maille sont incompatibles avec le réglage du groupe d’espace : {group}.",
+            "Параметры ячейки несовместимы с установкой пространственной группы: {group}.",
+        ),
+        "crystal_symmetry_ambiguous": (
+            "Ambiguous space-group setting: {group}. Specify a Hall symbol, setting or symmetry operations.",
+            "Réglage du groupe d’espace ambigu : {group}. Indiquez un symbole de Hall, le réglage ou les opérations de symétrie.",
+            "Неоднозначная установка пространственной группы: {group}. Укажите символ Холла, установку или операции симметрии.",
+        ),
+    }
+    if error.code in symmetry_messages:
+        return localised(*symmetry_messages[error.code]).format(group=error.context["space_group"])
     return str(error)
 
 
@@ -164,10 +178,6 @@ def load_cif_document(path: str | Path) -> CifDocument:
         crystal = Crystal.from_cif(data)
     except XRDDataError as exc:
         raise ValueError(_localized_crystal_error(exc)) from exc
-    symmetry_operations = data.loop_column(
-        "_space_group_symop_operation_xyz",
-        "_symmetry_equiv_pos_as_xyz",
-    ) or ["x,y,z"]
     diffraction = DiffractionStructure(
         name=crystal.formula or source.stem,
         cell=(
@@ -189,6 +199,6 @@ def load_cif_document(path: str | Path) -> CifDocument:
             )
             for atom in crystal.atoms
         ],
-        symmetry_operations=list(symmetry_operations),
+        symmetry_operations=list(crystal.symmetry_expressions),
     )
     return CifDocument(source, data, crystal, diffraction)

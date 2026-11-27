@@ -112,14 +112,21 @@ def test_rocking_and_grid_modes_replace_only_assignments(tmp_path):
     assert set(store.assignments[RSM])=={rocking.uid}
 
 
-def test_legacy_unsupported_rsm_assignment_keeps_document_and_loads_other_workspaces(tmp_path):
+@pytest.mark.parametrize('schema', [1, 2])
+def test_unsupported_saved_rsm_assignment_keeps_document_and_loads_other_workspaces(tmp_path, schema):
     import json
     path=tmp_path/'phi.xrdml';write_xrdml(path)
     store=ProjectStore();service=files();doc=service.load_path(store,path)[0]
     store.assign(doc.uid,VIEWER)
-    saved=tmp_path/'legacy.xrdproject';write_session(saved,store,RadiationSettings())
-    manifest=json.loads(saved.read_text())
-    manifest['assignments'][RSM]=[doc.uid]  # Allowed by the 3.0.1 project tree.
+    from xrd_workbench.services.sessions import _snapshot_v1
+    saved=tmp_path/'legacy.xrdproject'
+    if schema == 1:
+        manifest=_snapshot_v1(store,RadiationSettings(),saved)
+        manifest['assignments'][RSM]=[doc.uid]  # Allowed by the 3.0.1 project tree.
+    else:
+        write_session(saved,store,RadiationSettings())
+        manifest=json.loads(saved.read_text())
+        manifest['tabs'][3]['assignments']=[doc.uid]
     saved.write_text(json.dumps(manifest))
     loaded=load_session(saved,service)
     assert loaded.store.is_assigned(doc.uid,VIEWER)

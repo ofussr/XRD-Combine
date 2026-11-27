@@ -35,7 +35,9 @@ def window(project, tmp_path, monkeypatch):
     app.processEvents()
     yield current
     current.close()
-    current.pages[VIEWER]._phase_thread_pool.waitForDone(5000)
+    for uid, page in current.pages.items():
+        if current.project.instance(uid).kind == VIEWER:
+            page._phase_thread_pool.waitForDone(5000)
     current.deleteLater()
     theme.set_mode('system', persist=False)
     theme.deleteLater()
@@ -48,10 +50,12 @@ def window(project, tmp_path, monkeypatch):
 def ready(window):
     from PySide6.QtTest import QTest
     deadline = monotonic() + 10
-    while (window.structure_preparation.busy or window.pages[VIEWER]._pending_row_jobs) and monotonic() < deadline:
+    viewers = [page for uid, page in window.pages.items() if window.project.instance(uid).kind == VIEWER]
+    while (window.structure_preparation.busy or any(page._pending_row_jobs for page in viewers)) and monotonic() < deadline:
         QTest.qWait(10)
     assert not window.structure_preparation.busy
-    window.pages[VIEWER]._phase_thread_pool.waitForDone(5000)
+    for page in viewers:
+        page._phase_thread_pool.waitForDone(5000)
     QApplication.instance().processEvents()
 
 

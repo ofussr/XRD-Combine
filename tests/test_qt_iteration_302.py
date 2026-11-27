@@ -40,6 +40,49 @@ def test_cell_phase_system_filters_preserve_group_and_parameters():
         dialog.close()
 
 
+@pytest.mark.parametrize(("system", "cell", "number", "choice"), [
+    ("triclinic", (4., 5., 6., 84., 102., 110.), 1, ""),
+    ("monoclinic", (4., 5., 6., 104., 90., 90.), 10, "a"),
+    ("monoclinic", (4., 5., 6., 90., 104., 90.), 10, "b"),
+    ("monoclinic", (4., 5., 6., 90., 90., 104.), 10, "c"),
+    ("orthorhombic", (4., 5., 6., 90., 90., 90.), 47, ""),
+    ("tetragonal", (4., 4., 6., 90., 90., 90.), 123, ""),
+    ("trigonal", (4., 4., 6., 90., 90., 120.), 164, ""),
+    ("hexagonal", (4., 4., 6., 90., 90., 120.), 191, ""),
+    ("cubic", (5., 5., 5., 90., 90., 90.), 221, ""),
+])
+def test_indexed_cell_presets_compatible_group_and_filter(system, cell, number, choice):
+    from xrd_workbench.space_groups import setting_from_user_text
+    from xrd_workbench.ui_qt.project_panel import CellPhaseDialog
+    app = QApplication.instance() or QApplication([])
+    dialog = CellPhaseDialog(initial_cell=cell, initial_system=system)
+    try:
+        selected = {name for name, check in dialog.system_checks.items() if check.isChecked()}
+        assert selected == {system}
+        setting = setting_from_user_text(dialog.group_combo.currentText())
+        assert (setting.number, setting.choice) == (number, choice)
+        assert all(setting_from_user_text(dialog.group_combo.itemText(i)).crystal_system == system
+                   for i in range(dialog.group_combo.count()))
+        assert tuple(field.value() for field in dialog.cell_inputs) == cell
+    finally:
+        dialog.close()
+
+
+def test_nonstandard_indexed_basis_is_not_changed_to_match_default():
+    from xrd_workbench.ui_qt.project_panel import CellPhaseDialog
+    app = QApplication.instance() or QApplication([])
+    # The unique tetragonal axis is not c in this imported basis.
+    cell = (4., 7., 4., 90., 90., 90.)
+    dialog = CellPhaseDialog(initial_cell=cell, initial_system="tetragonal")
+    try:
+        assert dialog.system_checks["tetragonal"].isChecked()
+        assert dialog.group_combo.currentText() == ""
+        assert all(field.isEnabled() for field in dialog.cell_inputs)
+        assert tuple(field.value() for field in dialog.cell_inputs) == cell
+    finally:
+        dialog.close()
+
+
 def test_cell_phase_typed_groups_and_dependent_fields_round_trip(tmp_path):
     from PySide6.QtTest import QTest
     from xrd_workbench.localization import set_language
@@ -212,15 +255,18 @@ def test_reset_returns_while_old_viewer_worker_is_still_running(window):
         QApplication.instance().processEvents()
 
 
-def test_radiation_sync_reaches_replaced_rsm_page(window,monkeypatch):
+def test_replaced_rsm_page_uses_only_its_own_radiation(window,monkeypatch):
     ready(window)
     window.sections.setCurrentIndex(window.WORKSPACES.index(RSM))
     assert window.reset_tab()
     replacement=window.pages[RSM]
     calls=[]
-    monkeypatch.setattr(replacement,'radiation_changed',lambda:calls.append(True))
+    monkeypatch.setattr(replacement.experimental,'draw',lambda:calls.append('experimental'))
+    monkeypatch.setattr(replacement.calculated,'draw',lambda:calls.append('calculated'))
     window.pages[VIEWER].radiation_selector.radiation_changed.emit()
-    assert calls==[True]
+    assert calls==[]
+    replacement.radiation_selector.radiation_changed.emit()
+    assert calls==['experimental','calculated']
 
 
 def test_rocking_mode_returns_to_editable_xy_series(window,tmp_path):

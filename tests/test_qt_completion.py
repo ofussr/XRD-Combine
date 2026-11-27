@@ -404,7 +404,7 @@ class NativeCompletionTests(unittest.TestCase):
         with patch('xrd_workbench.ui_qt.main_window.DebugDialog') as debug:
             debug.return_value.exec.return_value = QDialog.DialogCode.Accepted
             debug.return_value.selected_renderer.return_value = 'matplotlib'
-            debug.return_value.selected_indexation_enabled.return_value = False
+            debug.return_value.selected_render_policy.return_value = {'when_rotate': True, 'always': False}
             self.window.open_debug()
         self.application.processEvents()
         self.assertEqual(page.plot_renderer, 'matplotlib')

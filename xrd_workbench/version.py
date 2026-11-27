@@ -1,3 +1,3 @@
 """Application version kept independently from either GUI implementation."""
 
-APP_VERSION = "3.0.2"
+APP_VERSION = "3.0.3"

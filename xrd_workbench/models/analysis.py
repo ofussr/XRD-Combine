@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Callable, Iterable, Iterator
 
 import numpy as np
 
-from .background import BackgroundAnchors
+from .background import BackgroundAnchors, FittedBackground
+
+Background = BackgroundAnchors | FittedBackground
+PEAK_ERROR_NAMES = frozenset({"center", "height", "fwhm", "area", "sigma", "gamma", "asymmetry"})
+ASYMMETRY_RANGE = (0.2, 5.0)
 
 
 def readonly_array(values: np.ndarray) -> np.ndarray:
@@ -38,10 +42,27 @@ class SessionPeak:
     hkl_assignments: tuple[tuple[str, int, int, int], ...] = ()
     source_sigma: float = 0.0
     source_gamma: float = 0.0
+    # False for a drawn or searched peak not yet refined by Do Fit.
+    refined: bool = True
+    # Background level the user indicated when drawing the peak.
+    hint_level: float | None = None
+    # Standard errors from the joint refinement, in source units.
+    errors: dict[str, float] = field(default_factory=dict)
+    # Split Voigt: low-angle widths are this many times the high-angle widths.
+    asymmetry: float | None = None
+    # The user forbade an asymmetric profile for this peak.
+    symmetric_only: bool = False
+    # Largest FWHM Do Fit may give this peak, fixed when it is drawn or found
+    # (five times its FWHM then). A narrow peak cannot grow, Do Fit after
+    # Do Fit, into a broad band that takes over the background; to make it
+    # broad, redraw it. None (older files): set from the current width at the
+    # next Do Fit.
+    max_fwhm: float | None = None
 
     def __post_init__(self) -> None:
         for name in ("source_x", "source_background", "source_profile"):
             object.__setattr__(self, name, readonly_array(getattr(self, name)))
+        object.__setattr__(self, "errors", dict(self.errors))
 
 
 @dataclass(frozen=True)
@@ -67,7 +88,7 @@ class MeasurementAnalysis:
 
     def __init__(self) -> None:
         self._peaks: dict[int, SessionPeak] = {}
-        self._backgrounds: dict[tuple[str, str], BackgroundAnchors] = {}
+        self._backgrounds: dict[tuple[str, str], Background] = {}
         self._next_peak_number = 1
         self._listeners: list[AnalysisListener] = []
         self._batch_depth = 0
@@ -78,7 +99,7 @@ class MeasurementAnalysis:
         return tuple(self._peaks.values())
 
     @property
-    def backgrounds(self) -> tuple[tuple[str, BackgroundAnchors], ...]:
+    def backgrounds(self) -> tuple[tuple[str, Background], ...]:
         return tuple((uid, value) for (uid, _axis), value in self._backgrounds.items())
 
     @property
@@ -155,7 +176,14 @@ class MeasurementAnalysis:
     def accept_peak(self, scan_uid: str, axis_name: str, *, center_tolerance: float,
                     manual: bool = False, replace_number: int | None = None,
                     **values) -> SessionPeak | None:
-        """Accept a preview, suppressing duplicates and retaining IDs on redraw."""
+        """Accept a preview: suppress duplicate found peaks, retain IDs on redraw.
+
+        A drawn component (``manual``) is always added unless ``replace_number``
+        names the peak being redrawn: a broad component drawn under a narrow
+        one has the same centre but is a different component.
+        """
+        if manual and replace_number is None:
+            return self.add_peak(scan_uid, axis_name, **values)
         if replace_number is not None:
             existing = self.peak(replace_number, scan_uid)
             if existing is None or existing.axis_name != axis_name:
@@ -168,7 +196,7 @@ class MeasurementAnalysis:
         return self.add_peak(scan_uid, axis_name, **values)
 
     def commit_fit(self, peaks: Iterable[SessionPeak], *, scan_uid: str,
-                   axis_name: str, background: BackgroundAnchors | None) -> None:
+                   axis_name: str, background: Background | None) -> None:
         """Commit a completed joint fit once, preserving unrelated measurements."""
         peaks = tuple(peaks)
         for peak in peaks:
@@ -237,10 +265,10 @@ class MeasurementAnalysis:
                 if retained != peak.hkl_assignments:
                     self.update_peak(peak.number, hkl_assignments=retained)
 
-    def background_for(self, scan_uid: str, axis_name: str) -> BackgroundAnchors | None:
+    def background_for(self, scan_uid: str, axis_name: str) -> Background | None:
         return self._backgrounds.get((scan_uid, axis_name))
 
-    def set_background(self, scan_uid: str, background: BackgroundAnchors) -> None:
+    def set_background(self, scan_uid: str, background: Background) -> None:
         self._backgrounds[(scan_uid, background.axis_name)] = background
         self._changed(scan_uid)
 
@@ -248,10 +276,11 @@ class MeasurementAnalysis:
         if self._backgrounds.pop((scan_uid, axis_name), None) is not None:
             self._changed(scan_uid)
 
-    def exclude_background_region(self, scan_uid: str, axis_name: str, low: float, high: float) -> None:
-        background = self.background_for(scan_uid, axis_name)
-        if background is not None:
-            self.set_background(scan_uid, background.without_region(low, high))
+    def set_symmetric_only(self, scan_uid: str, number: int, symmetric: bool) -> None:
+        """Forbid (or allow again) an asymmetric profile; takes effect at Do Fit."""
+        peak = self.peak(number, scan_uid)
+        if peak is not None and peak.symmetric_only != bool(symmetric):
+            self.update_peak(number, scan_uid=scan_uid, symmetric_only=bool(symmetric))
 
     def invalidate_measurement(self, scan_uid: str) -> None:
         with self.batch():

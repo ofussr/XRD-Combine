@@ -103,7 +103,7 @@ def test_oversized_session_numbers_produce_format_errors(project, tmp_path):
     target = tmp_path/'huge.xrdproject'
     for value in (10**400, -(10**400)):
         data = snapshot(store, RadiationSettings(), target)
-        data['states']['viewer']['fields']['plot']['fields']['vertical_offset'] = value
+        data['tabs'][0]['state']['fields']['plot']['fields']['vertical_offset'] = value
         target.write_text(json.dumps(data))
         with pytest.raises(SessionFormatError):
             load_session(target, service)
@@ -203,7 +203,7 @@ def test_session_file_rejects_invalid_background_before_restoring_analysis(proje
                    {'fit_correction_x': np.array([29., 27.]), 'fit_correction_y': np.array([1., 2.])}):
         modified = copy.deepcopy(data)
         # Background records are (document UID, BackgroundAnchors) pairs.
-        background = modified['analysis']['backgrounds'][0]['tuple'][1]
+        background = modified['tabs'][0]['analysis']['backgrounds'][0]['tuple'][1]
         background['fields'].update({key: encode(value) for key, value in fields.items()})
         target.write_text(json.dumps(modified))
         with pytest.raises(SessionFormatError):
@@ -249,7 +249,8 @@ def project(tmp_path):
     store.analysis.add_peak(derived.uid, '2Theta', source_center=28.5, source_x=x,
         source_background=x*.1, source_profile=np.exp(-(x-28.5)**2), source_height=4, source_area=6,
         source_fwhm=.3, kind='ka2', parent_number=first.number)
-    store.analysis.set_background(derived.uid, BackgroundAnchors('2Theta', .5, x, x*.1).with_local_level(28, 3, .5))
+    store.analysis.set_background(derived.uid, BackgroundAnchors('2Theta', .5, x, x*.1,
+                                                                 local_levels=((28., .5, 0.2, 0.),)))
     store.analysis.reserve_peak_numbers(51)
     store.structures.viewer.camera.zoom = 1.8
     store.structures.viewer.atom_component_visibility = {'Si1:Si': False}
@@ -427,13 +428,13 @@ def test_bad_manifest_never_replaces_existing_save(project, tmp_path, fault):
     if fault == 'schema':
         data['schema_version'] = 999
     elif fault == 'model':
-        data['states'][VIEWER]['model'] = 'os.system'
+        data['tabs'][0]['state']['model'] = 'os.system'
     elif fault == 'viewport':
-        data['states'][RSM]['fields']['calculated']['fields']['viewports']['angular'] = encode(((3, 2), (0, 1)))
+        data['tabs'][3]['state']['fields']['calculated']['fields']['viewports']['angular'] = encode(((3, 2), (0, 1)))
     elif fault == 'parent':
         data['documents'][0]['parent_uid'] = data['documents'][0]['uid']
     elif fault == 'assignment':
-        data['assignments'][STRUCTURES] = [scan.uid]
+        data['tabs'][1]['assignments'] = [scan.uid]
     elif fault == 'application':
         data['application'] = {'language': 'unknown'}
     else:

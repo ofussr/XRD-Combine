@@ -1,0 +1,1095 @@
+{
+  "format": "xrd-combine-session",
+  "schema_version": 1,
+  "application_version": "3.0.2",
+  "scope": "project",
+  "documents": [
+    {
+      "uid": "683aaad7019447e2a76217fd50a243ea",
+      "kind": "scan",
+      "name": "scan",
+      "parent_uid": null,
+      "source": {
+        "relative": "источники/scan.xy",
+        "absolute": "/legacy-xrd-fixture/источники/scan.xy",
+        "sha256": "b51ba41f452d8f856e696fb8bcba0b43430d4cc4aee97e2fd6310300a41577c5"
+      },
+      "recipe": {
+        "index": 0,
+        "axis_name": "2Theta",
+        "text_axis": "2Theta",
+        "axis_assumed": false,
+        "steps": []
+      },
+      "derived": false
+    },
+    {
+      "uid": "798266a5b0ee418c8bb547a280208919",
+      "kind": "cif",
+      "name": "Si",
+      "parent_uid": null,
+      "source": {
+        "relative": "источники/silicon.cif",
+        "absolute": "/legacy-xrd-fixture/источники/silicon.cif",
+        "sha256": "b3e66a26f5db5aef5fef8cc8f0c13c1243ac04d6ea9dc19885a3d6665ec5aab4"
+      },
+      "recipe": {},
+      "derived": false
+    },
+    {
+      "uid": "f82ddc4aabf54416b62979257f3205e4",
+      "kind": "cell_phase",
+      "name": "ручная ячейка",
+      "parent_uid": null,
+      "source": null,
+      "recipe": {
+        "hall_number": 1,
+        "cell": [
+          4,
+          4,
+          4,
+          90,
+          90,
+          90
+        ],
+        "name": "ручная ячейка"
+      },
+      "derived": false
+    },
+    {
+      "uid": "37a8373e834241c4a343725733baae61",
+      "kind": "scan",
+      "name": "scan shifted",
+      "parent_uid": "683aaad7019447e2a76217fd50a243ea",
+      "source": {
+        "relative": "источники/scan.xy",
+        "absolute": "/legacy-xrd-fixture/источники/scan.xy",
+        "sha256": "b51ba41f452d8f856e696fb8bcba0b43430d4cc4aee97e2fd6310300a41577c5"
+      },
+      "recipe": {
+        "index": 0,
+        "axis_name": "2Theta",
+        "text_axis": "2Theta",
+        "axis_assumed": false,
+        "steps": [
+          {
+            "axis_name": "2Theta",
+            "x_shift": 0.2,
+            "x_scale": 1.03,
+            "y_shift": -2,
+            "y_factor": 1.5,
+            "shift_omega_half": true
+          },
+          {
+            "axis_name": "2Theta",
+            "x_shift": -0.1,
+            "x_scale": 0.97,
+            "y_shift": 4,
+            "y_factor": 2,
+            "shift_omega_half": true
+          }
+        ]
+      },
+      "derived": true
+    }
+  ],
+  "assignments": {
+    "viewer": [
+      "683aaad7019447e2a76217fd50a243ea",
+      "798266a5b0ee418c8bb547a280208919",
+      "f82ddc4aabf54416b62979257f3205e4",
+      "37a8373e834241c4a343725733baae61"
+    ],
+    "structures": [
+      "798266a5b0ee418c8bb547a280208919"
+    ],
+    "poles": [
+      "798266a5b0ee418c8bb547a280208919",
+      "f82ddc4aabf54416b62979257f3205e4"
+    ],
+    "rsm": [
+      "683aaad7019447e2a76217fd50a243ea",
+      "798266a5b0ee418c8bb547a280208919"
+    ]
+  },
+  "states": {
+    "viewer": {
+      "model": "ViewerState",
+      "fields": {
+        "plot": {
+          "model": "ViewerPlotState",
+          "fields": {
+            "phase_layout": "overlay",
+            "phase_style": "sticks",
+            "intensity_scale": "linear",
+            "x_display_mode": "angle",
+            "display_wavelength": 1.54056,
+            "vertical_offset": 0.0,
+            "phase_height_percent": 25.0,
+            "overlay_single_line": true,
+            "overlay_height_percent": 10.0,
+            "axes_linked": true,
+            "profile_fwhm": 0.12,
+            "manual_limits": {
+              "tuple": [
+                null,
+                null,
+                null,
+                null
+              ]
+            },
+            "viewport": {
+              "model": "ViewerViewport",
+              "fields": {
+                "x": {
+                  "tuple": [
+                    22,
+                    35
+                  ]
+                },
+                "y": {
+                  "tuple": [
+                    1,
+                    90
+                  ]
+                }
+              }
+            },
+            "phase_viewport": null,
+            "appearance": {
+              "model": "PlotAppearance",
+              "fields": {
+                "line_width": 2.0,
+                "grid_enabled": true,
+                "grid_alpha": 0.1,
+                "legend_enabled": true,
+                "x_major_ticks": true,
+                "x_minor_ticks": false,
+                "y_major_ticks": true,
+                "y_minor_ticks": false,
+                "custom_x_label": "",
+                "custom_y_label": ""
+              }
+            }
+          }
+        },
+        "phase_scan": {
+          "model": "PhaseScanState",
+          "fields": {
+            "mode": "auto",
+            "max_index": 10,
+            "reference_uid": "683aaad7019447e2a76217fd50a243ea",
+            "phase_uid": "798266a5b0ee418c8bb547a280208919",
+            "angles": {
+              "mapping": [
+                [
+                  {
+                    "tuple": [
+                      "683aaad7019447e2a76217fd50a243ea",
+                      "2Theta"
+                    ]
+                  },
+                  {
+                    "chi": {
+                      "model": "AngleRange",
+                      "fields": {
+                        "low": 44.8,
+                        "high": 45.2
+                      }
+                    }
+                  }
+                ],
+                [
+                  {
+                    "tuple": [
+                      "37a8373e834241c4a343725733baae61",
+                      "2Theta"
+                    ]
+                  },
+                  {
+                    "omega_offset": {
+                      "model": "AngleRange",
+                      "fields": {
+                        "low": -0.1,
+                        "high": 0.1
+                      }
+                    }
+                  }
+                ]
+              ]
+            },
+            "orientations": {
+              "798266a5b0ee418c8bb547a280208919": {
+                "model": "PhaseOrientation",
+                "fields": {
+                  "surface": {
+                    "tuple": [
+                      1,
+                      1,
+                      1
+                    ]
+                  },
+                  "inplane": {
+                    "tuple": [
+                      1,
+                      -1,
+                      0
+                    ]
+                  },
+                  "phi_zero": 12.3
+                }
+              }
+            }
+          }
+        },
+        "selected_uid": "37a8373e834241c4a343725733baae61",
+        "column_widths": {
+          "tuple": [
+            200,
+            48,
+            72,
+            48
+          ]
+        },
+        "background_spacing": 0.25,
+        "result_mode": "add",
+        "_colour_index": 4
+      }
+    },
+    "structures": {
+      "model": "StructuresState",
+      "fields": {
+        "uid": "798266a5b0ee418c8bb547a280208919",
+        "active_tab": 0,
+        "viewer": {
+          "model": "StructureViewState",
+          "fields": {
+            "uid": "798266a5b0ee418c8bb547a280208919",
+            "initialized": false,
+            "center_hkl": {
+              "tuple": [
+                0,
+                1,
+                0
+              ]
+            },
+            "base_rotation": {
+              "array": [
+                [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  1.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            "user_rotation": {
+              "array": [
+                [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  1.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            "view_name": "a*",
+            "camera": {
+              "model": "StructureCamera",
+              "fields": {
+                "zoom": 1.8,
+                "pan": {
+                  "tuple": [
+                    0.0,
+                    0.0
+                  ]
+                }
+              }
+            },
+            "atom_component_visibility": {
+              "Si1:Si": false
+            },
+            "atom_component_colours": {},
+            "polyhedron_site_visibility": {},
+            "polyhedron_site_colours": {},
+            "polyhedron_opaque_sites": {
+              "set": []
+            },
+            "show_atoms": true,
+            "show_external_atoms": true,
+            "show_bonds": true,
+            "show_cell": true,
+            "show_basis": true,
+            "show_polyhedra": false,
+            "engraving": false,
+            "hatching": true,
+            "hatch_density": 22,
+            "hatch_grip": 50,
+            "atom_scale_percent": 100
+          }
+        },
+        "pattern": {
+          "model": "StructureCalculationState",
+          "fields": {
+            "minimum": 5.0,
+            "maximum": 120.0,
+            "threshold": 0.1,
+            "fwhm": 0.15,
+            "style": "sticks",
+            "sort_column": -1,
+            "sort_descending": false,
+            "column_widths": {
+              "tuple": [
+                190,
+                90,
+                90,
+                90,
+                85,
+                75,
+                60,
+                80,
+                110,
+                90
+              ]
+            },
+            "selected_reflection": null,
+            "viewport": {
+              "tuple": [
+                {
+                  "tuple": [
+                    21,
+                    45
+                  ]
+                },
+                {
+                  "tuple": [
+                    0,
+                    100
+                  ]
+                }
+              ]
+            },
+            "appearance": {
+              "model": "PlotAppearance",
+              "fields": {
+                "line_width": 2.0,
+                "grid_enabled": true,
+                "grid_alpha": 0.1,
+                "legend_enabled": true,
+                "x_major_ticks": true,
+                "x_minor_ticks": false,
+                "y_major_ticks": true,
+                "y_minor_ticks": false,
+                "custom_x_label": "",
+                "custom_y_label": ""
+              }
+            }
+          }
+        },
+        "table": {
+          "model": "StructureCalculationState",
+          "fields": {
+            "minimum": 5.0,
+            "maximum": 120.0,
+            "threshold": 0.1,
+            "fwhm": 0.15,
+            "style": "sticks",
+            "sort_column": -1,
+            "sort_descending": false,
+            "column_widths": {
+              "tuple": [
+                190,
+                90,
+                90,
+                90,
+                85,
+                75,
+                60,
+                80,
+                110,
+                90
+              ]
+            },
+            "selected_reflection": null,
+            "viewport": null,
+            "appearance": {
+              "model": "PlotAppearance",
+              "fields": {
+                "line_width": 2.0,
+                "grid_enabled": true,
+                "grid_alpha": 0.1,
+                "legend_enabled": true,
+                "x_major_ticks": true,
+                "x_minor_ticks": false,
+                "y_major_ticks": true,
+                "y_minor_ticks": false,
+                "custom_x_label": "",
+                "custom_y_label": ""
+              }
+            }
+          }
+        }
+      }
+    },
+    "poles": {
+      "model": "PolesState",
+      "fields": {
+        "calculated": {
+          "model": "CalculatedPoleState",
+          "fields": {
+            "preview": {
+              "model": "StructureViewState",
+              "fields": {
+                "uid": "798266a5b0ee418c8bb547a280208919",
+                "initialized": false,
+                "center_hkl": {
+                  "tuple": [
+                    0,
+                    1,
+                    0
+                  ]
+                },
+                "base_rotation": {
+                  "array": [
+                    [
+                      1.0,
+                      0.0,
+                      0.0
+                    ],
+                    [
+                      0.0,
+                      1.0,
+                      0.0
+                    ],
+                    [
+                      0.0,
+                      0.0,
+                      1.0
+                    ]
+                  ]
+                },
+                "user_rotation": {
+                  "array": [
+                    [
+                      1.0,
+                      0.0,
+                      0.0
+                    ],
+                    [
+                      0.0,
+                      1.0,
+                      0.0
+                    ],
+                    [
+                      0.0,
+                      0.0,
+                      1.0
+                    ]
+                  ]
+                },
+                "view_name": "hkl",
+                "camera": {
+                  "model": "StructureCamera",
+                  "fields": {
+                    "zoom": 1.0,
+                    "pan": {
+                      "tuple": [
+                        0.1,
+                        -0.2
+                      ]
+                    }
+                  }
+                },
+                "atom_component_visibility": {},
+                "atom_component_colours": {},
+                "polyhedron_site_visibility": {},
+                "polyhedron_site_colours": {},
+                "polyhedron_opaque_sites": {
+                  "set": []
+                },
+                "show_atoms": true,
+                "show_external_atoms": true,
+                "show_bonds": true,
+                "show_cell": true,
+                "show_basis": true,
+                "show_polyhedra": false,
+                "engraving": false,
+                "hatching": true,
+                "hatch_density": 22,
+                "hatch_grip": 50,
+                "atom_scale_percent": 100
+              }
+            },
+            "primary_uid": "798266a5b0ee418c8bb547a280208919",
+            "overlay_uid": "f82ddc4aabf54416b62979257f3205e4",
+            "center_hkl": {
+              "tuple": [
+                0,
+                1,
+                0
+              ]
+            },
+            "base_rotation": {
+              "array": [
+                [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  1.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            "user_rotation": {
+              "array": [
+                [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  1.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  1.0
+                ]
+              ]
+            },
+            "selected_hkl": {
+              "tuple": [
+                2,
+                2,
+                0
+              ]
+            },
+            "selected_layer_index": 0,
+            "overlay_layer": {
+              "model": "CalculatedPoleLayer",
+              "fields": {
+                "colour": "#d65f3c",
+                "opacity_percent": 70.0,
+                "size_percent": 100.0,
+                "center_hkl": {
+                  "tuple": [
+                    0,
+                    1,
+                    0
+                  ]
+                },
+                "base_rotation": {
+                  "array": [
+                    [
+                      1.0,
+                      0.0,
+                      0.0
+                    ],
+                    [
+                      0.0,
+                      1.0,
+                      0.0
+                    ],
+                    [
+                      0.0,
+                      0.0,
+                      1.0
+                    ]
+                  ]
+                },
+                "user_rotation": {
+                  "array": [
+                    [
+                      1.0,
+                      0.0,
+                      0.0
+                    ],
+                    [
+                      0.0,
+                      1.0,
+                      0.0
+                    ],
+                    [
+                      0.0,
+                      0.0,
+                      1.0
+                    ]
+                  ]
+                },
+                "selected_hkl": null,
+                "coupled_to_primary": false,
+                "initialized": false
+              }
+            },
+            "initialized": false,
+            "single_colour_mode": null,
+            "max_index": 4,
+            "wavelength": 1.5406,
+            "d_range": {
+              "tuple": [
+                1.0,
+                13.0
+              ]
+            },
+            "two_theta_range": null,
+            "range_mode": "d",
+            "projection": "stereographic",
+            "labels": false,
+            "label_leaders": false,
+            "coincident_outlines": false,
+            "angle_labels": true,
+            "show_structure": false,
+            "basis_visible": true,
+            "size_by_d": false,
+            "color_mode": "uniform",
+            "primary_colour": "#2d6da3",
+            "primary_opacity": 100.0,
+            "primary_size": 100.0,
+            "global_size": 100.0,
+            "overlay_colour": "#d65f3c",
+            "overlay_opacity": 70.0,
+            "overlay_size": 100.0,
+            "joint_rotation": false,
+            "matplotlib_view": null,
+            "pyqtgraph_view": null
+          }
+        },
+        "experimental": {
+          "model": "ExperimentalPoleState",
+          "fields": {
+            "uid": null,
+            "source_uids": {
+              "tuple": []
+            },
+            "manual_angles": null,
+            "intensity_limits": null,
+            "display_mode": "colour",
+            "scale_mode": "linear",
+            "fill_colour": "#2a788e",
+            "zoom_factor": 1.0,
+            "matplotlib_view": null,
+            "pyqtgraph_view": null
+          }
+        },
+        "active_tab": 0
+      }
+    },
+    "rsm": {
+      "model": "RSMState",
+      "fields": {
+        "experimental": {
+          "model": "ExperimentalRSMState",
+          "fields": {
+            "manual_angles": {
+              "tuple": [
+                9,
+                0.1,
+                12
+              ]
+            },
+            "derived_angle": "last",
+            "coordinates": "angular",
+            "extent": "real",
+            "scale": "linear",
+            "colour_map": "viridis",
+            "phase_uid": "f82ddc4aabf54416b62979257f3205e4",
+            "overlay_enabled": true,
+            "orientation": {
+              "model": "RSMOrientation",
+              "fields": {
+                "surface": {
+                  "tuple": [
+                    0,
+                    0,
+                    1
+                  ]
+                },
+                "inplane": {
+                  "tuple": [
+                    1,
+                    0,
+                    0
+                  ]
+                },
+                "max_index": 8,
+                "tolerance": 0.02
+              }
+            },
+            "viewports": {}
+          }
+        },
+        "calculated": {
+          "model": "CalculatedRSMState",
+          "fields": {
+            "uid": "798266a5b0ee418c8bb547a280208919",
+            "orientation": {
+              "model": "RSMOrientation",
+              "fields": {
+                "surface": {
+                  "tuple": [
+                    0,
+                    0,
+                    1
+                  ]
+                },
+                "inplane": {
+                  "tuple": [
+                    1,
+                    0,
+                    0
+                  ]
+                },
+                "max_index": 8,
+                "tolerance": 0.02
+              }
+            },
+            "target_mode": "hkl",
+            "targets": {
+              "hkl": {
+                "tuple": [
+                  2,
+                  2,
+                  0
+                ]
+              },
+              "angles": {
+                "tuple": [
+                  22.5,
+                  45.0
+                ]
+              },
+              "q": {
+                "tuple": [
+                  0.0,
+                  3.0
+                ]
+              }
+            },
+            "coordinates": "angular",
+            "spans": {
+              "angular": {
+                "tuple": [
+                  1.0,
+                  1.0
+                ]
+              },
+              "q": {
+                "tuple": [
+                  0.1,
+                  0.1
+                ]
+              }
+            },
+            "labels": true,
+            "target_marker": true,
+            "has_calculated": true,
+            "viewports": {
+              "angular": {
+                "tuple": [
+                  {
+                    "tuple": [
+                      30,
+                      31
+                    ]
+                  },
+                  {
+                    "tuple": [
+                      60,
+                      61
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "active_tab": 0
+      }
+    }
+  },
+  "viewer_items": [
+    {
+      "uid": "683aaad7019447e2a76217fd50a243ea",
+      "axis_name": "2Theta",
+      "visible": true,
+      "colour": "#1f77b4",
+      "x_shift": 0.0,
+      "x_scale": 1.0,
+      "y_shift": 0.0,
+      "y_factor": 1.0,
+      "shift_omega": true,
+      "show_peak_sum": true
+    },
+    {
+      "uid": "798266a5b0ee418c8bb547a280208919",
+      "axis_name": null,
+      "visible": true,
+      "colour": "#d62728",
+      "x_shift": 0.0,
+      "x_scale": 1.0,
+      "y_shift": 0.0,
+      "y_factor": 1.0,
+      "shift_omega": true,
+      "show_peak_sum": true
+    },
+    {
+      "uid": "f82ddc4aabf54416b62979257f3205e4",
+      "axis_name": null,
+      "visible": true,
+      "colour": "#2ca02c",
+      "x_shift": 0.0,
+      "x_scale": 1.0,
+      "y_shift": 0.0,
+      "y_factor": 1.0,
+      "shift_omega": true,
+      "show_peak_sum": true
+    },
+    {
+      "uid": "37a8373e834241c4a343725733baae61",
+      "axis_name": "2Theta",
+      "visible": false,
+      "colour": "#123456",
+      "x_shift": 0.11,
+      "x_scale": 1.0,
+      "y_shift": 0.0,
+      "y_factor": 1.0,
+      "shift_omega": true,
+      "show_peak_sum": true
+    }
+  ],
+  "radiation": {
+    "model": "RadiationSettings",
+    "fields": {
+      "profile_key": "co_ka12",
+      "custom_lines": [
+        {
+          "tuple": [
+            "Custom 1",
+            1.54056,
+            1.0
+          ]
+        }
+      ]
+    }
+  },
+  "analysis": {
+    "peaks": [
+      {
+        "model": "SessionPeak",
+        "fields": {
+          "number": 1,
+          "scan_uid": "37a8373e834241c4a343725733baae61",
+          "axis_name": "2Theta",
+          "source_center": 28,
+          "source_x": {
+            "array": [
+              27.0,
+              27.25,
+              27.5,
+              27.75,
+              28.0,
+              28.25,
+              28.5,
+              28.75,
+              29.0
+            ]
+          },
+          "source_background": {
+            "array": [
+              2.7,
+              2.725,
+              2.75,
+              2.7750000000000004,
+              2.8000000000000003,
+              2.825,
+              2.85,
+              2.875,
+              2.9000000000000004
+            ]
+          },
+          "source_profile": {
+            "array": [
+              0.36787944117144233,
+              0.569782824730923,
+              0.7788007830714049,
+              0.9394130628134758,
+              1.0,
+              0.9394130628134758,
+              0.7788007830714049,
+              0.569782824730923,
+              0.36787944117144233
+            ]
+          },
+          "source_height": 8,
+          "source_area": 12,
+          "source_fwhm": 0.3,
+          "kind": "primary",
+          "parent_number": null,
+          "filled": true,
+          "hkl_assignments": {
+            "tuple": [
+              {
+                "tuple": [
+                  "798266a5b0ee418c8bb547a280208919",
+                  1,
+                  1,
+                  1
+                ]
+              }
+            ]
+          },
+          "source_sigma": 0.0,
+          "source_gamma": 0.0
+        }
+      },
+      {
+        "model": "SessionPeak",
+        "fields": {
+          "number": 2,
+          "scan_uid": "37a8373e834241c4a343725733baae61",
+          "axis_name": "2Theta",
+          "source_center": 28.5,
+          "source_x": {
+            "array": [
+              27.0,
+              27.25,
+              27.5,
+              27.75,
+              28.0,
+              28.25,
+              28.5,
+              28.75,
+              29.0
+            ]
+          },
+          "source_background": {
+            "array": [
+              2.7,
+              2.725,
+              2.75,
+              2.7750000000000004,
+              2.8000000000000003,
+              2.825,
+              2.85,
+              2.875,
+              2.9000000000000004
+            ]
+          },
+          "source_profile": {
+            "array": [
+              0.10539922456186433,
+              0.2096113871510978,
+              0.36787944117144233,
+              0.569782824730923,
+              0.7788007830714049,
+              0.9394130628134758,
+              1.0,
+              0.9394130628134758,
+              0.7788007830714049
+            ]
+          },
+          "source_height": 4,
+          "source_area": 6,
+          "source_fwhm": 0.3,
+          "kind": "ka2",
+          "parent_number": 1,
+          "filled": true,
+          "hkl_assignments": {
+            "tuple": []
+          },
+          "source_sigma": 0.0,
+          "source_gamma": 0.0
+        }
+      }
+    ],
+    "backgrounds": [
+      {
+        "tuple": [
+          "37a8373e834241c4a343725733baae61",
+          {
+            "model": "BackgroundAnchors",
+            "fields": {
+              "axis_name": "2Theta",
+              "spacing": 0.5,
+              "source_x": {
+                "array": [
+                  27.0,
+                  27.25,
+                  27.5,
+                  27.75,
+                  28.0,
+                  28.25,
+                  28.5,
+                  28.75,
+                  29.0
+                ]
+              },
+              "source_y": {
+                "array": [
+                  2.7,
+                  2.725,
+                  2.75,
+                  2.7750000000000004,
+                  2.8000000000000003,
+                  2.825,
+                  2.85,
+                  2.875,
+                  2.9000000000000004
+                ]
+              },
+              "excluded": {
+                "tuple": []
+              },
+              "local_levels": {
+                "tuple": [
+                  {
+                    "tuple": [
+                      28.0,
+                      0.5,
+                      0.19999999999999973,
+                      0.0
+                    ]
+                  }
+                ]
+              },
+              "fit_correction_x": null,
+              "fit_correction_y": null
+            }
+          }
+        ]
+      }
+    ],
+    "next_peak_number": 51
+  },
+  "application": {
+    "workspace": "poles"
+  }
+}

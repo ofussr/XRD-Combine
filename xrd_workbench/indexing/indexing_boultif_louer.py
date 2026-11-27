@@ -1,72 +1,77 @@
-"""Independent Boultif-Louër successive-dichotomy powder indexer.
+"""Boultif–Louër successive-dichotomy powder indexing.
 
-This module implements a modern, self-contained interpretation of the
-successive dichotomy strategy developed by D. Louër, M. Louër, A. Boultif and
-collaborators for powder-pattern indexing.  It does not execute, wrap,
-translate, or depend on DICVOL91/DICVOL04 source code or binaries.
+Independent implementation from Boultif & Louër (1991, 2004); it does not
+execute, wrap, translate or depend on the authors' program (DICVOL) or its
+source code. Louër & Louër (1972) is cited as the origin of the successive
+dichotomy method; it was not used as a source for this code.
 
-Primary publication
--------------------
-A. Boultif and D. Louër, "Powder pattern indexing with the dichotomy method",
-Journal of Applied Crystallography 37 (2004) 724-731.
-DOI: 10.1107/S0021889804014876
+* Boultif & Louër (1991): extension to monoclinic and triclinic lattices,
+  triclinic search in reciprocal-metric (Q) space, hypotheses for the
+  indices of the first two lines, rejection of a domain when two successive
+  lines could only take the same reflection.
+* Boultif & Louër (2004): tolerance for spurious lines, a-priori
+  zero-shift estimate (reflection pairs, Dong et al. 1999), least-squares
+  zero-shift refinement, review of all input lines from the solution found
+  with the first (usually 20) lines, reduced-cell analysis of equivalent
+  solutions, volume shells of 400 Å³, search from cubic to triclinic with
+  the volume limit of lower symmetries replaced by the volume of a solution
+  found in higher symmetry, |h|+|k|+|l| < 6 for the first five lines and
+  < 9 for the others, defaults 25 Å / 2500 Å³ / β ≤ 130° / 0.03° 2θ.
 
-Low-symmetry theoretical basis
-------------------------------
-A. Boultif and D. Louër, "Indexing of powder diffraction patterns for
-low-symmetry lattices by the successive dichotomy method",
-Journal of Applied Crystallography 24 (1991) 987-993.
-DOI: 10.1107/S0021889891006441
+Deviations, kept deliberately and reported in the diagnostics:
 
-Historical origin
------------------
-D. Louër and M. Louër, "Méthode d'essais et erreurs pour l'indexation
-automatique des diagrammes de poudre", Journal of Applied Crystallography 5
-(1972) 271-275. DOI: 10.1107/S0021889872009483
+* Q-space parameters are used for every system (exact interval bounds);
+  the papers use direct lengths and angle above triclinic.
+* Monoclinic cells are searched in the reduced setting of the ac net,
+  |2 a·c| <= a² (so β <= 120°), which every monoclinic lattice has; this
+  removes repeated descriptions of one lattice, not lattices.
+* Triclinic volume shells are scanned upwards from the smallest volume; the
+  1991 paper searches first within ±30 % of the Smith (1977) estimate, which
+  can return a supercell first.
+* Lower symmetries are searched below, not up to, the volume of a credible
+  higher-symmetry solution: the same volume only re-describes that lattice.
+* By default the search of a system stops after the first volume shell that
+  gives a credible solution (M >= ``min_merit``); the 2004 paper explores
+  each system up to the volume limit. ``full_volume_scan`` restores that.
+* A domain is finished when each line has one candidate reflection (or its
+  narrowest candidate is known within three line errors); least squares on
+  that assignment replaces a fixed number of final dichotomy levels.
+* A budget of domains per system (and zero correction) bounds the time; when
+  it is reached the search is reported incomplete, with the volume up to
+  which it was complete.
 
-Implementation notes
---------------------
-* The search is performed separately for cubic, tetragonal, hexagonal,
-  orthorhombic, monoclinic and triclinic metrics, matching the strategy
-  emphasized in the 2004 paper.
-* The numerical core uses interval boxes in reciprocal-metric parameters.
-  Boxes are repeatedly bisected (successive dichotomy); interval bounds for
-  Q(hkl) decide whether a box can still explain enough observed lines.
-* The first ``search_peak_count`` lines (20 by default) discover cells.  Every
-  retained input line is then reviewed against each surviving solution.
-* A configurable number of spurious/inaccurate observed lines may be tolerated.
-* Optional zero-point searching is available for 2theta input.  It is an
-  independent numerical implementation, not a reproduction of DICVOL04's
-  internal zero-point procedure.
-* Equivalent trial cells are compared using shared Niggli-reduced metrics.
-  This does not claim to reproduce historical reduced-cell source code.
-* No space group or lattice centering is inferred.  Candidate cells are
-  primitive metric cells with hkl assignments; systematic-absence analysis is
-  deliberately left to a later crystallographic step.
-* Search is heuristic and bounded by retained boxes, leaf/depth/index limits,
-  seed caps and point matching. Raising one limit does not make it exhaustive.
+Each system and zero hypothesis records whether its planned volume range was
+searched completely, stopped after a credible solution, or stopped by the
+domain budget; the overall status is the least complete of these. Only a
+completed plan covers the volume range; in the other cases cells outside the
+covered volumes were not examined.
 
-The de Wolff M20 and Smith-Snyder F20 figures of merit are reported when the
-first 20 observed lines are all indexed and the required coordinate conversion
-is available.
+Domains are also shrunk by constraint propagation (a line that only one
+reflection can index must be indexed by it), which removes only parameter
+values without a solution.
+
+The search part lives in :mod:`dichotomy`; this module prepares lines,
+refines cells, reviews all lines, computes figures of merit and ranks.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from typing import ClassVar, Literal, Sequence
-import itertools
 import math
 
 import numpy as np
+from spglib import SpglibError
 
-from .models import Publication, UnitCell, IndexedLine, UnindexedLine, Peak as BoultifLouerPeak
-from .reduction import metric_signature
+from . import dichotomy as D
+from .lattice import (ObservedLines, dq_dtwo_theta, figures_of_merit, lattice_lines,
+                      match_lines, prepare_lines, reduced_direct, same_powder_pattern, same_reduced,
+                      two_theta)
+from .models import IndexingCancelled, IndexingError, IndexedLine, Peak as BoultifLouerPeak, Publication
+from .models import UnindexedLine, UnitCell
+from .reduction import cell_from_metric, reduce_metric
+from .zero_shift import ZeroShiftEstimate, estimate_zero_shift
 
-
-# ---------------------------------------------------------------------------
-# Public bibliographic metadata
-# ---------------------------------------------------------------------------
 
 METHOD_ID = "boultif_louer"
 METHOD_NAME = "Boultif-Louër"
@@ -95,199 +100,91 @@ REFERENCE_BIBTEX = """@article{BoultifLouer2004,
   doi     = {10.1107/S0021889804014876}
 }"""
 
-THEORY_REFERENCE_AUTHOR = "A. Boultif; D. Louër"
-THEORY_REFERENCE_TITLE = (
-    "Indexing of powder diffraction patterns for low-symmetry lattices "
-    "by the successive dichotomy method"
-)
-THEORY_REFERENCE_JOURNAL = "Journal of Applied Crystallography"
-THEORY_REFERENCE_YEAR = 1991
-THEORY_REFERENCE_VOLUME = 24
-THEORY_REFERENCE_PAGES = "987-993"
 THEORY_REFERENCE_DOI = "10.1107/S0021889891006441"
-
-ORIGIN_REFERENCE_AUTHOR = "D. Louër; M. Louër"
-ORIGIN_REFERENCE_TITLE = (
-    "Méthode d'essais et erreurs pour l'indexation automatique des diagrammes de poudre"
-)
-ORIGIN_REFERENCE_JOURNAL = "Journal of Applied Crystallography"
-ORIGIN_REFERENCE_YEAR = 1972
-ORIGIN_REFERENCE_VOLUME = 5
-ORIGIN_REFERENCE_PAGES = "271-275"
 ORIGIN_REFERENCE_DOI = "10.1107/S0021889872009483"
-
-M20_REFERENCE_AUTHOR = "P. M. de Wolff"
-M20_REFERENCE_TITLE = "A simplified criterion for the reliability of a powder pattern indexing"
-M20_REFERENCE_JOURNAL = "Journal of Applied Crystallography"
-M20_REFERENCE_YEAR = 1968
-M20_REFERENCE_VOLUME = 1
-M20_REFERENCE_PAGES = "108-113"
 M20_REFERENCE_DOI = "10.1107/S002188986800508X"
-
-F20_REFERENCE_AUTHOR = "G. S. Smith; R. L. Snyder"
-F20_REFERENCE_TITLE = (
-    "F_N: A criterion for rating powder diffraction patterns and evaluating "
-    "the reliability of powder-pattern indexing"
-)
-F20_REFERENCE_JOURNAL = "Journal of Applied Crystallography"
-F20_REFERENCE_YEAR = 1979
-F20_REFERENCE_VOLUME = 12
-F20_REFERENCE_PAGES = "60-65"
 F20_REFERENCE_DOI = "10.1107/S002188987901178X"
-
+ZERO_SHIFT_REFERENCE_DOI = "10.1107/S0021889899007396"
 
 InputKind = Literal["two_theta", "d", "q"]
-CrystalSystem = Literal[
-    "cubic",
-    "tetragonal",
-    "hexagonal",
-    "orthorhombic",
-    "monoclinic",
-    "triclinic",
-]
-
-CRYSTAL_SYSTEMS: tuple[CrystalSystem, ...] = (
-    "cubic",
-    "tetragonal",
-    "hexagonal",
-    "orthorhombic",
-    "monoclinic",
-    "triclinic",
-)
-
-
-
+CrystalSystem = Literal["cubic", "tetragonal", "hexagonal", "orthorhombic", "monoclinic", "triclinic"]
+CRYSTAL_SYSTEMS: tuple[CrystalSystem, ...] = D.SYSTEM_ORDER
 
 BOULTIF_LOUER_PUBLICATION = Publication(
-    REFERENCE_AUTHOR,
-    REFERENCE_TITLE,
-    REFERENCE_JOURNAL,
-    REFERENCE_YEAR,
-    REFERENCE_VOLUME,
-    REFERENCE_PAGES,
-    REFERENCE_DOI,
-)
-
+    REFERENCE_AUTHOR, REFERENCE_TITLE, REFERENCE_JOURNAL, REFERENCE_YEAR,
+    REFERENCE_VOLUME, REFERENCE_PAGES, REFERENCE_DOI)
 BOULTIF_LOUER_1991_PUBLICATION = Publication(
-    THEORY_REFERENCE_AUTHOR,
-    THEORY_REFERENCE_TITLE,
-    THEORY_REFERENCE_JOURNAL,
-    THEORY_REFERENCE_YEAR,
-    THEORY_REFERENCE_VOLUME,
-    THEORY_REFERENCE_PAGES,
-    THEORY_REFERENCE_DOI,
-)
-
+    "A. Boultif; D. Louër",
+    "Indexing of powder diffraction patterns for low-symmetry lattices by the successive dichotomy method",
+    "Journal of Applied Crystallography", 1991, 24, "987-993", THEORY_REFERENCE_DOI)
 LOUER_LOUER_1972_PUBLICATION = Publication(
-    ORIGIN_REFERENCE_AUTHOR,
-    ORIGIN_REFERENCE_TITLE,
-    ORIGIN_REFERENCE_JOURNAL,
-    ORIGIN_REFERENCE_YEAR,
-    ORIGIN_REFERENCE_VOLUME,
-    ORIGIN_REFERENCE_PAGES,
-    ORIGIN_REFERENCE_DOI,
-)
-
+    "D. Louër; M. Louër",
+    "Méthode d'essais et erreurs pour l'indexation automatique des diagrammes de poudre",
+    "Journal of Applied Crystallography", 1972, 5, "271-275", ORIGIN_REFERENCE_DOI)
 DE_WOLFF_PUBLICATION = Publication(
-    M20_REFERENCE_AUTHOR,
-    M20_REFERENCE_TITLE,
-    M20_REFERENCE_JOURNAL,
-    M20_REFERENCE_YEAR,
-    M20_REFERENCE_VOLUME,
-    M20_REFERENCE_PAGES,
-    M20_REFERENCE_DOI,
-)
-
+    "P. M. de Wolff", "A simplified criterion for the reliability of a powder pattern indexing",
+    "Journal of Applied Crystallography", 1968, 1, "108-113", M20_REFERENCE_DOI)
 SMITH_SNYDER_PUBLICATION = Publication(
-    F20_REFERENCE_AUTHOR,
-    F20_REFERENCE_TITLE,
-    F20_REFERENCE_JOURNAL,
-    F20_REFERENCE_YEAR,
-    F20_REFERENCE_VOLUME,
-    F20_REFERENCE_PAGES,
-    F20_REFERENCE_DOI,
-)
+    "G. S. Smith; R. L. Snyder",
+    "F_N: A criterion for rating powder diffraction patterns and evaluating the reliability "
+    "of powder-pattern indexing",
+    "Journal of Applied Crystallography", 1979, 12, "60-65", F20_REFERENCE_DOI)
+ZERO_SHIFT_PUBLICATION = Publication(
+    "C. Dong; F. Wu; H. Chen",
+    "Correction of zero shift in powder diffraction patterns using the reflection-pair method",
+    "Journal of Applied Crystallography", 1999, 32, "850-853", ZERO_SHIFT_REFERENCE_DOI)
+METHOD_PUBLICATIONS = (LOUER_LOUER_1972_PUBLICATION, BOULTIF_LOUER_1991_PUBLICATION,
+                       BOULTIF_LOUER_PUBLICATION)
 
-METHOD_PUBLICATIONS = (
-    LOUER_LOUER_1972_PUBLICATION,
-    BOULTIF_LOUER_1991_PUBLICATION,
-    BOULTIF_LOUER_PUBLICATION,
-)
-
-
-# ---------------------------------------------------------------------------
-# Public data objects
-# ---------------------------------------------------------------------------
-
-
+MAX_ZERO_SHIFT_DEG = 1.0     # a refined zero beyond this is not a zero error
+SAME_VOLUME = 0.01           # relative volume difference treated as the same cell volume
 
 
 @dataclass(frozen=True)
 class BoultifLouerSettings:
-    """Controls for the independent successive-dichotomy implementation."""
-
-    search_peak_count: int = 20
+    search_peak_count: int = 20          # N lines used for the search
     min_required_peaks: int = 8
-    max_input_peaks: int = 80
+    max_input_peaks: int = 80            # lines reviewed after the search
     systems: tuple[CrystalSystem, ...] = CRYSTAL_SYSTEMS
     max_candidates: int = 12
-    max_candidates_per_system: int = 5
 
-    # DICVOL04 extended common default limits to 25 A and 2500 A^3.  We retain
-    # those values as practical defaults but expose them as ordinary settings.
-    min_cell_length: float = 1.5
+    min_cell_length: float = 2.5
     max_cell_length: float = 25.0
     max_cell_volume: float = 2500.0
-    min_cell_angle_deg: float = 35.0
-    max_cell_angle_deg: float = 145.0
+    max_beta_deg: float = 130.0          # monoclinic
 
-    # Peak-position tolerance.  DICVOL documentation commonly uses 0.03 deg
-    # 2theta as the default absolute error; q tolerances cover d/q inputs.
+    # Used for lines without their own error; the UI always fills it in.
     two_theta_tolerance_deg: float = 0.03
     q_absolute_tolerance: float = 2.0e-5
     q_relative_tolerance: float = 2.0e-3
-    max_spurious_search_lines: int = 1
 
-    # Successive-dichotomy search controls.
-    hkl_max: int = 5
-    initial_diagonal_partitions: int = 3
-    max_dichotomy_depth: int = 24
-    max_boxes_per_level: int = 500
-    max_leaf_boxes: int = 180
-    reciprocal_q_upper_factor: float = 2.5
-    reciprocal_diag_max_factor: float = 4.0
-    off_diagonal_correlation_limit: float = 0.92
-    min_parameter_relative_width: float = 2.0e-3
+    max_spurious_search_lines: int = 0   # Boultif & Louër 2004: an option, off unless needed
+    first_lines: int = 5
+    first_lines_max_index_sum: int = 5   # |h|+|k|+|l| < 6
+    other_lines_max_index_sum: int = 8   # |h|+|k|+|l| < 9
 
-    # Low-symmetry bound-contraction stage.  The 1991 treatment emphasizes
-    # optimized bound relations for monoclinic/triclinic searches.  This
-    # implementation first constrains interval boxes with a few low-angle
-    # lines and low-index reflection hypotheses before ordinary bisection.
-    low_symmetry_seed_template_limit: int = 18
-    low_symmetry_seed_state_cap: int = 3000
-    low_symmetry_seed_refine_limit: int = 1500
+    volume_shell: float = 400.0
+    full_volume_scan: bool = False
+    # de Wolff (1968): an indexing with M20 >= 10 and at most two unindexed
+    # lines among the first 20 is substantially correct (barring
+    # geometrical ambiguities). Used here to stop a system's volume scan
+    # and to set the volume limit of lower symmetries.
+    min_merit: float = 10.0
+    max_domains_per_system: int = 2_000_000   # safety budget, reported when reached
 
-    # Refinement and matching.
-    refinement_iterations: int = 6
-    relaxed_refinement_tolerance_factor: float = 5.0
-    spectrum_dedup_decimals: int = 6  # Legacy API field; full reduced metrics now identify duplicates.
-
-    # Optional zero-point search.  A correction is ADDED to observed 2theta.
-    search_zero_shift: bool = False
-    zero_shift_half_range_deg: float = 0.20
-    zero_shift_steps: int = 5
-    refine_zero_shift: bool = False
-    zero_refine_iterations: int = 4
+    estimate_zero_shift: bool = False    # reflection pairs (Dong et al. 1999)
+    zero_shift_window_deg: float = 0.20
+    refine_zero_shift: bool = False      # least squares with the cell
 
     def validate(self) -> None:
-        if self.search_peak_count < self.min_required_peaks:
-            raise ValueError("search_peak_count must be >= min_required_peaks")
         if self.min_required_peaks < 4:
             raise ValueError("min_required_peaks must be at least 4")
+        if self.search_peak_count < self.min_required_peaks:
+            raise ValueError("search_peak_count must be >= min_required_peaks")
         if self.max_input_peaks < self.search_peak_count:
             raise ValueError("max_input_peaks must be >= search_peak_count")
-        if self.max_candidates < 1 or self.max_candidates_per_system < 1:
-            raise ValueError("candidate limits must be positive")
+        if self.max_candidates < 1:
+            raise ValueError("max_candidates must be positive")
         if not self.systems:
             raise ValueError("At least one crystal system must be enabled")
         unknown = set(self.systems) - set(CRYSTAL_SYSTEMS)
@@ -297,43 +194,24 @@ class BoultifLouerSettings:
             raise ValueError("Invalid cell-length limits")
         if self.max_cell_volume <= 0:
             raise ValueError("max_cell_volume must be positive")
-        if not 0 < self.min_cell_angle_deg < self.max_cell_angle_deg < 180:
-            raise ValueError("Invalid cell-angle limits")
-        if self.two_theta_tolerance_deg <= 0:
-            raise ValueError("two_theta_tolerance_deg must be positive")
-        if self.q_absolute_tolerance <= 0 or self.q_relative_tolerance <= 0:
-            raise ValueError("Q tolerances must be positive")
-        if self.max_spurious_search_lines < 0:
-            raise ValueError("max_spurious_search_lines cannot be negative")
-        if self.hkl_max < 2:
-            raise ValueError("hkl_max must be at least 2")
-        if self.initial_diagonal_partitions < 1:
-            raise ValueError("initial_diagonal_partitions must be positive")
-        if self.max_dichotomy_depth < 1 or self.max_boxes_per_level < 2:
-            raise ValueError("Dichotomy search limits are too small")
-        if self.max_leaf_boxes < 1:
-            raise ValueError("max_leaf_boxes must be positive")
-        if self.low_symmetry_seed_template_limit < 6:
-            raise ValueError("low_symmetry_seed_template_limit must be at least 6")
-        if self.low_symmetry_seed_state_cap < 100:
-            raise ValueError("low_symmetry_seed_state_cap must be at least 100")
-        if self.low_symmetry_seed_refine_limit < 1:
-            raise ValueError("low_symmetry_seed_refine_limit must be positive")
-        if not 0 < self.off_diagonal_correlation_limit < 1:
-            raise ValueError("off_diagonal_correlation_limit must lie in (0, 1)")
-        if self.refinement_iterations < 0:
-            raise ValueError("refinement_iterations cannot be negative")
-        if self.search_zero_shift:
-            if self.zero_shift_half_range_deg <= 0:
-                raise ValueError("zero_shift_half_range_deg must be positive")
-            if self.zero_shift_steps < 3:
-                raise ValueError("zero_shift_steps must be at least 3")
-
-
-
-
-
-
+        if not 90.0 < self.max_beta_deg < 180.0:
+            raise ValueError("max_beta_deg must lie between 90 and 180 degrees")
+        if self.two_theta_tolerance_deg <= 0 or self.q_absolute_tolerance <= 0 \
+                or self.q_relative_tolerance <= 0:
+            raise ValueError("Tolerances must be positive")
+        if not 0 <= self.max_spurious_search_lines < self.search_peak_count - 3:
+            raise ValueError("Invalid number of spurious lines")
+        if self.first_lines < 0 or self.first_lines_max_index_sum < 1 \
+                or self.other_lines_max_index_sum < self.first_lines_max_index_sum:
+            raise ValueError("Invalid hkl constraints")
+        if self.volume_shell <= 0:
+            raise ValueError("volume_shell must be positive")
+        if self.min_merit < 0:
+            raise ValueError("min_merit cannot be negative")
+        if self.max_domains_per_system < 1000:
+            raise ValueError("max_domains_per_system is too small")
+        if self.zero_shift_window_deg <= 0:
+            raise ValueError("zero_shift_window_deg must be positive")
 
 
 @dataclass(frozen=True)
@@ -350,10 +228,12 @@ class BoultifLouerCandidate:
     mean_abs_delta_q: float
     rms_normalized_residual: float
     zero_shift_deg: float
-    m20: float | None
-    f20: float | None
-    n20_possible: int | None
-    q20: float | None
+    m20: float | None          # M(N) over the indexed lines among the first 20
+    f20: float | None          # F(N)
+    n20_possible: int | None   # N_calc up to Q_N
+    q20: float | None          # Q_N
+    merit_lines: int | None = None   # N
+    equivalent_descriptions: int = 0
 
     @property
     def volume(self) -> float:
@@ -361,15 +241,30 @@ class BoultifLouerCandidate:
 
 
 @dataclass(frozen=True)
+class ShellDiagnostics:
+    volume_low: float
+    volume_high: float
+    domains: int
+    leaves: int
+    solutions: int
+    incomplete: tuple[str, ...] = ()     # searches stopped by the domain limit
+
+
+@dataclass(frozen=True)
 class SystemDiagnostics:
     crystal_system: CrystalSystem
     zero_shift_deg: float
-    reflection_templates: int
-    initial_boxes: int
-    boxes_evaluated: int
-    constraint_seed_states: int
-    surviving_leaf_boxes: int
-    candidate_cells: int
+    volume_limit: float
+    shells: tuple[ShellDiagnostics, ...]
+    domains: int
+    solutions: int
+    # "completed": every shell up to volume_limit was searched;
+    # "stopped_after_solution": the search stopped after the first shell with
+    # a credible solution, larger volumes up to volume_limit were not searched;
+    # "domain_limit": the domain budget ran out inside a shell.
+    status: str
+    complete_up_to_volume: float     # every volume below this was searched
+    volume_limit_source: str = "settings"   # or "higher_symmetry_solution"
 
 
 @dataclass(frozen=True)
@@ -379,7 +274,15 @@ class BoultifLouerDiagnostics:
     search_line_count: int
     systems_searched: tuple[CrystalSystem, ...]
     zero_shifts_tested: tuple[float, ...]
+    zero_shift_estimate: dict | None
     system_runs: tuple[SystemDiagnostics, ...]
+    # Overall state of the search over all systems and zero hypotheses:
+    # "domain_limit" if any run ran out of domains, else
+    # "stopped_after_solution" if any run stopped early, else "completed".
+    search_status: str
+    status_counts: dict
+    coverage: tuple[str, ...]
+    deviations: tuple[str, ...]
     warnings: tuple[str, ...] = ()
 
 
@@ -402,63 +305,62 @@ class BoultifLouerResult:
         return self.candidates[0] if self.candidates else None
 
 
-# ---------------------------------------------------------------------------
-# Internal representations
-# ---------------------------------------------------------------------------
+DEVIATIONS = (
+    "Q-space parameters for all crystal systems",
+    "monoclinic cells in the reduced setting of the ac net (beta <= 120 degrees)",
+    "triclinic volume shells scanned upwards from the smallest volume",
+    "lower symmetries searched below (not up to) the volume of a credible higher-symmetry solution",
+    "least squares on the assignment of a resolved domain instead of fixed final levels",
+)
 
 
-@dataclass(frozen=True)
-class _PreparedPeak:
-    original_index: int
-    original_position: float
-    corrected_position: float
-    d: float
-    q: float
-    q_tolerance: float
-    two_theta: float | None
-    intensity: float | None
-    label: str | None
+_Lines = ObservedLines
+
+RUN_STATUSES = ("completed", "stopped_after_solution", "domain_limit")
 
 
-@dataclass(frozen=True)
-class _ReflectionTemplate:
-    coefficients: tuple[float, ...]
-    hkls: tuple[tuple[int, int, int], ...]
+def _coverage_text(run: SystemDiagnostics) -> str:
+    """One line per system and zero hypothesis: what was searched."""
+    head = f"{run.crystal_system} (zero correction {run.zero_shift_deg:+.3f}°): "
+    limit = f"{run.volume_limit:.0f} Å^3" + (
+        " (below a credible higher-symmetry solution)"
+        if run.volume_limit_source == "higher_symmetry_solution" else "")
+    if not run.shells:
+        return head + f"no cell of this system fits below {limit}"
+    if run.status == "completed":
+        return head + f"searched up to {limit}"
+    if run.status == "stopped_after_solution":
+        return head + (f"stopped after a credible solution; searched up to "
+                       f"{run.complete_up_to_volume:.0f} Å^3 of {limit}, larger volumes not searched")
+    return head + (f"domain limit reached; complete only up to {run.complete_up_to_volume:.0f} Å^3 "
+                   f"of {limit}")
 
 
-@dataclass(frozen=True)
-class _Box:
-    low: np.ndarray = field(compare=False, repr=False)
-    high: np.ndarray = field(compare=False, repr=False)
-    depth: int
-    potential_matches: int = 0
-    ambiguity: float = math.inf
+@dataclass
+class _Solution:
+    system: str
+    parameters: np.ndarray
+    zero: float
+    reduced: np.ndarray                 # reduced direct metric, for comparisons
+    search_indexed: int
+    review: dict | None = None
+    equivalents: int = 0
 
+    @property
+    def merit(self):
+        return None if self.review is None else self.review["merit"]
 
-@dataclass(frozen=True)
-class _SeedState:
-    box: _Box
-    used_templates: frozenset[int]
-    assignments: tuple[int | None, ...]
-    skipped_lines: int = 0
+    @property
+    def merit_value(self) -> float:
+        merit = self.merit
+        return -math.inf if merit is None or merit.m is None else merit.m
 
-
-@dataclass(frozen=True)
-class _Match:
-    peak_index: int
-    template_index: int
-    q_calculated: float
-    delta_q: float
-
-
-# ---------------------------------------------------------------------------
-# Indexer
-# ---------------------------------------------------------------------------
+    @property
+    def volume(self) -> float:
+        return 1.0 / math.sqrt(float(np.linalg.det(D.metric(self.system, self.parameters))))
 
 
 class BoultifLouerIndexer:
-    """Independent successive-dichotomy powder-indexing engine."""
-
     METHOD_ID: ClassVar[str] = METHOD_ID
     METHOD_NAME: ClassVar[str] = METHOD_NAME
     METHOD_DESCRIPTION: ClassVar[str] = METHOD_DESCRIPTION
@@ -473,1379 +375,447 @@ class BoultifLouerIndexer:
     REFERENCE_CITATION: ClassVar[str] = REFERENCE_CITATION
     REFERENCE_BIBTEX: ClassVar[str] = REFERENCE_BIBTEX
 
-    def __init__(self, settings: BoultifLouerSettings | None = None, *, cancel_check=None) -> None:
-        self._cancel_check = cancel_check or (lambda: None)
+    def __init__(self, settings: BoultifLouerSettings | None = None, *,
+                 cancel_check=None, progress=None) -> None:
         self.settings = settings or BoultifLouerSettings()
         self.settings.validate()
-        self._template_cache: dict[tuple[CrystalSystem, int], tuple[_ReflectionTemplate, ...]] = {}
+        self._cancel_check = cancel_check or (lambda: None)
+        self._progress = progress or (lambda info: None)
 
-    def index(
-        self,
-        peaks: Sequence[BoultifLouerPeak],
-        *,
-        input_kind: InputKind = "two_theta",
-        wavelength: float | None = None,
-    ) -> BoultifLouerResult:
-        if input_kind not in {"two_theta", "d", "q"}:
+    # ------------------------------------------------------------------ input
+
+    def index(self, peaks: Sequence[BoultifLouerPeak], *, input_kind: InputKind = "two_theta",
+              wavelength: float | None = None) -> BoultifLouerResult:
+        settings = self.settings
+        if input_kind not in ("two_theta", "d", "q"):
             raise ValueError("input_kind must be 'two_theta', 'd', or 'q'")
-        if input_kind == "two_theta":
-            if wavelength is None or not math.isfinite(wavelength) or wavelength <= 0:
-                raise ValueError("A positive wavelength is required for two_theta input")
-        elif wavelength is not None and (not math.isfinite(wavelength) or wavelength <= 0):
+        if input_kind == "two_theta" and (wavelength is None or not math.isfinite(wavelength)
+                                          or wavelength <= 0):
+            raise ValueError("A positive wavelength is required for two_theta input")
+        if wavelength is not None and (not math.isfinite(wavelength) or wavelength <= 0):
             raise ValueError("wavelength must be positive when supplied")
-        if self.settings.search_zero_shift and input_kind != "two_theta":
-            raise ValueError("zero-point search requires two_theta input")
+        if (settings.estimate_zero_shift or settings.refine_zero_shift) and input_kind != "two_theta":
+            raise ValueError("zero-shift estimate and refinement require two_theta input")
+        lines = self._prepare(peaks, input_kind, wavelength)
+        if lines.count < settings.min_required_peaks:
+            raise ValueError(f"Boultif-Louër indexing needs at least {settings.min_required_peaks} "
+                             f"valid lines; received {lines.count}")
+        warnings = []
+        if lines.count < settings.search_peak_count:
+            warnings.append(f"Only {lines.count} lines are available; the search uses all of them.")
+        input_count = lines.count
+        lines = lines.head(settings.max_input_peaks)
+        if input_count > lines.count:
+            warnings.append(f"Only the first {lines.count} lines are reviewed.")
+        search = lines.head(min(settings.search_peak_count, lines.count))
 
-        base = self._prepare_peaks(
-            peaks, input_kind=input_kind, wavelength=wavelength, zero_shift_deg=0.0
-        )
-        if len(base) < self.settings.min_required_peaks:
-            raise ValueError(
-                f"Boultif-Louër indexing needs at least "
-                f"{self.settings.min_required_peaks} valid lines; received {len(base)}"
-            )
+        estimate: ZeroShiftEstimate | None = None
+        zeros = [0.0]
+        if settings.estimate_zero_shift:
+            estimate = estimate_zero_shift(lines.two_theta, window=settings.zero_shift_window_deg,
+                                           tolerance=float(np.median(lines.tol_two_theta)))
+            if estimate.corrections:
+                zeros = list(estimate.corrections)
+            else:
+                warnings.append("Too few reflection pairs for an a-priori zero-shift estimate; "
+                                "the search uses the observed positions.")
 
-        warnings: list[str] = []
-        if len(base) < self.settings.search_peak_count:
-            warnings.append(
-                f"Only {len(base)} valid lines are available; the search will use all of them "
-                f"instead of the configured {self.settings.search_peak_count}."
-            )
-        if len(base) > self.settings.max_input_peaks:
-            warnings.append(
-                f"Only the first {self.settings.max_input_peaks} lines are retained for review."
-            )
-
-        zero_shifts = self._zero_shift_grid(input_kind)
-        all_candidates: list[BoultifLouerCandidate] = []
-        run_diagnostics: list[SystemDiagnostics] = []
-
-        for zero_shift in zero_shifts:
-            self._cancel_check()
-            prepared = self._prepare_peaks(
-                peaks,
-                input_kind=input_kind,
-                wavelength=wavelength,
-                zero_shift_deg=zero_shift,
-            )[: self.settings.max_input_peaks]
-            search_count = min(self.settings.search_peak_count, len(prepared))
-            search = prepared[:search_count]
-            for system in self.settings.systems:
-                self._cancel_check()
-                candidates, diagnostics = self._search_system(
-                    system,
-                    search,
-                    prepared,
-                    input_kind=input_kind,
-                    wavelength=wavelength,
-                    zero_shift_deg=zero_shift,
-                )
-                all_candidates.extend(candidates)
-                run_diagnostics.append(diagnostics)
-
-        if (
-            input_kind == "two_theta"
-            and self.settings.refine_zero_shift
-            and wavelength is not None
-            and all_candidates
-        ):
-            refined_zero: list[BoultifLouerCandidate] = []
-            # Refining every duplicate trial can be expensive; first retain a
-            # small, diverse set from the coarse search, then alternate a local
-            # zero-shift scan with linear metric refinement.
-            provisional = self._deduplicate_and_rank(all_candidates)
-            for candidate in provisional[: max(self.settings.max_candidates * 2, 8)]:
-                self._cancel_check()
-                refined_zero.append(
-                    self._refine_zero_shift_candidate(candidate, peaks, wavelength)
-                )
-            all_candidates = refined_zero
-
-        candidates = self._deduplicate_and_rank(all_candidates)
-        candidates = candidates[: self.settings.max_candidates]
-        candidates = [replace(candidate, rank=index + 1) for index, candidate in enumerate(candidates)]
-
+        solutions: list[_Solution] = []
+        runs: list[SystemDiagnostics] = []
+        for zero in zeros:
+            found, system_runs = self._search_all(search, lines, zero)
+            solutions.extend(found)
+            runs.extend(system_runs)
+        solutions = self._distinct(solutions)
+        solutions.sort(key=lambda s: (-s.merit_value, CRYSTAL_SYSTEMS.index(s.system), s.volume))
+        solutions = self._prefer_symmetry(solutions, lines)[:settings.max_candidates]
+        candidates = tuple(self._candidate(rank + 1, solution, lines, search.count)
+                           for rank, solution in enumerate(solutions))
+        counts = {status: sum(run.status == status for run in runs) for status in RUN_STATUSES}
+        search_status = next((status for status in ("domain_limit", "stopped_after_solution")
+                              if counts[status]), "completed")
+        for run in runs:
+            if run.status == "domain_limit":
+                warnings.append(f"The {run.crystal_system} search reached the domain limit and is not "
+                                f"exhaustive: complete up to {run.complete_up_to_volume:.0f} Å^3 "
+                                f"(zero correction {run.zero_shift_deg:+.3f}°).")
+        deviations = DEVIATIONS + (() if settings.full_volume_scan else (
+            "each system stops after the first volume shell with a credible solution",))
         diagnostics = BoultifLouerDiagnostics(
-            input_line_count=len(base),
-            retained_line_count=min(len(base), self.settings.max_input_peaks),
-            search_line_count=min(len(base), self.settings.search_peak_count),
-            systems_searched=tuple(self.settings.systems),
-            zero_shifts_tested=tuple(float(value) for value in zero_shifts),
-            system_runs=tuple(run_diagnostics),
-            warnings=tuple(warnings),
-        )
-        return BoultifLouerResult(
-            method_id=self.METHOD_ID,
-            method_name=self.METHOD_NAME,
-            publication=self.PUBLICATION,
-            theory_publication=self.THEORY_PUBLICATION,
-            origin_publication=self.ORIGIN_PUBLICATION,
-            m20_publication=self.M20_PUBLICATION,
-            f20_publication=self.F20_PUBLICATION,
-            input_kind=input_kind,
-            wavelength=wavelength,
-            candidates=tuple(candidates),
-            diagnostics=diagnostics,
-        )
+            input_line_count=input_count, retained_line_count=lines.count,
+            search_line_count=search.count, systems_searched=tuple(
+                s for s in CRYSTAL_SYSTEMS if s in settings.systems),
+            zero_shifts_tested=tuple(float(z) for z in zeros),
+            zero_shift_estimate=None if estimate is None else _estimate_report(estimate),
+            system_runs=tuple(runs), search_status=search_status, status_counts=counts,
+            coverage=tuple(_coverage_text(run) for run in runs), deviations=deviations,
+            warnings=tuple(warnings))
+        return BoultifLouerResult(METHOD_ID, METHOD_NAME, BOULTIF_LOUER_PUBLICATION,
+                                  BOULTIF_LOUER_1991_PUBLICATION, LOUER_LOUER_1972_PUBLICATION,
+                                  DE_WOLFF_PUBLICATION, SMITH_SNYDER_PUBLICATION, input_kind,
+                                  wavelength, candidates, diagnostics)
 
-    # ------------------------------------------------------------------
-    # Input handling
-    # ------------------------------------------------------------------
+    def _prepare(self, peaks, input_kind, wavelength) -> _Lines:
+        settings = self.settings
+        return prepare_lines(peaks, input_kind, wavelength,
+                             two_theta_tolerance=settings.two_theta_tolerance_deg,
+                             q_absolute=settings.q_absolute_tolerance,
+                             q_relative=settings.q_relative_tolerance)
 
-    def _zero_shift_grid(self, input_kind: InputKind) -> np.ndarray:
-        if input_kind != "two_theta" or not self.settings.search_zero_shift:
-            return np.asarray([0.0])
-        return np.linspace(
-            -self.settings.zero_shift_half_range_deg,
-            self.settings.zero_shift_half_range_deg,
-            self.settings.zero_shift_steps,
-        )
+    # ----------------------------------------------------------------- search
 
-    def _prepare_peaks(
-        self,
-        peaks: Sequence[BoultifLouerPeak],
-        *,
-        input_kind: InputKind,
-        wavelength: float | None,
-        zero_shift_deg: float,
-    ) -> list[_PreparedPeak]:
-        prepared: list[_PreparedPeak] = []
-        for index, peak in enumerate(peaks):
-            self._cancel_check()
-            if not peak.enabled:
-                continue
-            value = float(peak.position)
-            if not math.isfinite(value):
-                continue
-            explicit_uncertainty = peak.uncertainty is not None
-            uncertainty = peak.uncertainty
-            if uncertainty is not None:
-                uncertainty = float(uncertainty)
-                if not math.isfinite(uncertainty) or uncertainty <= 0:
-                    raise ValueError("Peak uncertainty must be positive and finite")
-
-            two_theta: float | None = None
-            if input_kind == "two_theta":
-                corrected = value + zero_shift_deg
-                if not 0.0 < corrected < 180.0:
-                    continue
-                two_theta = corrected
-                d = self._two_theta_to_d(corrected, float(wavelength))
-                q = 1.0 / (d * d)
-                angular_error = (
-                    self.settings.two_theta_tolerance_deg
-                    if uncertainty is None else uncertainty
-                )
-                low = max(1e-9, corrected - angular_error)
-                high = min(179.999999, corrected + angular_error)
-                q_low = 1.0 / self._two_theta_to_d(low, float(wavelength)) ** 2
-                q_high = 1.0 / self._two_theta_to_d(high, float(wavelength)) ** 2
-                q_tol = max(abs(q - q_low), abs(q_high - q))
-                corrected_position = corrected
-            elif input_kind == "d":
-                if value <= 0:
-                    continue
-                corrected_position = value
-                d = value
-                q = 1.0 / (d * d)
-                if uncertainty is None:
-                    q_tol = max(
-                        self.settings.q_absolute_tolerance,
-                        self.settings.q_relative_tolerance * q,
-                    )
-                else:
-                    dlo = max(1e-12, d - uncertainty)
-                    dhi = d + uncertainty
-                    q_tol = max(abs(q - 1.0 / dlo**2), abs(q - 1.0 / dhi**2))
-                if wavelength is not None:
-                    two_theta = self._d_to_two_theta(d, wavelength)
-            else:
-                if value <= 0:
-                    continue
-                corrected_position = value
-                q = value
-                d = 1.0 / math.sqrt(q)
-                q_tol = (
-                    uncertainty
-                    if uncertainty is not None
-                    else max(
-                        self.settings.q_absolute_tolerance,
-                        self.settings.q_relative_tolerance * q,
-                    )
-                )
-                if wavelength is not None:
-                    two_theta = self._d_to_two_theta(d, wavelength)
-
-            q_tol = float(q_tol)
-            if not explicit_uncertainty:
-                q_tol = max(q_tol, self.settings.q_absolute_tolerance,
-                            self.settings.q_relative_tolerance * q)
-            prepared.append(
-                _PreparedPeak(
-                    original_index=index,
-                    original_position=value,
-                    corrected_position=corrected_position,
-                    d=d,
-                    q=q,
-                    q_tolerance=q_tol,
-                    two_theta=two_theta,
-                    intensity=None if peak.intensity is None else float(peak.intensity),
-                    label=peak.label,
-                )
-            )
-        prepared.sort(key=lambda item: item.q)
-        return prepared
-
-    @staticmethod
-    def _two_theta_to_d(two_theta: float, wavelength: float) -> float:
-        sine = math.sin(math.radians(two_theta / 2.0))
-        if sine <= 0:
-            raise ValueError("Non-physical two_theta value")
-        return wavelength / (2.0 * sine)
-
-    @staticmethod
-    def _d_to_two_theta(d: float, wavelength: float) -> float | None:
-        argument = wavelength / (2.0 * d)
-        if not 0.0 < argument <= 1.0:
-            return None
-        return math.degrees(2.0 * math.asin(argument))
-
-    # ------------------------------------------------------------------
-    # System search by successive dichotomy
-    # ------------------------------------------------------------------
-
-    def _search_system(
-        self,
-        system: CrystalSystem,
-        search: Sequence[_PreparedPeak],
-        retained: Sequence[_PreparedPeak],
-        *,
-        input_kind: InputKind,
-        wavelength: float | None,
-        zero_shift_deg: float,
-    ) -> tuple[list[BoultifLouerCandidate], SystemDiagnostics]:
-        templates = self._reflection_templates(system)
-        coefficients = np.asarray([item.coefficients for item in templates], dtype=float)
-        qobs = np.asarray([item.q for item in search], dtype=float)
-        tolerances = np.asarray([item.q_tolerance for item in search], dtype=float)
-        roots = self._initial_boxes(system, qobs)
-        required = max(
-            self.settings.min_required_peaks,
-            len(search) - self.settings.max_spurious_search_lines,
-        )
-
-        evaluated = 0
-        candidates: list[BoultifLouerCandidate] = []
-        seed_states: list[_SeedState] = []
-
-        # Boultif & Louër (1991) devote special attention to optimized bound
-        # relations for low-symmetry metrics.  Before blind bisection, contract
-        # the broad reciprocal-metric boxes against a few lowest-Q lines and
-        # low-index hkl hypotheses.  This is still interval/dichotomy search:
-        # each retained state is a parameter box, not a point estimate.
-        if system in {"monoclinic", "triclinic"}:
-            seed_states, seed_evaluated = self._low_symmetry_seed_states(
-                roots, coefficients, qobs, tolerances, required
-            )
-            evaluated += seed_evaluated
-            for state in seed_states[: self.settings.low_symmetry_seed_refine_limit]:
-                self._cancel_check()
-                candidate = self._candidate_from_seed_state(
-                    system,
-                    state,
-                    templates,
-                    search,
-                    retained,
-                    wavelength=wavelength,
-                    zero_shift_deg=zero_shift_deg,
-                )
-                if candidate is not None:
-                    candidates.append(candidate)
-
-        leaves: list[_Box] = []
-        # For low symmetry the constraint stage normally supplies the useful
-        # leaves.  Fall back to ordinary level-wise dichotomy if it produced no
-        # valid cell.  High-symmetry systems use ordinary dichotomy directly.
-        if not candidates:
-            active = [state.box for state in seed_states] if seed_states else roots
-            # A contracted low-symmetry state already consumed several logical
-            # levels; nevertheless depth is counted afresh here because the
-            # stopping criterion is numerical box width.
-            for depth in range(self.settings.max_dichotomy_depth + 1):
-                self._cancel_check()
-                scored: list[_Box] = []
-                for box in active:
-                    self._cancel_check()
-                    evaluated += 1
-                    potential, ambiguity = self._interval_score(
-                        box.low, box.high, coefficients, qobs, tolerances
-                    )
-                    if potential < required:
-                        continue
-                    scored.append(replace(
-                        box,
-                        potential_matches=potential,
-                        ambiguity=ambiguity,
-                    ))
-
-                if not scored:
-                    break
-                scored.sort(key=self._box_sort_key)
-                scored = scored[: self.settings.max_boxes_per_level]
-
-                next_active: list[_Box] = []
-                for box in scored:
-                    self._cancel_check()
-                    if (
-                        depth >= self.settings.max_dichotomy_depth
-                        or self._box_narrow_enough(box)
-                    ):
-                        leaves.append(box)
-                        continue
-                    first, second = self._bisect_box(box)
-                    next_active.extend((first, second))
-                if not next_active:
-                    leaves.extend(scored)
-                    break
-                active = next_active
-
-            if not leaves and active:
-                scored = []
-                for box in active:
-                    self._cancel_check()
-                    evaluated += 1
-                    potential, ambiguity = self._interval_score(
-                        box.low, box.high, coefficients, qobs, tolerances
-                    )
-                    if potential >= required:
-                        scored.append(replace(
-                            box, potential_matches=potential, ambiguity=ambiguity
-                        ))
-                scored.sort(key=self._box_sort_key)
-                leaves.extend(scored[: self.settings.max_leaf_boxes])
-
-            leaves.sort(key=self._box_sort_key)
-            leaves = leaves[: self.settings.max_leaf_boxes]
-            for box in leaves:
-                self._cancel_check()
-                candidate = self._candidate_from_box(
-                    system,
-                    box,
-                    templates,
-                    search,
-                    retained,
-                    wavelength=wavelength,
-                    zero_shift_deg=zero_shift_deg,
-                )
-                if candidate is not None:
-                    candidates.append(candidate)
-
-        candidates = self._deduplicate_and_rank(candidates)
-        candidates = candidates[: self.settings.max_candidates_per_system]
-        diagnostics = SystemDiagnostics(
-            crystal_system=system,
-            zero_shift_deg=float(zero_shift_deg),
-            reflection_templates=len(templates),
-            initial_boxes=len(roots),
-            boxes_evaluated=evaluated,
-            constraint_seed_states=len(seed_states),
-            surviving_leaf_boxes=len(leaves) if leaves else len(seed_states),
-            candidate_cells=len(candidates),
-        )
-        return candidates, diagnostics
-
-    def _low_symmetry_seed_states(
-        self,
-        roots: Sequence[_Box],
-        coefficients: np.ndarray,
-        qobs: np.ndarray,
-        tolerances: np.ndarray,
-        required: int,
-    ) -> tuple[list[_SeedState], int]:
-        dimension = coefficients.shape[1]
-        seed_line_count = min(
-            len(qobs), dimension + self.settings.max_spurious_search_lines
-        )
-        template_limit = min(
-            self.settings.low_symmetry_seed_template_limit, len(coefficients)
-        )
-        states = [
-            _SeedState(box, frozenset(), tuple(), 0) for box in roots
-        ]
-        evaluated = 0
-
-        for peak_index in range(seed_line_count):
-            self._cancel_check()
-            generated: list[tuple[tuple[object, ...], _SeedState]] = []
-            observed = float(qobs[peak_index])
-            tolerance = float(tolerances[peak_index])
-            for state in states:
-                self._cancel_check()
-                box = state.box
-                midpoint = 0.5 * (box.low + box.high)
-                half_width = 0.5 * (box.high - box.low)
-                qmid = coefficients[:template_limit] @ midpoint
-                qrad = np.abs(coefficients[:template_limit]) @ half_width
-
-                if state.skipped_lines < self.settings.max_spurious_search_lines:
-                    skipped = _SeedState(
-                        box, state.used_templates,
-                        state.assignments + (None,), state.skipped_lines + 1
-                    )
-                    potential, ambiguity = self._interval_score(
-                        box.low, box.high, coefficients, qobs, tolerances
-                    )
-                    evaluated += 1
-                    if potential >= required:
-                        scored_box = replace(
-                            box, potential_matches=potential, ambiguity=ambiguity
-                        )
-                        skipped = replace(skipped, box=scored_box)
-                        generated.append((self._seed_sort_key(skipped), skipped))
-
-                overlaps = np.flatnonzero(
-                    (qmid - qrad <= observed + tolerance)
-                    & (qmid + qrad >= observed - tolerance)
-                    & (qmid + qrad > 0.0)
-                )
-                for template_index_np in overlaps:
-                    self._cancel_check()
-                    template_index = int(template_index_np)
-                    if template_index in state.used_templates:
-                        continue
-                    contracted = self._contract_box_for_reflection(
-                        box, coefficients[template_index],
-                        observed - tolerance, observed + tolerance
-                    )
-                    if contracted is None:
-                        continue
-                    potential, ambiguity = self._interval_score(
-                        contracted.low, contracted.high,
-                        coefficients, qobs, tolerances
-                    )
-                    evaluated += 1
-                    if potential < required:
-                        continue
-                    contracted = replace(
-                        contracted, potential_matches=potential, ambiguity=ambiguity
-                    )
-                    child = _SeedState(
-                        contracted,
-                        state.used_templates | {template_index},
-                        state.assignments + (template_index,),
-                        state.skipped_lines,
-                    )
-                    generated.append((self._seed_sort_key(child), child))
-
-            if not generated:
-                return [], evaluated
-
-            # Preserve impurity hypotheses instead of letting the much more
-            # numerous zero-skip paths crowd them out completely.
-            grouped: dict[int, list[tuple[tuple[object, ...], _SeedState]]] = {}
-            for item in generated:
-                self._cancel_check()
-                grouped.setdefault(item[1].skipped_lines, []).append(item)
-            cap = self.settings.low_symmetry_seed_state_cap
-            groups = max(1, self.settings.max_spurious_search_lines + 1)
-            quota = max(1, cap // groups)
-            selected: list[tuple[tuple[object, ...], _SeedState]] = []
-            leftovers: list[tuple[tuple[object, ...], _SeedState]] = []
-            for skip_count in sorted(grouped):
-                self._cancel_check()
-                items = grouped[skip_count]
-                items.sort(key=lambda item: item[0])
-                selected.extend(items[:quota])
-                leftovers.extend(items[quota:])
-            if len(selected) < cap and leftovers:
-                leftovers.sort(key=lambda item: item[0])
-                selected.extend(leftovers[: cap - len(selected)])
-            selected.sort(key=lambda item: item[0])
-            states = [item[1] for item in selected[:cap]]
-
-        states.sort(key=self._seed_sort_key)
-        return states, evaluated
-
-    def _seed_sort_key(self, state: _SeedState) -> tuple[object, ...]:
-        assigned = [value for value in state.assignments if value is not None]
-        # Low-angle powder lines normally carry low-index reflections.  The
-        # low-index term is a deterministic tie-break/search heuristic; box
-        # feasibility remains controlled by the interval bounds themselves.
-        index_sum = sum(assigned)
-        index_max = max(assigned, default=0)
-        return (
-            state.skipped_lines,
-            index_sum,
-            index_max,
-            self._box_sort_key(state.box),
-        )
-
-    @staticmethod
-    def _contract_box_for_reflection(
-        box: _Box,
-        coefficients: np.ndarray,
-        q_low: float,
-        q_high: float,
-    ) -> _Box | None:
-        low = box.low.copy()
-        high = box.high.copy()
-        widths = high - low
-        nonzero = np.flatnonzero(np.abs(coefficients) > 1e-14)
-        if nonzero.size == 0:
-            return None
-        leverage = np.abs(coefficients[nonzero]) * widths[nonzero]
-        dimension = int(nonzero[int(np.argmax(leverage))])
-        coefficient = float(coefficients[dimension])
-
-        other_low = 0.0
-        other_high = 0.0
-        for index, value in enumerate(coefficients):
-            if index == dimension:
-                continue
-            value = float(value)
-            if value >= 0:
-                other_low += value * low[index]
-                other_high += value * high[index]
-            else:
-                other_low += value * high[index]
-                other_high += value * low[index]
-
-        if coefficient > 0:
-            allowed_low = (q_low - other_high) / coefficient
-            allowed_high = (q_high - other_low) / coefficient
-        else:
-            allowed_low = (q_high - other_low) / coefficient
-            allowed_high = (q_low - other_high) / coefficient
-        if allowed_low > allowed_high:
-            allowed_low, allowed_high = allowed_high, allowed_low
-        low[dimension] = max(low[dimension], allowed_low)
-        high[dimension] = min(high[dimension], allowed_high)
-        if low[dimension] > high[dimension]:
-            return None
-        return _Box(low, high, box.depth + 1)
-
-    def _initial_boxes(self, system: CrystalSystem, qobs: np.ndarray) -> list[_Box]:
+    def _limits(self) -> D.Limits:
         s = self.settings
-        qmax = float(qobs[-1])
-        base_low = 1.0 / (s.max_cell_length * s.max_cell_length)
-        base_high = min(
-            s.reciprocal_diag_max_factor / (s.min_cell_length * s.min_cell_length),
-            max(base_low * 1.01, qmax * s.reciprocal_q_upper_factor),
-        )
+        return D.Limits(min_length=s.min_cell_length, max_length=s.max_cell_length,
+                        max_volume=s.max_cell_volume, max_beta_deg=s.max_beta_deg,
+                        first_lines=s.first_lines, first_lines_max_sum=s.first_lines_max_index_sum,
+                        other_lines_max_sum=s.other_lines_max_index_sum,
+                        spurious=s.max_spurious_search_lines, shell_volume=s.volume_shell,
+                        max_boxes=s.max_domains_per_system)
 
-        if system == "hexagonal":
-            diagonal_ranges = [
-                (4.0 / (3.0 * s.max_cell_length**2),
-                 min(4.0 * s.reciprocal_diag_max_factor / (3.0 * s.min_cell_length**2),
-                     max(4.0 / (3.0 * s.max_cell_length**2) * 1.01,
-                         qmax * s.reciprocal_q_upper_factor))),
-                (base_low, base_high),
-            ]
-        elif system == "cubic":
-            diagonal_ranges = [(base_low, base_high)]
-        elif system == "tetragonal":
-            diagonal_ranges = [(base_low, base_high), (base_low, base_high)]
-        elif system == "orthorhombic":
-            diagonal_ranges = [(base_low, base_high)] * 3
-        elif system == "monoclinic":
-            diagonal_ranges = [(base_low, base_high)] * 3
+    def _search_all(self, search: _Lines, lines: _Lines, zero: float):
+        """Systems from cubic to triclinic; a credible solution caps the volume below."""
+        limit = self.settings.max_cell_volume
+        solutions, runs = [], []
+        for system in CRYSTAL_SYSTEMS:
+            if system not in self.settings.systems:
+                continue
+            found, run = self._search_system(system, search, lines, zero, limit,
+                                             limit < self.settings.max_cell_volume)
+            solutions.extend(found)
+            runs.append(run)
+            credible = [s.volume for s in found if self._credible(s)]
+            if credible:
+                # Boultif & Louër (2004) replace the volume limit by the volume found. The
+                # same volume only re-describes the found lattice in lower
+                # symmetry (many equivalent settings, a costly search), so the
+                # limit is set just below it; subcells (hexagonal → orthorhombic
+                # V/2, rhombohedral → monoclinic, ...) remain inside.
+                limit = min(limit, min(credible) * (1.0 - SAME_VOLUME))
+        return solutions, runs
+
+    def _credible(self, solution: _Solution) -> bool:
+        return solution.merit_value >= self.settings.min_merit
+
+    def _search_system(self, system, search: _Lines, lines: _Lines, zero: float, volume_limit: float,
+                       capped: bool = False):
+        """Volume shells upwards; for triclinic, each first-two-lines hypothesis.
+
+        One budget of domains covers the whole system. When it runs out the
+        system search stops and the volume up to which it was complete is
+        reported (smaller volumes are always covered first)."""
+        limits = self._limits()
+        q, tol = search.q(zero), search.tol(zero)
+        low = D.minimum_volume(system, limits)
+        shells = D.shells(low, volume_limit, limits.shell_volume) if volume_limit > low else []
+        boxes = ([(case, lo, hi) for case, lo, hi in D.triclinic_boxes(q, tol, limits)]
+                 if system == "triclinic" else [(None, None, None)])
+        found: list[_Solution] = []
+        stats = D.SearchStats()
+        shell_reports, stopped, aborted = [], False, False
+        complete_up_to = low if shells else float(volume_limit)
+        for shell_number, shell in enumerate(shells):
+            leaves, incomplete = [], []
+            before = stats.boxes
+            for case_number, (case, lo, hi) in enumerate(boxes):
+                info = dict(stage="search", system=system, zero=zero, volume=shell,
+                            shell=(shell_number + 1, len(shells)),
+                            case=None if case is None else (case_number + 1, len(boxes)))
+                self._progress(dict(info, domains=0, boxes=stats.boxes))
+                try:
+                    leaves.extend(D.search(
+                        system, q, tol, limits, volume_range=shell,
+                        box=None if lo is None else (lo, hi), cancel=self._cancel_check,
+                        stats=stats, progress=lambda depth, n, info=info: self._progress(
+                            dict(info, level=depth, domains=n, boxes=stats.boxes))))
+                except D.SearchAborted:
+                    incomplete.extend("all" if c is None else _case_text(c)
+                                      for c, _lo, _hi in boxes[case_number:])
+                    aborted = True
+                    break
+            new = self._solutions(system, leaves, search, lines, zero, found)
+            found.extend(new)
+            shell_reports.append(ShellDiagnostics(shell[0], shell[1], stats.boxes - before,
+                                                  len(leaves), len(new), tuple(incomplete)))
+            if aborted:
+                break
+            complete_up_to = shell[1]
+            if not self.settings.full_volume_scan and any(self._credible(s) for s in new):
+                stopped = True
+                break
+        if aborted:
+            status = "domain_limit"
+        elif stopped and complete_up_to < volume_limit:
+            status = "stopped_after_solution"
         else:
-            diagonal_ranges = [(base_low, base_high)] * 3
+            status = "completed"     # includes a stop in the last shell
+        run = SystemDiagnostics(system, float(zero), float(volume_limit), tuple(shell_reports),
+                                stats.boxes, len(found), status, float(complete_up_to),
+                                "higher_symmetry_solution" if capped else "settings")
+        return found, run
 
-        partitioned = [self._log_partitions(lo, hi) for lo, hi in diagonal_ranges]
-        boxes: list[_Box] = []
-        for diag_intervals in itertools.product(*partitioned):
+    def _solutions(self, system, leaves, search: _Lines, lines: _Lines, zero, known) -> list[_Solution]:
+        """Least squares on each leaf assignment, then review of all lines."""
+        q, tol = search.q(zero), search.tol(zero)
+        coeff = D.search_templates(system, float(q[-1] + tol[-1]), self._limits())[0].coefficients
+        need = search.count - self.settings.max_spurious_search_lines
+        dim = coeff.shape[1]
+        result: list[_Solution] = []
+        for p in self._leaf_points(system, leaves, coeff, q, tol, need):
             self._cancel_check()
-            diag_low = [item[0] for item in diag_intervals]
-            diag_high = [item[1] for item in diag_intervals]
-            if system in {"cubic", "tetragonal", "hexagonal", "orthorhombic"}:
-                low = np.asarray(diag_low, dtype=float)
-                high = np.asarray(diag_high, dtype=float)
-            elif system == "monoclinic":
-                correlation = s.off_diagonal_correlation_limit
-                cross = correlation * math.sqrt(diag_high[0] * diag_high[2])
-                low = np.asarray([*diag_low, -cross], dtype=float)
-                high = np.asarray([*diag_high, cross], dtype=float)
-            else:
-                correlation = s.off_diagonal_correlation_limit
-                d23 = correlation * math.sqrt(diag_high[1] * diag_high[2])
-                d13 = correlation * math.sqrt(diag_high[0] * diag_high[2])
-                d12 = correlation * math.sqrt(diag_high[0] * diag_high[1])
-                low = np.asarray([*diag_low, -d23, -d13, -d12], dtype=float)
-                high = np.asarray([*diag_high, d23, d13, d12], dtype=float)
-            boxes.append(_Box(low=low, high=high, depth=0))
-        return boxes
+            # Many leaves describe a lattice already found; compare before refining.
+            try:
+                key = reduced_direct(D.metric(system, p))
+            except (np.linalg.LinAlgError, SpglibError):
+                continue
+            except IndexingError as error:
+                if error.code != "reduction_failed":
+                    raise
+                continue
+            if any(s.system == system and same_reduced(s.reduced, key) for s in (*known, *result)):
+                continue
+            refined = self._refine(system, p, zero, search, refine_zero=False)
+            if refined is None or len(refined["match"]) < need:
+                continue
+            p = refined["parameters"]
+            if system == "triclinic":
+                p = D.parameters("triclinic", np.asarray(reduce_metric(D.metric(system, p)).reciprocal_metric))
+            try:
+                key = reduced_direct(D.metric(system, p))
+            except (np.linalg.LinAlgError, SpglibError):
+                continue
+            except IndexingError as error:
+                if error.code != "reduction_failed":
+                    raise
+                continue
+            if any(s.system == system and same_reduced(s.reduced, key) for s in (*known, *result)):
+                continue
+            solution = _Solution(system, p, zero, key, len(refined["match"]))
+            solution.review = self._review(solution, lines)
+            if solution.review is None:
+                continue
+            result.append(solution)
+        return result
 
-    def _log_partitions(self, low: float, high: float) -> list[tuple[float, float]]:
-        if self.settings.initial_diagonal_partitions == 1:
-            return [(low, high)]
-        edges = np.geomspace(low, high, self.settings.initial_diagonal_partitions + 1)
-        return [(float(a), float(b)) for a, b in zip(edges[:-1], edges[1:])]
-
-    @staticmethod
-    def _interval_score(
-        low: np.ndarray,
-        high: np.ndarray,
-        coefficients: np.ndarray,
-        qobs: np.ndarray,
-        tolerances: np.ndarray,
-    ) -> tuple[int, float]:
-        midpoint = 0.5 * (low + high)
-        half_width = 0.5 * (high - low)
-        qmid = coefficients @ midpoint
-        qrad = np.abs(coefficients) @ half_width
-        qlow = qmid - qrad
-        qhigh = qmid + qrad
-        useful = qhigh > 0.0
-        if not np.any(useful):
-            return 0, math.inf
-        qlow = qlow[useful]
-        qhigh = qhigh[useful]
-
-        matched = 0
-        ambiguity = 0.0
-        for observed, tolerance in zip(qobs, tolerances):
-            overlaps = (qlow <= observed + tolerance) & (qhigh >= observed - tolerance)
-            count = int(np.count_nonzero(overlaps))
-            if count:
-                matched += 1
-                ambiguity += math.log1p(count)
-            else:
-                ambiguity += 50.0
-        half_width = 0.5 * (high - low)
-        scale = np.maximum(np.maximum(np.abs(midpoint), half_width), 1e-12)
-        width_penalty = float(np.mean((high - low) / scale))
-        return matched, ambiguity + 0.05 * width_penalty
-
-    @staticmethod
-    def _box_sort_key(box: _Box) -> tuple[float, float, float]:
-        midpoint = 0.5 * (box.high + box.low)
-        half_width = 0.5 * (box.high - box.low)
-        scale = np.maximum(np.maximum(np.abs(midpoint), half_width), 1e-12)
-        width = float(np.mean((box.high - box.low) / scale))
-        return (-box.potential_matches, box.ambiguity, width)
-
-    def _box_narrow_enough(self, box: _Box) -> bool:
-        midpoint = 0.5 * (box.low + box.high)
-        relative = (box.high - box.low) / np.maximum(
-            np.abs(midpoint), self.settings.q_absolute_tolerance
-        )
-        return bool(np.max(relative) <= self.settings.min_parameter_relative_width)
-
-    def _bisect_box(self, box: _Box) -> tuple[_Box, _Box]:
-        midpoint = 0.5 * (box.low + box.high)
-        widths = box.high - box.low
-        scale = np.maximum(np.maximum(np.abs(box.low), np.abs(box.high)), self.settings.q_absolute_tolerance)
-        dimension = int(np.argmax(widths / scale))
-        split = midpoint[dimension]
-        high1 = box.high.copy()
-        high1[dimension] = split
-        low2 = box.low.copy()
-        low2[dimension] = split
-        return (
-            _Box(box.low.copy(), high1, box.depth + 1),
-            _Box(low2, box.high.copy(), box.depth + 1),
-        )
-
-    # ------------------------------------------------------------------
-    # Reciprocal metric parameterizations and reflection templates
-    # ------------------------------------------------------------------
-
-    def _reflection_templates(
-        self, system: CrystalSystem
-    ) -> tuple[_ReflectionTemplate, ...]:
-        key = (system, self.settings.hkl_max)
-        cached = self._template_cache.get(key)
-        if cached is not None:
-            return cached
-
-        grouped: dict[tuple[float, ...], list[tuple[int, int, int]]] = {}
-        m = self.settings.hkl_max
-        for h in range(-m, m + 1):
+    def _leaf_points(self, system, leaves, coeff, q, tol, need, chunk: int = 4096):
+        """Weighted least squares on every leaf assignment at once; keeps the
+        points whose calculated lines index enough observed lines, one per
+        cell of a fine grid in parameter space (leaves of the same solution
+        differ only in the indices chosen for coincident reflections)."""
+        dim = coeff.shape[1]
+        seen: set = set()
+        for begin in range(0, len(leaves), chunk):
             self._cancel_check()
-            for k in range(-m, m + 1):
-                self._cancel_check()
-                for l in range(-m, m + 1):
-                    self._cancel_check()
-                    if h == k == l == 0:
-                        continue
-                    # Friedel mates have identical Q; retain one representative.
-                    first = next(value for value in (h, k, l) if value != 0)
-                    if first < 0:
-                        continue
-                    coefficients = self._coefficients(system, h, k, l)
-                    key_coeff = tuple(float(value) for value in coefficients)
-                    grouped.setdefault(key_coeff, []).append((h, k, l))
+            a = np.array([leaf.assignment for leaf in leaves[begin:begin + chunk]])
+            used = a >= 0
+            x = coeff[np.where(used, a, 0)] * (used / tol)[:, :, None]
+            y = np.where(used, q / tol, 0.0)
+            normal = np.einsum("lni,lnj->lij", x, x)
+            rhs = np.einsum("lni,ln->li", x, y)
+            eig = np.linalg.eigvalsh(normal)
+            ok = (used.sum(axis=1) >= dim) & (eig[:, 0] > 1e-10 * np.maximum(eig[:, -1], 1e-300))
+            if not ok.any():
+                continue
+            p = np.linalg.solve(normal[ok], rhs[ok][:, :, None])[:, :, 0]
+            g = D.metrics(system, p)
+            positive = np.linalg.eigvalsh(g)[:, 0] > 0
+            p = p[positive]
+            if p.shape[0] == 0:
+                continue
+            calc = np.sort(p @ coeff.T, axis=1)
+            offset = (np.arange(p.shape[0]) * (calc.max() + q.max() + 1.0))[:, None]
+            flat = (calc + offset).ravel()
+            target = q[None, :] + offset
+            pos = np.clip(np.searchsorted(flat, target), 1, flat.size - 1)
+            nearest = np.minimum(np.abs(flat[pos] - target), np.abs(flat[pos - 1] - target))
+            good = (nearest <= tol[None, :]).sum(axis=1) >= need
+            for point in p[good]:
+                key = tuple(np.round(point / (1e-4 * float(np.max(point[:D.DIAGONAL[system]])))).astype(int))
+                if key not in seen:
+                    seen.add(key)
+                    yield point
 
-        templates = tuple(
-            _ReflectionTemplate(coeff, tuple(sorted(hkls)))
-            for coeff, hkls in grouped.items()
-        )
-        # A stable low-index ordering helps deterministic matching.
-        templates = tuple(sorted(
-            templates,
-            key=lambda item: (
-                sum(abs(value) for value in item.hkls[0]),
-                sum(value * value for value in item.hkls[0]),
-                item.hkls[0],
-            ),
-        ))
-        self._template_cache[key] = templates
-        return templates
+    # ------------------------------------------------------------- refinement
 
-    @staticmethod
-    def _coefficients(
-        system: CrystalSystem, h: int, k: int, l: int
-    ) -> tuple[float, ...]:
-        if system == "cubic":
-            return (float(h * h + k * k + l * l),)
-        if system == "tetragonal":
-            return (float(h * h + k * k), float(l * l))
-        if system == "hexagonal":
-            return (float(h * h + h * k + k * k), float(l * l))
-        if system == "orthorhombic":
-            return (float(h * h), float(k * k), float(l * l))
-        if system == "monoclinic":
-            return (float(h * h), float(k * k), float(l * l), float(2 * h * l))
-        return (
-            float(h * h),
-            float(k * k),
-            float(l * l),
-            float(2 * k * l),
-            float(2 * h * l),
-            float(2 * h * k),
-        )
-
-    @staticmethod
-    def _metric_from_parameters(system: CrystalSystem, parameters: np.ndarray) -> np.ndarray:
-        p = np.asarray(parameters, dtype=float)
-        if system == "cubic":
-            return np.diag([p[0], p[0], p[0]])
-        if system == "tetragonal":
-            return np.diag([p[0], p[0], p[1]])
-        if system == "hexagonal":
-            return np.asarray(
-                ((p[0], 0.5 * p[0], 0.0),
-                 (0.5 * p[0], p[0], 0.0),
-                 (0.0, 0.0, p[1])),
-                dtype=float,
-            )
-        if system == "orthorhombic":
-            return np.diag(p[:3])
-        if system == "monoclinic":
-            return np.asarray(
-                ((p[0], 0.0, p[3]),
-                 (0.0, p[1], 0.0),
-                 (p[3], 0.0, p[2])),
-                dtype=float,
-            )
-        return np.asarray(
-            ((p[0], p[5], p[4]),
-             (p[5], p[1], p[3]),
-             (p[4], p[3], p[2])),
-            dtype=float,
-        )
-
-    def _metric_to_cell(self, metric: np.ndarray) -> UnitCell | None:
-        try:
-            eigenvalues = np.linalg.eigvalsh(metric)
-            if float(eigenvalues[0]) <= 1e-12:
+    def _refine(self, system, p, zero, lines: _Lines, *, refine_zero: bool, iterations: int = 12):
+        """Iterative strict matching and weighted least squares (optionally with zero)."""
+        dim = len(p)
+        previous = None
+        state = None
+        for _ in range(iterations):
+            self._cancel_check()
+            q, tol = lines.q(zero), lines.tol(zero)
+            g = D.metric(system, p)
+            if not _positive_definite(g):
                 return None
-            direct = np.linalg.inv(metric)
-        except np.linalg.LinAlgError:
+            calc = lattice_lines(g, float(q[-1] + 2 * tol[-1]))
+            match = match_lines(q, tol, calc)
+            pairs = sorted(match.items())
+            state = dict(parameters=p, zero=zero, match=match, calc=calc, q=q, tol=tol)
+            if len(pairs) < dim + int(refine_zero):
+                return None
+            rows = np.array([D.coefficients(system, *calc.group(j)[0]) for _i, j in pairs])
+            obs = np.array([q[i] for i, _j in pairs])
+            weight = 1.0 / np.array([tol[i] for i, _j in pairs])
+            if refine_zero:
+                slope = dq_dtwo_theta(lines.two_theta[[i for i, _j in pairs]] + zero, lines.wavelength)
+                rows = np.column_stack([rows, -slope])
+            if np.linalg.matrix_rank(rows * weight[:, None]) < rows.shape[1]:
+                return state if previous is not None else None
+            solution = np.linalg.lstsq(rows * weight[:, None], obs * weight, rcond=None)[0]
+            new_p = solution[:dim]
+            step = float(solution[dim]) if refine_zero else 0.0
+            if abs(zero + step) > MAX_ZERO_SHIFT_DEG:
+                step = 0.0
+            done = (pairs == previous and np.linalg.norm(new_p - p) <= 1e-10 * np.linalg.norm(p)
+                    and abs(step) < 1e-7)
+            p, zero, previous = new_p, zero + step, pairs
+            if done:
+                break
+        q, tol = lines.q(zero), lines.tol(zero)
+        g = D.metric(system, p)
+        if not _positive_definite(g):
             return None
-        lengths = np.sqrt(np.diag(direct))
-        if np.any(~np.isfinite(lengths)) or np.any(lengths <= 0):
-            return None
+        calc = lattice_lines(g, float(q[-1] + 2 * tol[-1]))
+        return dict(parameters=p, zero=zero, match=match_lines(q, tol, calc), calc=calc, q=q, tol=tol)
 
-        def angle(i: int, j: int) -> float:
-            cosine = float(direct[i, j] / (lengths[i] * lengths[j]))
-            cosine = max(-1.0, min(1.0, cosine))
-            return math.degrees(math.acos(cosine))
-
-        return UnitCell(
-            float(lengths[0]),
-            float(lengths[1]),
-            float(lengths[2]),
-            angle(1, 2),
-            angle(0, 2),
-            angle(0, 1),
-        )
-
-    def _cell_is_plausible(self, system: CrystalSystem, cell: UnitCell) -> bool:
-        s = self.settings
-        lengths = (cell.a, cell.b, cell.c)
-        if any(value < 0.98 * s.min_cell_length or value > 1.02 * s.max_cell_length for value in lengths):
-            return False
-        if cell.volume <= 0 or cell.volume > 1.02 * s.max_cell_volume:
-            return False
-        if any(not s.min_cell_angle_deg <= value <= s.max_cell_angle_deg
-               for value in (cell.alpha, cell.beta, cell.gamma)):
-            return False
-        atol = 0.08
-        if system == "cubic":
-            return (
-                abs(cell.a - cell.b) <= atol * max(cell.a, cell.b)
-                and abs(cell.b - cell.c) <= atol * max(cell.b, cell.c)
-                and all(abs(value - 90.0) < 0.2 for value in (cell.alpha, cell.beta, cell.gamma))
-            )
-        if system == "tetragonal":
-            return (
-                abs(cell.a - cell.b) <= atol * max(cell.a, cell.b)
-                and all(abs(value - 90.0) < 0.2 for value in (cell.alpha, cell.beta, cell.gamma))
-            )
-        if system == "hexagonal":
-            return (
-                abs(cell.a - cell.b) <= atol * max(cell.a, cell.b)
-                and abs(cell.alpha - 90.0) < 0.2
-                and abs(cell.beta - 90.0) < 0.2
-                and min(abs(cell.gamma - 120.0), abs(cell.gamma - 60.0)) < 0.2
-            )
-        if system == "orthorhombic":
-            return all(abs(value - 90.0) < 0.2 for value in (cell.alpha, cell.beta, cell.gamma))
-        if system == "monoclinic":
-            return abs(cell.alpha - 90.0) < 0.2 and abs(cell.gamma - 90.0) < 0.2
-        return True
-
-    # ------------------------------------------------------------------
-    # Leaf refinement, matching and figures of merit
-    # ------------------------------------------------------------------
-
-    def _candidate_from_box(
-        self,
-        system: CrystalSystem,
-        box: _Box,
-        templates: Sequence[_ReflectionTemplate],
-        search: Sequence[_PreparedPeak],
-        retained: Sequence[_PreparedPeak],
-        *,
-        wavelength: float | None,
-        zero_shift_deg: float,
-    ) -> BoultifLouerCandidate | None:
-        coefficients = np.asarray([item.coefficients for item in templates], dtype=float)
-        midpoint = 0.5 * (box.low + box.high)
-        half_width = 0.5 * (box.high - box.low)
-        qmid = coefficients @ midpoint
-        qrad = np.abs(coefficients) @ half_width
-
-        initial_rows: list[np.ndarray] = []
-        initial_values: list[float] = []
-        used: set[int] = set()
-        for peak in search:
-            self._cancel_check()
-            overlaps = np.flatnonzero(
-                (qmid - qrad <= peak.q + peak.q_tolerance)
-                & (qmid + qrad >= peak.q - peak.q_tolerance)
-                & (qmid + qrad > 0)
-            )
-            if overlaps.size == 0:
-                continue
-            ordered = overlaps[np.argsort(np.abs(qmid[overlaps] - peak.q))]
-            chosen = next((int(value) for value in ordered if int(value) not in used), None)
-            if chosen is None:
-                continue
-            used.add(chosen)
-            initial_rows.append(coefficients[chosen])
-            initial_values.append(peak.q)
-
-        dimension = len(midpoint)
-        if len(initial_rows) < max(dimension, self.settings.min_required_peaks):
-            return None
-        matrix = np.asarray(initial_rows, dtype=float)
-        values = np.asarray(initial_values, dtype=float)
-        if np.linalg.matrix_rank(matrix) < dimension:
-            return None
-        try:
-            parameters, *_ = np.linalg.lstsq(matrix, values, rcond=None)
-        except np.linalg.LinAlgError:
-            return None
-        return self._candidate_from_parameters(
-            system, np.asarray(parameters, dtype=float), templates, search, retained,
-            wavelength=wavelength, zero_shift_deg=zero_shift_deg
-        )
-
-    def _candidate_from_seed_state(
-        self,
-        system: CrystalSystem,
-        state: _SeedState,
-        templates: Sequence[_ReflectionTemplate],
-        search: Sequence[_PreparedPeak],
-        retained: Sequence[_PreparedPeak],
-        *,
-        wavelength: float | None,
-        zero_shift_deg: float,
-    ) -> BoultifLouerCandidate | None:
-        rows: list[tuple[float, ...]] = []
-        values: list[float] = []
-        for peak_index, template_index in enumerate(state.assignments):
-            self._cancel_check()
-            if template_index is None:
-                continue
-            rows.append(templates[template_index].coefficients)
-            values.append(search[peak_index].q)
-        dimension = len(state.box.low)
-        if len(rows) < dimension:
-            return None
-        matrix = np.asarray(rows, dtype=float)
-        if np.linalg.matrix_rank(matrix) < dimension:
-            return None
-        try:
-            parameters, *_ = np.linalg.lstsq(
-                matrix, np.asarray(values, dtype=float), rcond=None
-            )
-        except np.linalg.LinAlgError:
-            return None
-        # Reject a point solution that escaped its interval hypothesis because
-        # of an ill-conditioned assignment.  A tiny numerical margin is enough.
-        margin = np.maximum(1e-10, 1e-7 * np.maximum(np.abs(parameters), 1.0))
-        if np.any(parameters < state.box.low - margin) or np.any(parameters > state.box.high + margin):
-            return None
-        return self._candidate_from_parameters(
-            system, np.asarray(parameters, dtype=float), templates, search, retained,
-            wavelength=wavelength, zero_shift_deg=zero_shift_deg
-        )
-
-    def _candidate_from_parameters(
-        self,
-        system: CrystalSystem,
-        parameters: np.ndarray,
-        templates: Sequence[_ReflectionTemplate],
-        search: Sequence[_PreparedPeak],
-        retained: Sequence[_PreparedPeak],
-        *,
-        wavelength: float | None,
-        zero_shift_deg: float,
-    ) -> BoultifLouerCandidate | None:
-        refined = self._refine_parameters(
-            system, np.asarray(parameters, dtype=float), templates, search
-        )
+    def _review(self, solution: _Solution, lines: _Lines):
+        """Refine on all retained lines (review, Boultif & Louër 2004) and compute M(N), F(N)."""
+        refined = self._refine(solution.system, solution.parameters, solution.zero, lines,
+                               refine_zero=self.settings.refine_zero_shift)
         if refined is None:
             return None
-        parameters, search_matches = refined
-        required = max(
-            self.settings.min_required_peaks,
-            len(search) - self.settings.max_spurious_search_lines,
-        )
-        if len(search_matches) < required:
-            return None
+        if solution.system == "triclinic":
+            reduced = np.asarray(reduce_metric(D.metric("triclinic", refined["parameters"])).reciprocal_metric)
+            again = self._refine("triclinic", D.parameters("triclinic", reduced), refined["zero"], lines,
+                                 refine_zero=False, iterations=1)
+            refined = again or refined
+        solution.parameters, solution.zero = refined["parameters"], refined["zero"]
+        q, calc, match = refined["q"], refined["calc"], refined["match"]
+        delta_q = {i: float(q[i] - calc.q[j]) for i, j in match.items()}
+        delta_tt = None
+        if lines.two_theta is not None and lines.wavelength is not None:
+            observed = lines.two_theta + (solution.zero if lines.shiftable else 0.0)
+            delta_tt = {i: float(observed[i] - two_theta(calc.q[j], lines.wavelength))
+                        for i, j in match.items()}
+        merit = figures_of_merit(q, delta_q, calc.q, first=20, delta_two_theta=delta_tt)
+        return dict(refined, merit=merit, delta_q=delta_q, delta_two_theta=delta_tt)
 
-        metric = self._metric_from_parameters(system, parameters)
-        cell = self._metric_to_cell(metric)
-        if cell is None or not self._cell_is_plausible(system, cell):
-            return None
+    # ---------------------------------------------------------------- results
 
-        all_matches = self._match_peaks(parameters, templates, retained, tolerance_factor=1.0)
-        indexed_lines, unindexed_lines = self._public_line_results(
-            parameters, templates, retained, all_matches, wavelength=wavelength
-        )
-        search_ids = {peak.original_index for peak in search}
-        indexed_search = sum(line.observed_index in search_ids for line in indexed_lines)
-        if indexed_search < required:
-            return None
-
-        residuals = [line.normalized_residual for line in indexed_lines]
-        mean_abs_delta_q = (
-            float(np.mean([abs(line.delta_q) for line in indexed_lines]))
-            if indexed_lines else math.inf
-        )
-        rms = float(math.sqrt(np.mean(np.square(residuals)))) if residuals else math.inf
-        m20, f20, n20, q20 = self._figures_of_merit(
-            parameters, templates, retained, all_matches, wavelength=wavelength
-        )
-        return BoultifLouerCandidate(
-            rank=0,
-            crystal_system=system,
-            cell=cell,
-            reciprocal_metric=tuple(tuple(float(value) for value in row) for row in metric),
-            indexed_lines=tuple(indexed_lines),
-            unindexed_lines=tuple(unindexed_lines),
-            indexed_search_lines=indexed_search,
-            indexed_total_lines=len(indexed_lines),
-            spurious_search_lines=len(search) - indexed_search,
-            mean_abs_delta_q=mean_abs_delta_q,
-            rms_normalized_residual=rms,
-            zero_shift_deg=float(zero_shift_deg),
-            m20=m20,
-            f20=f20,
-            n20_possible=n20,
-            q20=q20,
-        )
-
-    def _refine_parameters(
-        self,
-        system: CrystalSystem,
-        initial: np.ndarray,
-        templates: Sequence[_ReflectionTemplate],
-        peaks: Sequence[_PreparedPeak],
-    ) -> tuple[np.ndarray, list[_Match]] | None:
-        parameters = np.asarray(initial, dtype=float)
-        matches: list[_Match] = []
-        for iteration in range(self.settings.refinement_iterations + 1):
+    def _distinct(self, solutions: list[_Solution]) -> list[_Solution]:
+        """One solution per lattice (reduced-cell comparison): the highest
+        symmetry description, then the best figure of merit."""
+        ordered = sorted(solutions, key=lambda s: (CRYSTAL_SYSTEMS.index(s.system), -s.merit_value))
+        kept: list[_Solution] = []
+        for solution in ordered:
             self._cancel_check()
-            tolerance_factor = (
-                self.settings.relaxed_refinement_tolerance_factor
-                if iteration == 0 else max(1.0, 2.5 / iteration)
-            )
-            matches = self._match_peaks(
-                parameters,
-                templates,
-                peaks,
-                tolerance_factor=tolerance_factor,
-            )
-            if len(matches) < max(len(parameters), self.settings.min_required_peaks):
-                return None
-            rows = np.asarray(
-                [templates[match.template_index].coefficients for match in matches],
-                dtype=float,
-            )
-            values = np.asarray([peaks[match.peak_index].q for match in matches], dtype=float)
-            weights = np.asarray(
-                [1.0 / max(peaks[match.peak_index].q_tolerance, 1e-12) for match in matches],
-                dtype=float,
-            )
-            weighted_rows = rows * weights[:, None]
-            weighted_values = values * weights
-            if np.linalg.matrix_rank(weighted_rows) < len(parameters):
-                return None
-            try:
-                updated, *_ = np.linalg.lstsq(weighted_rows, weighted_values, rcond=None)
-            except np.linalg.LinAlgError:
-                return None
-            metric = self._metric_from_parameters(system, updated)
-            try:
-                if float(np.linalg.eigvalsh(metric)[0]) <= 1e-12:
-                    return None
-            except np.linalg.LinAlgError:
-                return None
-            if np.linalg.norm(updated - parameters) <= 1e-10 * max(1.0, np.linalg.norm(parameters)):
-                parameters = updated
-                break
-            parameters = updated
-
-        strict = self._match_peaks(parameters, templates, peaks, tolerance_factor=1.0)
-        return parameters, strict
-
-    def _match_peaks(
-        self,
-        parameters: np.ndarray,
-        templates: Sequence[_ReflectionTemplate],
-        peaks: Sequence[_PreparedPeak],
-        *,
-        tolerance_factor: float,
-    ) -> list[_Match]:
-        coefficients = np.asarray([item.coefficients for item in templates], dtype=float)
-        qcalc = coefficients @ parameters
-        valid = np.isfinite(qcalc) & (qcalc > 1e-12)
-        indices = np.flatnonzero(valid)
-        if indices.size == 0:
-            return []
-        order = indices[np.argsort(qcalc[indices])]
-        sorted_q = qcalc[order]
-        used: set[int] = set()
-        matches: list[_Match] = []
-
-        # Match the most precise observed lines first, then restore peak order.
-        peak_order = sorted(
-            range(len(peaks)),
-            key=lambda i: (peaks[i].q_tolerance, peaks[i].q),
-        )
-        for peak_index in peak_order:
-            self._cancel_check()
-            peak = peaks[peak_index]
-            insertion = int(np.searchsorted(sorted_q, peak.q))
-            neighborhood = range(max(0, insertion - 4), min(len(order), insertion + 5))
-            best: tuple[float, int] | None = None
-            for local in neighborhood:
-                self._cancel_check()
-                template_index = int(order[local])
-                if template_index in used:
-                    continue
-                delta = float(qcalc[template_index] - peak.q)
-                tolerance = tolerance_factor * peak.q_tolerance
-                if abs(delta) <= tolerance:
-                    score = abs(delta) / max(peak.q_tolerance, 1e-12)
-                    if best is None or score < best[0]:
-                        best = (score, template_index)
-            if best is not None:
-                template_index = best[1]
-                used.add(template_index)
-                matches.append(_Match(
-                    peak_index=peak_index,
-                    template_index=template_index,
-                    q_calculated=float(qcalc[template_index]),
-                    delta_q=float(qcalc[template_index] - peak.q),
-                ))
-        matches.sort(key=lambda item: item.peak_index)
-        return matches
-
-    def _public_line_results(
-        self,
-        parameters: np.ndarray,
-        templates: Sequence[_ReflectionTemplate],
-        peaks: Sequence[_PreparedPeak],
-        matches: Sequence[_Match],
-        *,
-        wavelength: float | None,
-    ) -> tuple[list[IndexedLine], list[UnindexedLine]]:
-        by_peak = {match.peak_index: match for match in matches}
-        indexed: list[IndexedLine] = []
-        unindexed: list[UnindexedLine] = []
-        for peak_index, peak in enumerate(peaks):
-            self._cancel_check()
-            match = by_peak.get(peak_index)
-            if match is None:
-                unindexed.append(UnindexedLine(
-                    observed_index=peak.original_index,
-                    observed_position=peak.original_position,
-                    observed_d=peak.d,
-                    observed_q=peak.q,
-                    intensity=peak.intensity,
-                    label=peak.label,
-                ))
-                continue
-            template = templates[match.template_index]
-            h, k, l = template.hkls[0]
-            dcalc = 1.0 / math.sqrt(match.q_calculated)
-            calculated_two_theta = (
-                self._d_to_two_theta(dcalc, wavelength) if wavelength is not None else None
-            )
-            delta_two_theta = (
-                None
-                if peak.two_theta is None or calculated_two_theta is None
-                else peak.two_theta - calculated_two_theta
-            )
-            indexed.append(IndexedLine(
-                observed_index=peak.original_index,
-                observed_position=peak.original_position,
-                observed_d=peak.d,
-                observed_q=peak.q,
-                h=h,
-                k=k,
-                l=l,
-                equivalent_hkls=template.hkls,
-                calculated_d=dcalc,
-                calculated_q=match.q_calculated,
-                delta_q=-match.delta_q,
-                normalized_residual=abs(match.delta_q) / max(peak.q_tolerance, 1e-12),
-                observed_two_theta=peak.two_theta,
-                calculated_two_theta=calculated_two_theta,
-                delta_two_theta=delta_two_theta,
-                intensity=peak.intensity,
-                label=peak.label,
-            ))
-        return indexed, unindexed
-
-    def _figures_of_merit(
-        self,
-        parameters: np.ndarray,
-        templates: Sequence[_ReflectionTemplate],
-        peaks: Sequence[_PreparedPeak],
-        matches: Sequence[_Match],
-        *,
-        wavelength: float | None,
-    ) -> tuple[float | None, float | None, int | None, float | None]:
-        n = min(20, len(peaks))
-        if n < 20:
-            return None, None, None, None
-        first = peaks[:n]
-        by_peak = {match.peak_index: match for match in matches}
-        if any(index not in by_peak for index in range(n)):
-            return None, None, None, float(first[-1].q)
-        q20 = float(first[-1].q)
-        q20_limit = q20 + float(first[-1].q_tolerance)
-        calculated = self._predicted_groups(parameters, templates, q20_limit)
-        n_possible = sum(value <= q20_limit for value, _hkls in calculated)
-        if n_possible <= 0:
-            return None, None, None, q20
-
-        delta_q = [abs(by_peak[index].delta_q) for index in range(n)]
-        mean_delta_q = float(np.mean(delta_q))
-        m20 = (
-            math.inf if mean_delta_q <= 1e-16
-            else q20 / (2.0 * mean_delta_q * n_possible)
-        )
-
-        f20: float | None = None
-        if wavelength is not None and all(peak.two_theta is not None for peak in first):
-            delta_tt: list[float] = []
-            for index, peak in enumerate(first):
-                self._cancel_check()
-                qcalc = by_peak[index].q_calculated
-                dcalc = 1.0 / math.sqrt(qcalc)
-                ttcalc = self._d_to_two_theta(dcalc, wavelength)
-                if ttcalc is None or peak.two_theta is None:
-                    delta_tt = []
-                    break
-                delta_tt.append(abs(ttcalc - peak.two_theta))
-            if delta_tt:
-                mean_delta_tt = float(np.mean(delta_tt))
-                f20 = (
-                    math.inf if mean_delta_tt <= 1e-16
-                    else (1.0 / mean_delta_tt) * (20.0 / n_possible)
-                )
-        return float(m20), None if f20 is None else float(f20), int(n_possible), q20
-
-    def _predicted_groups(
-        self,
-        parameters: np.ndarray,
-        templates: Sequence[_ReflectionTemplate],
-        qmax: float,
-    ) -> list[tuple[float, tuple[tuple[int, int, int], ...]]]:
-        coefficients = np.asarray([item.coefficients for item in templates], dtype=float)
-        qvalues = coefficients @ parameters
-        rows = [
-            (float(q), templates[index].hkls)
-            for index, q in enumerate(qvalues)
-            if math.isfinite(float(q)) and 1e-12 < float(q) <= qmax
-        ]
-        rows.sort(key=lambda item: item[0])
-        groups: list[list[object]] = []
-        for q, hkls in rows:
-            self._cancel_check()
-            tolerance = max(1e-10, 1e-8 * q)
-            if not groups or abs(q - float(groups[-1][0])) > tolerance:
-                groups.append([q, list(hkls)])
+            solution.reduced = reduced_direct(D.metric(solution.system, solution.parameters))
+            twin = next((k for k in kept if same_reduced(k.reduced, solution.reduced)), None)
+            if twin is None:
+                kept.append(solution)
             else:
-                groups[-1][1].extend(hkls)  # type: ignore[index]
-        return [
-            (float(q), tuple(sorted(set(hkls))))
-            for q, hkls in groups
-        ]
-
-    def _refine_zero_shift_candidate(
-        self,
-        candidate: BoultifLouerCandidate,
-        raw_peaks: Sequence[BoultifLouerPeak],
-        wavelength: float,
-    ) -> BoultifLouerCandidate:
-        """Alternate local zero-point and metric refinement.
-
-        The correction is added to observed 2theta.  This is an independent
-        one-dimensional refinement around a dichotomy solution; it implements
-        the published *capability* to refine zero point without claiming to
-        reproduce DICVOL04's private numerical procedure.
-        """
-
-        current = candidate
-        metric = np.asarray(candidate.reciprocal_metric, dtype=float)
-        parameters = self._parameters_from_metric(candidate.crystal_system, metric)
-        if self.settings.search_zero_shift and self.settings.zero_shift_steps > 1:
-            coarse_step = (
-                2.0 * self.settings.zero_shift_half_range_deg
-                / (self.settings.zero_shift_steps - 1)
-            )
-            step = max(coarse_step * 0.5, 0.005)
-        else:
-            step = max(self.settings.two_theta_tolerance_deg, 0.01)
-
-        for _iteration in range(self.settings.zero_refine_iterations):
-            self._cancel_check()
-            trials: list[BoultifLouerCandidate] = []
-            for shift in (current.zero_shift_deg - step, current.zero_shift_deg,
-                          current.zero_shift_deg + step):
-                self._cancel_check()
-                prepared = self._prepare_peaks(
-                    raw_peaks, input_kind="two_theta", wavelength=wavelength,
-                    zero_shift_deg=float(shift)
-                )[: self.settings.max_input_peaks]
-                if len(prepared) < self.settings.min_required_peaks:
-                    continue
-                search_count = min(self.settings.search_peak_count, len(prepared))
-                search = prepared[:search_count]
-                templates = self._reflection_templates(candidate.crystal_system)
-                trial = self._candidate_from_parameters(
-                    candidate.crystal_system, parameters, templates, search, prepared,
-                    wavelength=wavelength, zero_shift_deg=float(shift)
-                )
-                if trial is not None:
-                    trials.append(trial)
-            if not trials:
-                break
-            trials.sort(key=self._candidate_sort_key)
-            # Within an already selected cell family, residual is the useful
-            # discriminator for the zero correction once match count/N20 tie.
-            best_key = lambda item: (
-                -item.indexed_search_lines, item.spurious_search_lines,
-                item.n20_possible if item.n20_possible is not None else 10**9,
-                item.rms_normalized_residual, abs(item.zero_shift_deg),
-            )
-            current = min(trials, key=best_key)
-            parameters = self._parameters_from_metric(
-                current.crystal_system, np.asarray(current.reciprocal_metric, dtype=float)
-            )
-            step *= 0.35
-        return current
-
-    # ------------------------------------------------------------------
-    # Result ranking / deduplication
-    # ------------------------------------------------------------------
-
-    def _deduplicate_and_rank(
-        self, candidates: Sequence[BoultifLouerCandidate]
-    ) -> list[BoultifLouerCandidate]:
-        ordered = sorted(candidates, key=self._candidate_sort_key)
-        kept: list[BoultifLouerCandidate] = []
-        signatures: set[tuple[float, ...]] = set()
-        for candidate in ordered:
-            self._cancel_check()
-            metric = np.asarray(candidate.reciprocal_metric, dtype=float)
-            signature = metric_signature(metric)
-            if signature and signature in signatures:
-                continue
-            if signature:
-                signatures.add(signature)
-            kept.append(candidate)
+                twin.equivalents += 1
         return kept
 
-    @staticmethod
-    def _candidate_sort_key(candidate: BoultifLouerCandidate) -> tuple[float, ...]:
-        system_rank = CRYSTAL_SYSTEMS.index(candidate.crystal_system)
-        if candidate.m20 is None:
-            m20_key = math.inf
-        elif math.isinf(candidate.m20):
-            m20_key = -math.inf
-        else:
-            m20_key = -candidate.m20
-        if candidate.f20 is None:
-            f20_key = math.inf
-        elif math.isinf(candidate.f20):
-            f20_key = -math.inf
-        else:
-            f20_key = -candidate.f20
-        # Primitive/simple metrics normally generate fewer possible powder
-        # lines before Q20 than supercells that merely index the observations
-        # as a subset.  Use N20 before the numerical FOM tie-breakers.
-        n20_key = float(candidate.n20_possible if candidate.n20_possible is not None else 10**9)
-        return (
-            -candidate.indexed_search_lines,
-            candidate.spurious_search_lines,
-            n20_key,
-            m20_key,
-            f20_key,
-            candidate.rms_normalized_residual,
-            float(system_rank),
-            candidate.volume,
-        )
+    def _prefer_symmetry(self, solutions: list[_Solution], lines: _Lines) -> list[_Solution]:
+        """Cells that predict the same powder lines (lattice metric
+        singularities, Boultif & Louër 2004, section 4.2: a hexagonal cell and
+        its orthorhombic subcell of half the volume; a face-centred cubic cell
+        and a tetragonal cell of half its volume) cannot be told apart by
+        positions; their figures of merit differ by how coincident lines are
+        counted and how extra parameters absorb errors. Such a group is listed
+        in decreasing symmetry at the place of its best member."""
+        items = list(solutions)
+        i = 0
+        while i < len(items):
+            rank = CRYSTAL_SYSTEMS.index(items[i].system)
+            best = None
+            for j in range(i + 1, len(items)):
+                other = CRYSTAL_SYSTEMS.index(items[j].system)
+                if other < rank and self._same_pattern(items[i], items[j]):
+                    best, rank = j, other
+            if best is None:
+                i += 1
+            else:
+                items.insert(i, items.pop(best))
+        return items
 
     @staticmethod
-    def _parameters_from_metric(system: CrystalSystem, metric: np.ndarray) -> np.ndarray:
-        if system == "cubic":
-            return np.asarray([metric[0, 0]])
-        if system == "tetragonal":
-            return np.asarray([metric[0, 0], metric[2, 2]])
-        if system == "hexagonal":
-            return np.asarray([metric[0, 0], metric[2, 2]])
-        if system == "orthorhombic":
-            return np.asarray([metric[0, 0], metric[1, 1], metric[2, 2]])
-        if system == "monoclinic":
-            return np.asarray([metric[0, 0], metric[1, 1], metric[2, 2], metric[0, 2]])
-        return np.asarray([
-            metric[0, 0], metric[1, 1], metric[2, 2],
-            metric[1, 2], metric[0, 2], metric[0, 1],
-        ])
+    def _same_pattern(a: _Solution, b: _Solution) -> bool:
+        review = a.review
+        merit = review["merit"]
+        q, tol = review["q"], review["tol"]
+        top = merit.q_n if merit is not None else float(q[min(19, q.size - 1)])
+        return same_powder_pattern(review["calc"].q, b.review["calc"].q, q, tol, top)
+
+    def _candidate(self, rank: int, solution: _Solution, lines: _Lines, search_count: int):
+        review = solution.review
+        g = D.metric(solution.system, solution.parameters)
+        cell = cell_from_metric(np.linalg.inv(g))
+        q, tol, calc, match = review["q"], review["tol"], review["calc"], review["match"]
+        indexed, unindexed = [], []
+        wavelength = lines.wavelength
+        for i in range(lines.count):
+            original = int(lines.index[i])
+            observed_tt = None
+            if lines.two_theta is not None:
+                observed_tt = float(lines.two_theta[i] + (solution.zero if lines.shiftable else 0.0))
+            if i not in match:
+                unindexed.append(UnindexedLine(original, float(lines.position[i]), 1 / math.sqrt(q[i]),
+                                               float(q[i]), lines.intensity[i], lines.label[i]))
+                continue
+            j = match[i]
+            h, k, l = calc.group(j)[0]
+            q_calc = float(calc.q[j])
+            calc_tt = None if wavelength is None else float(two_theta(q_calc, wavelength))
+            if calc_tt is not None and not math.isfinite(calc_tt):
+                calc_tt = None
+            indexed.append(IndexedLine(
+                observed_index=original, observed_position=float(lines.position[i]),
+                observed_d=1 / math.sqrt(q[i]), observed_q=float(q[i]), h=h, k=k, l=l,
+                calculated_d=1 / math.sqrt(q_calc), calculated_q=q_calc,
+                delta_q=float(q[i] - q_calc), normalized_residual=abs(q[i] - q_calc) / tol[i],
+                intensity=lines.intensity[i], label=lines.label[i], equivalent_hkls=calc.group(j),
+                observed_two_theta=observed_tt, calculated_two_theta=calc_tt,
+                delta_two_theta=None if observed_tt is None or calc_tt is None else observed_tt - calc_tt))
+        merit = review["merit"]
+        residuals = [line.normalized_residual for line in indexed]
+        search_indexed = sum(1 for i in match if i < search_count)
+        return BoultifLouerCandidate(
+            rank=rank, crystal_system=solution.system, cell=cell,
+            reciprocal_metric=tuple(tuple(float(v) for v in row) for row in g),
+            indexed_lines=tuple(indexed), unindexed_lines=tuple(unindexed),
+            indexed_search_lines=search_indexed, indexed_total_lines=len(indexed),
+            spurious_search_lines=search_count - search_indexed,
+            mean_abs_delta_q=float(np.mean([abs(l.delta_q) for l in indexed])) if indexed else math.inf,
+            rms_normalized_residual=float(math.sqrt(np.mean(np.square(residuals)))) if residuals else math.inf,
+            zero_shift_deg=float(solution.zero),
+            m20=None if merit is None else merit.m, f20=None if merit is None else merit.f,
+            n20_possible=None if merit is None else merit.n_calc,
+            q20=None if merit is None else merit.q_n,
+            merit_lines=None if merit is None else merit.lines,
+            equivalent_descriptions=solution.equivalents)
 
 
-# Friendly aliases for callers that prefer the generic method name.
+def _positive_definite(g) -> bool:
+    try:
+        return bool(np.linalg.eigvalsh(g)[0] > 0)
+    except np.linalg.LinAlgError:
+        return False
+
+
+def _case_text(case) -> str:
+    return " ".join("".join(str(v) for v in hkl) for hkl in case)
+
+
+def _estimate_report(estimate: ZeroShiftEstimate) -> dict:
+    return dict(decision=estimate.decision, corrections=list(estimate.corrections),
+                pairs=[dict(low_two_theta=p.low_two_theta, high_two_theta=p.high_two_theta,
+                            order=p.order, zero_shift=p.zero_shift) for p in estimate.pairs],
+                positive=len(estimate.positive), negative=len(estimate.negative))
+
+
 DichotomyPeak = BoultifLouerPeak
 DichotomySettings = BoultifLouerSettings
 DichotomyCandidate = BoultifLouerCandidate
@@ -1854,108 +824,22 @@ DichotomyResult = BoultifLouerResult
 DichotomyIndexer = BoultifLouerIndexer
 
 
-def index_boultif_louer(
-    positions: Sequence[float],
-    *,
-    wavelength: float | None = None,
-    input_kind: InputKind = "two_theta",
-    intensities: Sequence[float] | None = None,
-    uncertainties: Sequence[float] | None = None,
-    labels: Sequence[str | None] | None = None,
-    settings: BoultifLouerSettings | None = None,
-) -> BoultifLouerResult:
-    """Convenience function for array-like peak lists.
-
-    Parameters
-    ----------
-    positions:
-        Peak positions.  2theta is in degrees; d in Angstrom; q is 1/d² A⁻².
-    wavelength:
-        Wavelength in Angstrom.  Required for 2theta input and useful for F20
-        when d/q positions are supplied.
-    input_kind:
-        ``"two_theta"``, ``"d"`` or ``"q"``.
-    intensities, uncertainties, labels:
-        Optional metadata aligned one-to-one with ``positions``.
-    settings:
-        Search limits and dichotomy controls.
-    """
-
+def index_boultif_louer(positions: Sequence[float], *, wavelength: float | None = None,
+                        input_kind: InputKind = "two_theta", intensities=None, uncertainties=None,
+                        labels=None, settings: BoultifLouerSettings | None = None) -> BoultifLouerResult:
+    """Convenience function for array-like peak lists (2θ in degrees, d in Å, Q = 1/d²)."""
     count = len(positions)
-    for optional, name in (
-        (intensities, "intensities"),
-        (uncertainties, "uncertainties"),
-        (labels, "labels"),
-    ):
+    for optional, name in ((intensities, "intensities"), (uncertainties, "uncertainties"),
+                           (labels, "labels")):
         if optional is not None and len(optional) != count:
             raise ValueError(f"{name} must have the same length as positions")
-
-    peaks = [
-        BoultifLouerPeak(
-            position=float(position),
-            intensity=None if intensities is None else float(intensities[index]),
-            uncertainty=None if uncertainties is None else float(uncertainties[index]),
-            label=None if labels is None else labels[index],
-        )
-        for index, position in enumerate(positions)
-    ]
-    return BoultifLouerIndexer(settings).index(
-        peaks,
-        input_kind=input_kind,
-        wavelength=wavelength,
-    )
+    peaks = [BoultifLouerPeak(position=float(value),
+                              intensity=None if intensities is None else float(intensities[i]),
+                              uncertainty=None if uncertainties is None else float(uncertainties[i]),
+                              label=None if labels is None else labels[i])
+             for i, value in enumerate(positions)]
+    return BoultifLouerIndexer(settings).index(peaks, input_kind=input_kind, wavelength=wavelength)
 
 
 def index_dichotomy(*args, **kwargs) -> BoultifLouerResult:
-    """Alias for :func:`index_boultif_louer`."""
-
     return index_boultif_louer(*args, **kwargs)
-
-
-__all__ = [
-    "BOULTIF_LOUER_1991_PUBLICATION",
-    "BOULTIF_LOUER_PUBLICATION",
-    "BoultifLouerCandidate",
-    "BoultifLouerDiagnostics",
-    "BoultifLouerIndexer",
-    "BoultifLouerPeak",
-    "BoultifLouerResult",
-    "BoultifLouerSettings",
-    "CRYSTAL_SYSTEMS",
-    "CrystalSystem",
-    "DE_WOLFF_PUBLICATION",
-    "DichotomyCandidate",
-    "DichotomyDiagnostics",
-    "DichotomyIndexer",
-    "DichotomyPeak",
-    "DichotomyResult",
-    "DichotomySettings",
-    "F20_REFERENCE_DOI",
-    "IndexedLine",
-    "InputKind",
-    "LOUER_LOUER_1972_PUBLICATION",
-    "METHOD_DESCRIPTION",
-    "METHOD_ID",
-    "METHOD_NAME",
-    "METHOD_PUBLICATIONS",
-    "M20_REFERENCE_DOI",
-    "ORIGIN_REFERENCE_DOI",
-    "Publication",
-    "REFERENCE_AUTHOR",
-    "REFERENCE_BIBTEX",
-    "REFERENCE_CITATION",
-    "REFERENCE_DOI",
-    "REFERENCE_JOURNAL",
-    "REFERENCE_PAGES",
-    "REFERENCE_TITLE",
-    "REFERENCE_URL",
-    "REFERENCE_VOLUME",
-    "REFERENCE_YEAR",
-    "SMITH_SNYDER_PUBLICATION",
-    "SystemDiagnostics",
-    "THEORY_REFERENCE_DOI",
-    "UnitCell",
-    "UnindexedLine",
-    "index_boultif_louer",
-    "index_dichotomy",
-]

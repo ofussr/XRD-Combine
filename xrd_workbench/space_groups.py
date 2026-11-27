@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -99,6 +100,41 @@ def _load() -> tuple[SpaceGroupSetting, ...]:
 SETTINGS = _load()
 BY_HALL_NUMBER = {item.hall_number: item for item in SETTINGS}
 BY_LABEL = {item.label: item for item in SETTINGS}
+
+
+# Symmorphic starting points only: peak indexing does not establish a space group.
+_INDEXED_GROUPS = {
+    "triclinic": {"P": 1},
+    "monoclinic": {"P": 10, "A": 12, "B": 12, "C": 12, "I": 12},
+    "orthorhombic": {"P": 47, "A": 65, "B": 65, "C": 65, "F": 69, "I": 71},
+    "tetragonal": {"P": 123, "I": 139},
+    "trigonal": {"P": 164, "R": 166},
+    # Visser reports trigonal lattices in hexagonal axes as "hexagonal".
+    "hexagonal": {"P": 191, "R": 166},
+    "cubic": {"P": 221, "F": 225, "I": 229},
+}
+
+
+def default_indexed_setting(
+    system: str, cell: tuple[float, ...], *, centring: str = "P",
+) -> SpaceGroupSetting | None:
+    """Choose an editor default that preserves the indexed basis and centring."""
+    number = _INDEXED_GROUPS.get(system, {}).get(centring)
+    settings = sorted(
+        (setting for setting in SETTINGS
+         if setting.number == number
+         # The full symbol gives the actual centring of a nonstandard setting.
+         and setting.international_full.startswith(centring)
+         and (centring != "R" or setting.choice == "H")),
+        key=lambda setting: not setting.choice.lstrip("-").startswith("b"),
+    )
+    for setting in settings:
+        rules = cell_parameter_rules(setting)
+        constrained = (cell[rule] if isinstance(rule, int) else rule for rule in rules)
+        if all(math.isclose(value, required, rel_tol=1e-7, abs_tol=1e-6)
+               for value, required in zip(cell, constrained, strict=True)):
+            return setting
+    return None
 
 
 def setting_from_label(label: str) -> SpaceGroupSetting:

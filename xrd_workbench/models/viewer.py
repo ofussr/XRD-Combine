@@ -170,7 +170,9 @@ class ViewerState:
     phase_scan: PhaseScanState = field(default_factory=PhaseScanState)
     selected_uid: str | None = None
     column_widths: tuple[int, ...] = (200, 48, 72, 48)
-    background_spacing: float = 0.25
+    # Knot spacing of the background spline on the source axis; the scale of
+    # background change shown to the user is BASE_BEND (4) times this value.
+    background_spacing: float = 0.75
     result_mode: str = 'add'
     _colour_index: int = 0
     _payloads: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
@@ -223,7 +225,7 @@ class ViewerState:
         self.phase_scan = PhaseScanState()
         self._payloads.clear()
         self.selected_uid = None
-        self.background_spacing = 0.25
+        self.background_spacing = 0.75
         self.result_mode = 'add'
 
     def group_uids(self, uid: str) -> list[str]:

@@ -12,9 +12,9 @@ import sys
 
 import numpy as np
 
-from ..models.analysis import SessionPeak
+from ..models.analysis import ASYMMETRY_RANGE, PEAK_ERROR_NAMES, SessionPeak
 from ..models.diffraction import validate_intensity_threshold
-from ..models.background import BackgroundAnchors
+from ..models.background import BackgroundAnchors, FittedBackground
 from ..models.phase_scan import AngleRange, PhaseOrientation, PhaseScanState
 from ..models.pole_figure import CalculatedPoleLayer
 from ..models.pole_state import CalculatedPoleState, ExperimentalPoleState, PolesState
@@ -51,7 +51,7 @@ _CLASSES = (ViewerState, ViewerPlotState, ViewerViewport, PlotAppearance, PhaseS
     PhaseOrientation, StructureCamera, StructureViewState, StructureCalculationState,
     StructuresState, CalculatedPoleState, CalculatedPoleLayer, ExperimentalPoleState,
     PolesState, RSMOrientation, CalculatedRSMState, ExperimentalRSMState, RSMState,
-    RadiationSettings, SessionPeak, BackgroundAnchors)
+    RadiationSettings, SessionPeak, BackgroundAnchors, FittedBackground)
 _REGISTRY = {cls.__name__: cls for cls in _CLASSES}
 _FIELDS = {cls: {f.name for f in fields(cls)} - _EXCLUDED.get(cls, set()) for cls in _CLASSES}
 
@@ -270,7 +270,14 @@ def _validate(value):
         if value.number < 1 or value.kind not in {'primary', 'ka2', 'kb'} or min(value.source_height, value.source_area, value.source_fwhm, value.source_sigma, value.source_gamma) < 0:
             raise SessionFormatError('Invalid peak result')
         _arrays(value.source_x, value.source_background, value.source_profile)
-    if isinstance(value, BackgroundAnchors):
+        if value.max_fwhm is not None and not (_finite_number(value.max_fwhm) and value.max_fwhm > 0):
+            raise SessionFormatError('Invalid peak width limit')
+        if (set(value.errors) - PEAK_ERROR_NAMES
+                or any(not _finite_number(v) or v < 0 for v in value.errors.values())):
+            raise SessionFormatError('Invalid peak uncertainty')
+        if value.asymmetry is not None and not ASYMMETRY_RANGE[0] <= value.asymmetry <= ASYMMETRY_RANGE[1]:
+            raise SessionFormatError('Invalid peak asymmetry')
+    if isinstance(value, (BackgroundAnchors, FittedBackground)):
         value.validate()
 
 

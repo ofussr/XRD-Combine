@@ -15,8 +15,12 @@ from xrd_workbench.models.analysis import MeasurementAnalysis, SessionPeak
 from xrd_workbench.models.background import BackgroundAnchors
 from xrd_workbench.models.project import ProjectStore, RSM, VIEWER
 from xrd_workbench.models.scan import Scan1D
-from xrd_workbench.services.analysis import recalculate_background, refit_analysis
-from xrd_workbench.services.peak_fitting import refit_voigt_peaks
+from xrd_workbench.models.background import FittedBackground
+from xrd_workbench.services import analysis as analysis_service
+from xrd_workbench.services.analysis import (
+    AnalysisFitError, BackgroundSettings, recalculate_background, refit_analysis, settings_for,
+)
+from xrd_workbench.services.joint_fit import JointFitError
 
 
 def peak_values(center=21.0):
@@ -52,6 +56,14 @@ class AnalysisModelTests(unittest.TestCase):
         self.analysis.remove_peak(original.number)
         following = self.analysis.add_peak("scan", "2Theta", **peak_values())
         self.assertGreater(following.number, original.number)
+
+    def test_drawn_component_at_an_existing_centre_is_added(self):
+        narrow = self.analysis.accept_peak("scan", "2Theta", center_tolerance=.01,
+                                           **peak_values())
+        broad = self.analysis.accept_peak("scan", "2Theta", center_tolerance=.01,
+                                          manual=True, **peak_values(21.0))
+        self.assertNotEqual(broad.number, narrow.number)
+        self.assertEqual(len(self.analysis.peaks_for("scan")), 2)
 
     def test_measurements_and_axes_keep_separate_results(self):
         a = self.analysis.add_peak("a", "2Theta", **peak_values())
@@ -234,64 +246,182 @@ class AnalysisProjectTests(unittest.TestCase):
 
 
 class AnalysisServiceTests(unittest.TestCase):
-    def make_fit(self):
+    def make_fit(self, *, refined=True):
+        rng = np.random.default_rng(4)
         x = np.linspace(10, 60, 4001)
-        y = np.full_like(x, 5)
+        expected = np.full_like(x, 50.0)
         analysis = MeasurementAnalysis()
         for center in (21., 45.):
-            y += 80 * voigt_profile(x - center, .06, .02) / voigt_profile(0, .06, .02)
+            expected += 800 * voigt_profile(x - center, .06, .02) / voigt_profile(0, .06, .02)
             values = peak_values(center + .01)
-            values["source_height"] = 60
-            peak = analysis.add_peak("scan", "2Theta", **values)
+            values["source_height"] = 600
+            peak = analysis.add_peak("scan", "2Theta", refined=refined, **values)
             analysis.update_peak(peak.number, filled=False, hkl_assignments=(("phase", 1, 0, 0),))
-        scan = Scan1D("fit", x, y, Path("fit.xy"))
-        background = BackgroundAnchors("2Theta", .5, x[[0, -1]], np.array([5., 5.]))
+        scan = Scan1D("fit", x, rng.poisson(expected).astype(float), Path("fit.xy"))
+        background = BackgroundAnchors("2Theta", .5, x[[0, -1]], np.array([50., 50.]))
         analysis.set_background("scan", background)
         return analysis, scan, background
 
     def test_joint_fit_works_without_qt_and_retains_peak_metadata(self):
-        analysis, scan, _background = self.make_fit()
+        analysis, scan, _background = self.make_fit(refined=False)
         numbers = [peak.number for peak in analysis.peaks]
         events = []
         analysis.subscribe(events.append)
-        self.assertTrue(refit_analysis(analysis, "scan", scan))
+        result = refit_analysis(analysis, "scan", scan, spacing=.5)
+        self.assertTrue(result.converged)
         np.testing.assert_allclose([p.source_center for p in analysis.peaks], [21., 45.], atol=.002)
         self.assertEqual([p.number for p in analysis.peaks], numbers)
         self.assertTrue(all(not p.filled and p.hkl_assignments == (("phase", 1, 0, 0),)
                             for p in analysis.peaks))
+        self.assertTrue(all(p.refined and {"center", "height", "fwhm", "area"} <= set(p.errors)
+                            for p in analysis.peaks))
+        self.assertIsInstance(analysis.background_for("scan", "2Theta"), FittedBackground)
         self.assertEqual(events, [frozenset({"scan"})])
 
-    def test_later_group_failure_does_not_commit_earlier_fit_or_background(self):
-        analysis, scan, background = self.make_fit()
+    def test_a_narrow_peak_does_not_grow_into_a_broad_band(self):
+        # A broad band the background cannot follow (stiff scale) sits under a
+        # narrow accepted peak; repeated Do Fit must not let the peak swallow it.
+        rng = np.random.default_rng(5)
+        x = np.linspace(20, 50, 3001)
+        band = 400 * np.exp(-0.5 * ((x - 35.0) / 1.2) ** 2)
+        narrow = 300 * voigt_profile(x - 35.4, .02, .01) / voigt_profile(0, .02, .01)
+        scan = Scan1D("band", x, rng.poisson(50 + band + narrow).astype(float), Path("b.xy"))
+        analysis = MeasurementAnalysis()
+        values = peak_values(35.4)
+        values.update(source_height=300.0, source_fwhm=.05, source_sigma=.02,
+                      source_gamma=.01, max_fwhm=.25)
+        peak = analysis.add_peak("scan", "2Theta", refined=False, **values)
+        for _ in range(3):
+            refit_analysis(analysis, "scan", scan, spacing=2.0)
+        fitted = analysis.peak(peak.number)
+        self.assertEqual(fitted.max_fwhm, .25)
+        self.assertLess(fitted.source_fwhm, 1.25 * .25)
+
+    def test_older_peaks_get_a_width_limit_at_the_first_fit(self):
+        analysis, scan, _background = self.make_fit(refined=False)
+        self.assertTrue(all(p.max_fwhm is None for p in analysis.peaks))
+        before = {p.number: p.source_fwhm for p in analysis.peaks}
+        refit_analysis(analysis, "scan", scan, spacing=.5)
+        for p in analysis.peaks:
+            self.assertAlmostEqual(p.max_fwhm, 5 * before[p.number])
+
+    def test_failed_or_unconverged_fit_commits_nothing(self):
+        analysis, scan, background = self.make_fit(refined=False)
         originals = analysis.peaks
         events = []
         analysis.subscribe(events.append)
-        calls = 0
-
-        def fail_second(*args, **kwargs):
-            nonlocal calls
-            calls += 1
-            if calls == 2:
-                raise ValueError("Second group failed")
-            return refit_voigt_peaks(*args, **kwargs)
-
-        with patch("xrd_workbench.services.analysis.refit_voigt_peaks", side_effect=fail_second):
-            with self.assertRaisesRegex(ValueError, "Second group"):
-                refit_analysis(analysis, "scan", scan)
-        self.assertEqual(calls, 2)
+        with patch.object(analysis_service, "joint_fit", side_effect=JointFitError("broken")):
+            with self.assertRaises(AnalysisFitError) as caught:
+                refit_analysis(analysis, "scan", scan, spacing=.5)
+        self.assertEqual(caught.exception.code, "fit_failed")
+        real = analysis_service.joint_fit
+        with patch.object(analysis_service, "joint_fit",
+                          side_effect=lambda *a, **k: real(*a, **{**k, "max_nfev": 1})):
+            with self.assertRaises(AnalysisFitError) as caught:
+                refit_analysis(analysis, "scan", scan, spacing=.5)
+        self.assertEqual(caught.exception.code, "fit_limit")
         self.assertTrue(all(a is b for a, b in zip(originals, analysis.peaks)))
         self.assertIs(analysis.background_for("scan", "2Theta"), background)
         self.assertFalse(events)
 
-    def test_recalculation_preserves_background_edits_in_source_coordinates(self):
-        analysis, scan, background = self.make_fit()
-        modified = background.without_region(20, 22).with_local_level(30, 7, 3)
-        analysis.set_background("scan", modified)
-        recalculate_background(analysis, "scan", scan, .25)
+    def test_do_fit_requires_peaks(self):
+        analysis = MeasurementAnalysis()
+        with self.assertRaises(AnalysisFitError):
+            refit_analysis(analysis, "scan", scan(), spacing=.5)
+
+    def test_recalculation_keeps_user_background_settings(self):
+        analysis, scan_, _background = self.make_fit()
+        settings = BackgroundSettings(.5, steps=((30.0, .01),), rejected_steps=(40.0,),
+                                      excluded=((24.0, 26.0),), ignored=((50.0, 52.0),))
+        recalculate_background(analysis, "scan", scan_, .5, settings=settings)
+        recalculate_background(analysis, "scan", scan_, .25)
         new = analysis.background_for("scan", "2Theta")
-        self.assertEqual(new.excluded, modified.excluded)
-        self.assertEqual(new.local_levels, modified.local_levels)
         self.assertEqual(new.spacing, .25)
+        self.assertEqual([p for p, _w, _h in new.steps], [30.0])
+        self.assertEqual(new.rejected_steps, (40.0,))
+        self.assertEqual(new.excluded, ((24.0, 26.0),))
+        self.assertEqual(new.ignored, ((50.0, 52.0),))
+        self.assertEqual(settings_for(new, .25).ignored, settings.ignored)
+
+    def test_older_anchor_background_keeps_its_exclusions_when_refitted(self):
+        analysis, scan_, background = self.make_fit()
+        analysis.set_background("scan", BackgroundAnchors(
+            "2Theta", .5, background.source_x, background.source_y, ((30.0, 32.0),)))
+        refit_analysis(analysis, "scan", scan_, spacing=.5)
+        self.assertEqual(analysis.background_for("scan", "2Theta").excluded, ((30.0, 32.0),))
+
+    def test_background_without_peaks(self):
+        analysis = MeasurementAnalysis()
+        measurement = scan()
+        result = recalculate_background(analysis, "scan", measurement, .5)
+        self.assertTrue(result.converged)
+        values = analysis.background_for("scan", "2Theta").values(measurement.x)
+        np.testing.assert_allclose(values, 5.0, atol=.05)
+
+    def test_repeated_do_fit_is_stable(self):
+        analysis, scan_, _background = self.make_fit(refined=False)
+        refit_analysis(analysis, "scan", scan_, spacing=.5)
+        first = {p.number: p for p in analysis.peaks}
+        refit_analysis(analysis, "scan", scan_, spacing=.5)
+        for peak in analysis.peaks:
+            before = first[peak.number]
+            for name, value in (("area", peak.source_area), ("fwhm", peak.source_fwhm),
+                                ("center", peak.source_center)):
+                previous = {"area": before.source_area, "fwhm": before.source_fwhm,
+                            "center": before.source_center}[name]
+                self.assertLessEqual(abs(value - previous), .1 * before.errors[name])
+
+    def test_prepared_fit_runs_without_the_model_and_commits_once(self):
+        from xrd_workbench.services.analysis import commit_fit, prepare_refit, run_fit
+        analysis, scan_, background = self.make_fit(refined=False)
+        job = prepare_refit(analysis, "scan", scan_, spacing=.5)
+        outcome = run_fit(job)
+        # Edits that do not affect the fit may happen while it runs.
+        number = analysis.peaks[0].number
+        analysis.update_peak(number, filled=True, hkl_assignments=(("other", 2, 0, 0),))
+        self.assertIs(analysis.background_for("scan", "2Theta"), background)
+        commit_fit(analysis, outcome)
+        peak = analysis.peak(number)
+        self.assertTrue(peak.refined and peak.filled)
+        self.assertEqual(peak.hkl_assignments, (("other", 2, 0, 0),))
+
+    def test_outcome_is_rejected_when_fit_inputs_changed(self):
+        from xrd_workbench.services.analysis import commit_fit, prepare_refit, run_fit
+        analysis, scan_, background = self.make_fit(refined=False)
+        outcome = run_fit(prepare_refit(analysis, "scan", scan_, spacing=.5))
+        analysis.add_peak("scan", "2Theta", refined=False, **peak_values(33.0))
+        before = analysis.peaks
+        with self.assertRaises(AnalysisFitError) as caught:
+            commit_fit(analysis, outcome)
+        self.assertEqual(caught.exception.code, "stale")
+        self.assertEqual(analysis.peaks, before)
+        self.assertIs(analysis.background_for("scan", "2Theta"), background)
+
+    def test_cancelled_fit_raises_and_commits_nothing(self):
+        from xrd_workbench.services.analysis import prepare_refit, run_fit
+        analysis, scan_, _background = self.make_fit(refined=False)
+        job = prepare_refit(analysis, "scan", scan_, spacing=.5)
+        with self.assertRaises(AnalysisFitError) as caught:
+            run_fit(job, cancelled=lambda: True)
+        self.assertEqual(caught.exception.code, "cancelled")
+        self.assertTrue(all(not p.refined for p in analysis.peaks))
+
+    def test_symmetric_only_peak_is_never_split(self):
+        from fit_scenarios import asymmetric_peak
+        scenario = asymmetric_peak(1)
+        analysis = MeasurementAnalysis()
+        seed = scenario.seeds[0]
+        x = scenario.x
+        peak = analysis.add_peak("scan", "2Theta", source_center=seed.center, source_x=x[:2],
+                                 source_background=x[:2] * 0, source_profile=x[:2] * 0,
+                                 source_height=seed.height, source_area=1., source_fwhm=.6,
+                                 source_sigma=seed.sigma, source_gamma=seed.gamma, refined=False)
+        measurement = Scan1D("asym", x, scenario.y, Path("asym.xy"))
+        refit_analysis(analysis, "scan", measurement, spacing=.25)
+        self.assertAlmostEqual(analysis.peak(peak.number).asymmetry, .35, delta=.05)
+        analysis.set_symmetric_only("scan", peak.number, True)
+        refit_analysis(analysis, "scan", measurement, spacing=.25)
+        self.assertIsNone(analysis.peak(peak.number).asymmetry)
 
     def test_core_imports_work_when_gui_imports_are_forbidden(self):
         code = '''

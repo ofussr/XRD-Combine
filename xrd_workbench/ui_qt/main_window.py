@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSplitter,
@@ -127,6 +128,7 @@ class MainWindow(SessionActions, QMainWindow):
             )
         )
         self.project = store or ProjectStore()
+        self._saved_workspace_results = {}
         self.debug_features = DebugFeatures(self.plot_renderer_controller.settings, self)
         self.structure_preparation = StructurePreparation(self.project, self)
         self.structure_loading_dialog = LoadingStructureDialog(self)
@@ -134,7 +136,8 @@ class MainWindow(SessionActions, QMainWindow):
             self.structure_loading_dialog.set_busy
         )
         self.structure_preparation.failed.connect(self._structure_preparation_failed)
-        self.radiation_settings = RadiationSettings()
+        self.radiation_settings = self.project.instance(VIEWER).radiation
+        self._last_workspaces = {}
         self.file_service = file_service or ProjectFileService(
             load_cif_document=load_cif_document,
             read_bruker_raw=read_bruker_raw,
@@ -412,9 +415,14 @@ class MainWindow(SessionActions, QMainWindow):
         body.addWidget(self.project_rail)
 
         self.sections = QTabWidget()
-        self.pages = {workspace: self._make_workspace_page(workspace) for workspace in self.WORKSPACES}
-        for workspace in self.WORKSPACES:
-            self.sections.addTab(self.pages[workspace], "")
+        self.pages = {uid: self._make_workspace_page(uid) for uid in self.project.instances}
+        for uid, page in self.pages.items():
+            index = self.sections.addTab(page, "")
+            self.sections.tabBar().setTabData(index, uid)
+        self.sections.tabBar().setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.sections.tabBar().customContextMenuRequested.connect(self._workspace_menu)
+        self.sections.setMovable(True)
+        self.sections.tabBar().tabMoved.connect(self._workspace_order_changed)
         self.sections.currentChanged.connect(self._workspace_changed)
         for workspace, page in self.pages.items():
             page.radiation_selector.radiation_changed.connect(
@@ -516,12 +524,12 @@ class MainWindow(SessionActions, QMainWindow):
         self._atom_group = atom_group
 
         section_menu = self.menuBar().addMenu(tr("text.section"))
-        for index, key in enumerate(
+        for kind, key in zip(self.WORKSPACES,
             ("text.viewer", "text.structures", "text.pole_figures", "qt.rsm_maps")
         ):
             action = QAction(tr(key), self)
             action.triggered.connect(
-                lambda checked=False, target=index: self.sections.setCurrentIndex(target)
+                lambda checked=False, target=kind: self._activate_workspace(self._target_workspace(target))
             )
             section_menu.addAction(action)
 
@@ -532,7 +540,102 @@ class MainWindow(SessionActions, QMainWindow):
 
     def current_workspace(self) -> str:
         index = self.sections.currentIndex() if hasattr(self, "sections") else 0
-        return self.WORKSPACES[index] if 0 <= index < len(self.WORKSPACES) else VIEWER
+        uid = self.sections.tabBar().tabData(index) if hasattr(self, 'sections') and index >= 0 else None
+        return uid if uid in self.project.instances else next(iter(self.project.instances))
+
+    def _target_workspace(self, kind):
+        current = self.current_workspace()
+        if self.project.instance(current).kind == kind:
+            return current
+        previous = self._last_workspaces.get(kind)
+        return previous if previous in self.pages else self.project.instance(kind).uid
+
+    def _activate_workspace(self, uid):
+        self.sections.setCurrentWidget(self.pages[uid])
+
+    def _workspace_menu(self, position):
+        index = self.sections.tabBar().tabAt(position)
+        if index < 0:
+            return
+        uid = self.sections.tabBar().tabData(index)
+        menu = QMenu(self)
+        menu.addAction(tr('workspace.duplicate'), lambda: self.create_workspace(uid, duplicate=True))
+        menu.addAction(tr('workspace.new'), lambda: self.create_workspace(uid))
+        menu.addSeparator()
+        close = menu.addAction(tr('workspace.close'), lambda: self.close_workspace(uid))
+        close.setEnabled(self.project.can_close_instance(uid))
+        if not close.isEnabled():
+            close.setToolTip(tr('workspace.close_last'))
+        menu.setToolTipsVisible(True)
+        menu.exec(self.sections.tabBar().mapToGlobal(position))
+        menu.deleteLater()
+
+    def create_workspace(self, source, *, duplicate=False):
+        if len(self.project.instances) >= 256:
+            QMessageBox.warning(self, 'XRD Combine', tr('workspace.limit'))
+            return None
+        instance = self.project.create_instance(source, duplicate=duplicate)
+        try:
+            page = self._make_workspace_page(instance.uid)
+        except Exception:
+            self.project.instances.pop(instance.uid)
+            raise
+        self.pages[instance.uid] = page
+        index = list(self.project.instances).index(instance.uid)
+        self.sections.insertTab(index, page, '')
+        self.sections.tabBar().setTabData(index, instance.uid)
+        self._update_workspace_titles()
+        self._activate_workspace(instance.uid)
+        return instance.uid
+
+    def close_workspace(self, uid):
+        if uid not in self.project.instances or not self.project.can_close_instance(uid):
+            return False
+        signature = self._workspace_results_signature(uid)
+        if (signature is not None and signature != self._saved_workspace_results.get(uid)
+                and not self._confirm_close_workspace(uid)):
+            return False
+        page = self.pages[uid]
+        index = self.sections.indexOf(page)
+        kind = self.project.instance(uid).kind
+        blocked = self.sections.blockSignals(True)
+        self.sections.removeTab(index)
+        self._retire_workspace_page(page, kind)
+        self.project.close_instance(uid)
+        self.pages.pop(uid)
+        self._saved_workspace_results.pop(uid, None)
+        if self._last_workspaces.get(kind) == uid:
+            self._last_workspaces.pop(kind)
+        self.sections.setCurrentWidget(self.pages[self.project.active_instance])
+        self.sections.blockSignals(blocked)
+        self._update_workspace_titles()
+        self._workspace_changed(self.sections.currentIndex())
+        return True
+
+    def _confirm_close_workspace(self, uid):
+        title = self.sections.tabText(self.sections.indexOf(self.pages[uid]))
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle(tr('workspace.close'))
+        dialog.setText(tr('workspace.close_unsaved', title=title))
+        close = dialog.addButton(tr('workspace.close'), QMessageBox.ButtonRole.DestructiveRole)
+        cancel = dialog.addButton(tr('text.cancel'), QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(cancel)
+        dialog.exec()
+        return dialog.clickedButton() is close
+
+    def _workspace_order_changed(self, *_args):
+        order = [self.sections.tabBar().tabData(index) for index in range(self.sections.count())]
+        self.project.instances = type(self.project.instances)((uid, self.project.instances[uid]) for uid in order)
+        self._update_workspace_titles()
+
+    def _update_workspace_titles(self):
+        counts = {}
+        for index in range(self.sections.count()):
+            uid = self.sections.tabBar().tabData(index)
+            kind = self.project.instance(uid).kind
+            counts[kind] = counts.get(kind, 0) + 1
+            title = tr(self.pages[uid].title_key)
+            self.sections.setTabText(index, title if counts[kind] == 1 else f'{title} {counts[kind]}')
 
     def _saved_project_panel_width(self) -> int:
         settings = getattr(self.theme_controller, "settings", None)
@@ -593,11 +696,12 @@ class MainWindow(SessionActions, QMainWindow):
 
     def open_debug(self) -> None:
         dialog = DebugDialog(self.plot_renderer_controller, self,
-                             indexation_enabled=self.debug_features.indexation_enabled)
+                             weighted_blended_oit_when_rotate=self.debug_features.weighted_blended_oit_when_rotate,
+                             weighted_blended_oit=self.debug_features.weighted_blended_oit)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.change_plot_renderer(dialog.selected_renderer())
             try:
-                self.debug_features.set_indexation_enabled(dialog.selected_indexation_enabled())
+                self.debug_features.set_render_policy(**dialog.selected_render_policy())
             except OSError as error:
                 QMessageBox.warning(self, tr("qt.debug"), str(error))
 
@@ -605,12 +709,9 @@ class MainWindow(SessionActions, QMainWindow):
         ReferencePeaksDialog(self).exec()
 
     def _refresh_atom_styles(self) -> None:
-        structures = self.pages.get(STRUCTURES)
-        if structures is not None:
-            structures.refresh_atom_styles()
-        poles = self.pages.get(POLES)
-        if poles is not None:
-            poles.refresh_atom_styles()
+        for uid, page in self.pages.items():
+            if self.project.instance(uid).kind in (STRUCTURES, POLES):
+                page.refresh_atom_styles()
 
     def change_atom_palette(self, value: str) -> None:
         try:
@@ -675,24 +776,31 @@ class MainWindow(SessionActions, QMainWindow):
         self.structure_loading_dialog.retranslate()
         self._build_menu()
         self.project_panel.retranslate()
-        for index, workspace in enumerate(self.WORKSPACES):
-            page = self.pages[workspace]
+        for page in self.pages.values():
             page.retranslate()
-            self.sections.setTabText(index, tr(page.title_key))
+        self._update_workspace_titles()
         if self.comparison_dialog is not None:
             self.comparison_dialog.setWindowTitle(tr("text.substrate_comparison"))
             self.comparison_dialog.page.retranslate()
         self._show_project_count()
 
     def _workspace_changed(self, _index: int) -> None:
+        uid = self.current_workspace()
+        instance = self.project.instance(uid)
+        self.project.active_instance = uid
+        self._last_workspaces[instance.kind] = uid
+        self.radiation_settings = instance.radiation
         self.project_panel.refresh()
-        self.pages[self.current_workspace()].refresh_documents()
+        self.pages[uid].refresh_documents()
 
     def _make_workspace_page(self, workspace):
+        context = self.project.context(workspace)
+        radiation = context.instance.radiation
+        import_paths = lambda paths: self.import_paths(paths, workspace=workspace)
         factories = {
             VIEWER: lambda: ViewerPage(
-                self.project,
-                self.radiation_settings,
+                context,
+                radiation,
                 on_open_comparison=self.open_comparison,
                 on_open_reflection_table=self.open_reflection_table,
                 on_open_structure=self.open_structure,
@@ -701,41 +809,38 @@ class MainWindow(SessionActions, QMainWindow):
                 debug_features=self.debug_features,
             ),
             STRUCTURES: lambda: StructuresPage(
-                self.project,
-                self.radiation_settings,
-                on_import_paths=self.import_paths,
+                context,
+                radiation,
+                on_import_paths=import_paths,
                 plot_renderer_controller=self.plot_renderer_controller,
                 scene_preparer=self.structure_preparation,
             ),
             POLES: lambda: PolesPage(
-                self.project,
-                self.radiation_settings,
+                context,
+                radiation,
                 self.file_service,
                 plot_renderer_controller=self.plot_renderer_controller,
                 scene_preparer=self.structure_preparation,
             ),
             RSM: lambda: RSMPage(
-                self.project,
-                self.radiation_settings,
+                context,
+                radiation,
                 self.file_service,
             ),
         }
-        return factories[workspace]()
+        from .structure_canvas_state import StatefulCrystalCanvas
+        page = factories[context.instance.kind]()
+        for canvas in page.findChildren(StatefulCrystalCanvas):
+            canvas.set_render_policy(self.debug_features)
+        return page
 
     def _sync_radiation_pages(self, source):
-        for workspace, page in self.pages.items():
-            if workspace == source:
-                continue
-            if workspace == VIEWER:
-                self._sync_viewer_radiation()
-            elif workspace == RSM:
-                page.radiation_selector.sync_from_settings()
-                page.radiation_changed()
-            else:
-                page.sync_radiation()
+        # Each page handles its own selector; no other instance is changed.
+        if source == self.current_workspace():
+            self.radiation_settings = self.project.instance(source).radiation
 
     def _sync_viewer_radiation(self) -> None:
-        viewer = self.pages[VIEWER]
+        viewer = self.pages[self._target_workspace(VIEWER)]
         viewer.radiation_selector.sync_from_settings()
         viewer._radiation_changed()
 
@@ -769,7 +874,8 @@ class MainWindow(SessionActions, QMainWindow):
         paths, workspace = self._external_file_requests.popleft()
         self._external_import_busy = True
         try:
-            self.import_paths(paths, workspace=workspace)
+            if workspace in self.project.instances:
+                self.import_paths(paths, workspace=workspace)
         finally:
             self._external_import_busy = False
             if self._external_file_requests:
@@ -777,6 +883,7 @@ class MainWindow(SessionActions, QMainWindow):
 
     def import_paths(self, paths, *, workspace=None) -> list:
         workspace = workspace or self.current_workspace()
+        kind = self.project.instance(workspace).kind
         loaded = []
         errors: list[str] = []
         for value in paths:
@@ -789,8 +896,8 @@ class MainWindow(SessionActions, QMainWindow):
                     parent = self.project.documents.get(document.parent_uid)
                     parent_grid = (document.kind == SCAN and parent is not None
                         and self.project.is_assigned(parent.uid, workspace)
-                        and ((workspace == POLES and parent.kind == POLE_DATA)
-                             or (workspace == RSM and parent.kind == RSM_DATA)))
+                        and ((kind == POLES and parent.kind == POLE_DATA)
+                             or (kind == RSM and parent.kind == RSM_DATA)))
                     if not parent_grid and self.project.can_assign(document.uid, workspace):
                         self.project.assign(document.uid, workspace, True)
             except Exception as exc:
@@ -806,8 +913,9 @@ class MainWindow(SessionActions, QMainWindow):
         return loaded
 
     def _project_event(self, _event, _document, _workspace) -> None:
-        for page in self.pages.values():
-            page.refresh_documents()
+        for uid, page in self.pages.items():
+            if _workspace is None or uid == _workspace:
+                page.refresh_documents()
         self._show_project_count()
 
     def _structure_preparation_failed(self, document, error) -> None:
@@ -824,7 +932,7 @@ class MainWindow(SessionActions, QMainWindow):
     def _comparison_documents(self):
         return [
             document
-            for document in self.project.assigned_documents(VIEWER, kind=SCAN)
+            for document in self.project.assigned_documents(self._target_workspace(VIEWER), kind=SCAN)
             if is_two_theta(document.payload.axis_name)
         ]
 
@@ -878,17 +986,19 @@ class MainWindow(SessionActions, QMainWindow):
 
     def send_to_viewer(self, scan: Scan1D) -> None:
         document = self._document_for_scan(scan)
-        self.project.assign(document.uid, VIEWER, True)
-        self.sections.setCurrentIndex(0)
-        viewer = self.pages[VIEWER]
+        target = self._target_workspace(VIEWER)
+        self.project.assign(document.uid, target, True)
+        self._activate_workspace(target)
+        viewer = self.pages[target]
         viewer.refresh_documents()
         viewer.select_uid(document.uid)
 
     def send_to_correction(self, scan: Scan1D) -> None:
         document = self._document_for_scan(scan)
-        self.project.assign(document.uid, VIEWER, True)
-        self.sections.setCurrentIndex(0)
-        viewer = self.pages[VIEWER]
+        target = self._target_workspace(VIEWER)
+        self.project.assign(document.uid, target, True)
+        self._activate_workspace(target)
+        viewer = self.pages[target]
         viewer.refresh_documents()
         viewer.select_uid(document.uid, open_processing=True)
 
@@ -896,9 +1006,10 @@ class MainWindow(SessionActions, QMainWindow):
         document = self.project.documents.get(uid)
         if document is None or document.kind not in {CIF, CELL_PHASE}:
             return
-        self.project.assign(uid, STRUCTURES, True)
-        self.sections.setCurrentIndex(1)
-        structures = self.pages[STRUCTURES]
+        target = self._target_workspace(STRUCTURES)
+        self.project.assign(uid, target, True)
+        self._activate_workspace(target)
+        structures = self.pages[target]
         structures.refresh_documents()
         structures.select_reflection_table()
 
@@ -906,17 +1017,19 @@ class MainWindow(SessionActions, QMainWindow):
         document = self.project.documents.get(uid)
         if document is None or document.kind not in {CIF, CELL_PHASE}:
             return
-        self.project.assign(uid, STRUCTURES, True)
-        self.sections.setCurrentIndex(1)
-        self.pages[STRUCTURES].refresh_documents()
-        self.pages[STRUCTURES].tabs.setCurrentIndex(0)
+        target = self._target_workspace(STRUCTURES)
+        self.project.assign(uid, target, True)
+        self._activate_workspace(target)
+        self.pages[target].refresh_documents()
+        self.pages[target].tabs.setCurrentIndex(0)
 
     def open_calculated_poles(self, uid: str) -> None:
         document = self.project.documents.get(uid)
         if document is None or document.kind not in {CIF, CELL_PHASE}:
             return
-        self.sections.setCurrentIndex(2)
-        self.pages[POLES].open_cif(uid)
+        target = self._target_workspace(POLES)
+        self._activate_workspace(target)
+        self.pages[target].open_cif(uid)
 
     def about(self) -> None:
         message = QMessageBox(self)
@@ -997,8 +1110,10 @@ class MainWindow(SessionActions, QMainWindow):
         if auxiliary is not None:
             auxiliary.close()
         self.structure_preparation.close()
-        self.pages[VIEWER].close_indexing()
-        self.pages[VIEWER].close_phase_calculations()
+        for uid, page in self.pages.items():
+            if self.project.instance(uid).kind == VIEWER:
+                page.close_indexing()
+                page.close_phase_calculations()
         self.project.unsubscribe(self._project_event)
         self._closed = True
         self._external_import_timer.stop()

@@ -1,37 +1,75 @@
-"""Independent Visser zone-indexing engine for powder diffraction.
+"""Visser zone indexing of powder patterns.
 
-This module implements a modern, self-contained interpretation of the
-zone-indexing strategy described by J. W. Visser.  It does not execute, wrap,
-translate, or depend on the historical ITO program.
+Independent implementation from J. W. Visser, "A fully automatic program for
+finding the unit cell from powder data", J. Appl. Cryst. 2 (1969) 89–95
+(DOI 10.1107/S0021889869006649). It does not execute, wrap, translate or
+depend on the author's program (ITO) or its source code.
 
-Primary publication
--------------------
-J. W. Visser, "A fully automatic program for finding the unit cell from
-powder data", Journal of Applied Crystallography 2 (1969) 89-95.
-DOI: 10.1107/S0021889869006649
+Steps of the paper (Q = 1/d²; the paper uses 10⁴/d²):
 
-The historical algorithm searches potential reciprocal-lattice zones from the
-20 lowest-angle powder lines, combines the best zones into trial reciprocal
-lattices, refines candidate metrics, and ranks the resulting cells.  The public
-API below follows that workflow while using modern data structures and numerical
-linear algebra.
+1. Zones. For Q′ among the first three and Q″ among the first six lines
+   (Q′ = Q″ included), every observed Q and m, n ∈ {1, 2} give
+   |R| = |Q − m²Q′ − n²Q″| / (mn); values of R that recur (at least four
+   times) define zones Q(h, k) = h²Q′ + k²Q″ + hkR, up to four per pair.
+   Zones are reduced to the shortest axes.
+2. Each zone is tested for halving of either axis and for centring (added
+   or removed), evaluated by the probability C that it fits the observed
+   lines by chance — C = Nc!/(No!(Nc−No)!) p^No (1−p)^(Nc−No), p the fraction
+   of the Q range covered by the line tolerances, a line and its higher
+   orders counted once and three parameters deducted — and refined by one
+   round of least squares. The six zones with the largest 1/C are kept.
+3. Every pair of these zones (each zone also with itself) with a common
+   row among the four shortest points of each gives A, B, C, E, F; the
+   remaining constant D comes from the most frequent values of
+   (Q − h²A − k²B − l²C − hlE − hkF)/(kl), −2 ≤ h ≤ 2, k = ±1, ±2,
+   l = 1, 2 (the best value and up to three nearly as frequent ones).
+4. Each lattice is reduced: the shortest non-coplanar translations, then
+   two symmetry tests (two equal axes with a non-zero angle factor; an angle
+   factor equal to an axis constant), which redescribe the lattice on
+   orthogonal axes as a centred cell.
+5. The first 20 lines are indexed with least-squares refinement; the
+   Bravais type (P, A, B, C, I, F) follows from whether every indexed line
+   can be indexed on the centred lattice; this is repeated once; the number
+   of indexed lines and de Wolff's M20 are noted. The paper ranks lattices
+   by the number of indexed lines among the first 20, then M20.
 
-The de Wolff M20 figure of merit is reported for candidates when at least 20
-lines are indexed:
-P. M. de Wolff, Journal of Applied Crystallography 1 (1968) 108-113.
-DOI: 10.1107/S002188986800508X
+Deviations, reported in the diagnostics:
 
-Notes
------
-* The method needs at least 20 peak positions.  By default only the first 40
-  input lines are retained and the first 20 are used to discover trial cells.
-* Intensities are accepted as metadata but are not used by the Visser search.
-* No space group is inferred.  The output is a metric unit cell plus hkl
-  assignments.  Systematic absences and space-group choice belong to a later
-  validation step.
-* Equivalent primitive cells can be expressed by different basis choices.
-  Candidate deduplication uses shared Niggli-reduced metrics, with the original
-  candidate basis preserved. Zone discovery retains its bounded heuristics.
+* Tolerances are the line tolerances (from the user or Do Fit), not the fixed
+  0.3 % of the paper; the R and D values are grouped within their propagated
+  tolerances instead of on fixed memory cells.
+* A value of R defines a zone with four occurrences (the paper's example
+  threshold) or, when fewer points m, n ≤ 2 fall inside the line list, with
+  all of them (a rectangular zone otherwise needs 4(Q′ + Q″) to be observed).
+* C is computed as the binomial tail P(X ≥ No): the paper's single term for
+  exactly No is also small when a zone fits fewer lines than chance would,
+  and then rates nonsense zones with many calculated points highly.
+* Halving and centring of a zone are adopted when they raise 1/C (the paper
+  asks for a "sufficient" number of fitting lines without a number).
+* Extra values of D are kept when they occur at least half as often as the
+  best one ("not much less frequent").
+* The final lists of lines and figures of merit use every reflection the
+  cell (and its centring) allows; all input lines are reviewed after the
+  test on the first 20, and F(N) (Smith & Snyder 1979) is added.
+* The paper's extra test for special centred monoclinic lattices is not
+  described there and is not implemented.
+* Every lattice is also evaluated as combined, before the symmetry tests,
+  and each result is shown in its standard conventional cell with its
+  centring (spglib): the paper's reduction handles symmetry above twofold
+  poorly (a face-centred cubic lattice can end up as a singular
+  orthorhombic description).
+
+* Ranking follows de Wolff (1968): cells leaving at most two of the first
+  20 lines unindexed come first, then the others. They are ordered by M20
+  computed with each unindexed line counted at its tolerance, so that cells
+  leaving different numbers of lines unindexed can be compared. With
+  measurement errors a cell that predicts many more lines often indexes
+  one more line, and the paper's order (number of indexed lines first) put
+  it above the right cell.
+
+The crystal system is the metric symmetry of the lattice within three line
+tolerances; the standard conventional cell is refined with the constraints of
+that system.
 """
 
 from __future__ import annotations
@@ -42,14 +80,16 @@ import itertools
 import math
 
 import numpy as np
+from scipy.stats import binom
+from spglib import SpglibError
 
-from .models import Publication, UnitCell, IndexedLine, UnindexedLine, Peak as VisserPeak
-from .reduction import metric_signature
+from .lattice import (CENTRING_CONDITIONS, CalculatedLines, ObservedLines, ReflectionLimitError, conventional_cell,
+                      figures_of_merit,
+                      lattice_lines, match_lines, prepare_lines, primitive_reciprocal,
+                      reduced_direct, same_powder_pattern, same_reduced, two_theta)
+from .models import IndexingError, IndexedLine, Peak as VisserPeak, Publication, UnindexedLine, UnitCell
+from .reduction import cell_from_metric
 
-
-# ---------------------------------------------------------------------------
-# Static bibliographic metadata.  The GUI can import these values directly.
-# ---------------------------------------------------------------------------
 
 METHOD_ID = "visser"
 METHOD_NAME = "Visser"
@@ -64,9 +104,8 @@ REFERENCE_PAGES = "89-95"
 REFERENCE_DOI = "10.1107/S0021889869006649"
 REFERENCE_URL = f"https://doi.org/{REFERENCE_DOI}"
 REFERENCE_CITATION = (
-    f"{REFERENCE_AUTHOR}, \"{REFERENCE_TITLE}\", "
-    f"{REFERENCE_JOURNAL} {REFERENCE_VOLUME} ({REFERENCE_YEAR}) {REFERENCE_PAGES}. "
-    f"DOI: {REFERENCE_DOI}"
+    f"J. W. Visser, \"{REFERENCE_TITLE}\", {REFERENCE_JOURNAL} {REFERENCE_VOLUME} "
+    f"({REFERENCE_YEAR}) {REFERENCE_PAGES}. DOI: {REFERENCE_DOI}"
 )
 REFERENCE_BIBTEX = """@article{Visser1969,
   author  = {Visser, J. W.},
@@ -77,105 +116,94 @@ REFERENCE_BIBTEX = """@article{Visser1969,
   pages   = {89--95},
   doi     = {10.1107/S0021889869006649}
 }"""
-
-M20_REFERENCE_AUTHOR = "P. M. de Wolff"
-M20_REFERENCE_TITLE = "A simplified criterion for the reliability of a powder pattern indexing"
-M20_REFERENCE_JOURNAL = "Journal of Applied Crystallography"
-M20_REFERENCE_YEAR = 1968
-M20_REFERENCE_VOLUME = 1
-M20_REFERENCE_PAGES = "108-113"
 M20_REFERENCE_DOI = "10.1107/S002188986800508X"
-
 
 InputKind = Literal["two_theta", "d", "q"]
 
-
-
-
-VISSER_PUBLICATION = Publication(
-    REFERENCE_AUTHOR,
-    REFERENCE_TITLE,
-    REFERENCE_JOURNAL,
-    REFERENCE_YEAR,
-    REFERENCE_VOLUME,
-    REFERENCE_PAGES,
-    REFERENCE_DOI,
-)
-
+VISSER_PUBLICATION = Publication(REFERENCE_AUTHOR, REFERENCE_TITLE, REFERENCE_JOURNAL,
+                                 REFERENCE_YEAR, REFERENCE_VOLUME, REFERENCE_PAGES, REFERENCE_DOI)
 DE_WOLFF_PUBLICATION = Publication(
-    M20_REFERENCE_AUTHOR,
-    M20_REFERENCE_TITLE,
-    M20_REFERENCE_JOURNAL,
-    M20_REFERENCE_YEAR,
-    M20_REFERENCE_VOLUME,
-    M20_REFERENCE_PAGES,
-    M20_REFERENCE_DOI,
+    "P. M. de Wolff", "A simplified criterion for the reliability of a powder pattern indexing",
+    "Journal of Applied Crystallography", 1968, 1, "108-113", M20_REFERENCE_DOI)
+SMITH_SNYDER_PUBLICATION = Publication(
+    "G. S. Smith; R. L. Snyder",
+    "F_N: A criterion for rating powder diffraction patterns and evaluating the reliability "
+    "of powder-pattern indexing",
+    "Journal of Applied Crystallography", 1979, 12, "60-65", "10.1107/S002188987901178X")
+
+DEVIATIONS = (
+    "line tolerances instead of a fixed 0.3 % in Q",
+    "zone threshold: four occurrences of R, or every point the zone can place in the line list",
+    "chance probability of a zone as the binomial tail P(X >= No), not the single term",
+    "R and D grouped within propagated tolerances",
+    "halving and centring of a zone adopted when they raise 1/C",
+    "extra D values kept at >= 1/2 of the best count",
+    "final review of all lines and figures of merit with every allowed reflection; F(N) added",
+    "special test for centred monoclinic lattices not implemented (not described)",
+    "the lattice before the symmetry tests is also evaluated; every lattice is shown in its "
+    "standard conventional cell (spglib), refined with the constraints of its system",
+    "ranking: cells with at most two unindexed lines among the first 20 first (de Wolff 1968), "
+    "by M20 with unindexed lines counted at their tolerance; the paper sorts by the number "
+    "of indexed lines first",
 )
 
-
+CENTRING_ORDER = ("F", "I", "C", "A", "B")
+LOW_POINTS = ((1, 0), (0, 1), (1, 1), (1, -1))
+ANGLE_FACTORS = ((1, 2), (0, 2), (0, 1))          # D, E, F positions in G*
+CYCLIC_PAIRS = ((0, 1), (1, 2), (2, 0))
 
 
 @dataclass(frozen=True)
 class VisserSettings:
-    """Numerical controls for the independent Visser implementation."""
+    search_peak_count: int = 20       # lines of the final test and of M20
+    min_required_peaks: int = 10
+    max_input_peaks: int = 40         # lines used for R, D and the review
+    max_candidates: int = 4           # the paper prints the four best lattices
 
-    search_peak_count: int = 20
-    max_input_peaks: int = 40
-    best_zone_count: int = 6
-    max_candidates: int = 4
-
-    # Peak-matching tolerances used when no per-peak uncertainty is supplied.
-    two_theta_tolerance_deg: float = 0.03
-    q_absolute_tolerance: float = 2.0e-5  # A^-2
+    two_theta_tolerance_deg: float = 0.03   # lines without their own tolerance
+    q_absolute_tolerance: float = 2.0e-5
     q_relative_tolerance: float = 2.0e-3
 
-    # Zone discovery.
-    zone_seed_peak_count: int = 8
-    zone_seed_index_max: int = 3
-    zone_prediction_index_max: int = 5
-    zone_min_matches: int = 5
+    zone_first_lines: int = 3         # Q′ from these lines
+    zone_second_lines: int = 6        # Q″ from these lines
+    zone_index_max: int = 2           # m, n ≤ 2 (no gain beyond, Visser 1969)
+    zone_min_count: int = 4           # occurrences of R defining a zone
+    zone_values_per_pair: int = 4
+    zone_limit_fraction: float = 0.8  # zones evaluated up to 0.8 Q_max
+    best_zones: int = 6
+    d_min_count: int = 4
+    d_relative_count: float = 0.5
+    d_values: int = 4
 
-    # Trial-cell search and refinement.
-    trial_hkl_max: int = 6
-    trial_keep_before_refine: int = 120
-    refinement_iterations: int = 3
-    min_indexed_search_lines: int = 15
-
-    # Broad physical guards; these are not symmetry constraints.
-    min_cell_length: float = 0.5
-    max_cell_length: float = 200.0
-    min_cell_angle_deg: float = 10.0
-    max_cell_angle_deg: float = 170.0
+    min_cell_length: float = 2.0      # plausibility of the primitive reduced cell
+    max_cell_length: float = 50.0
 
     def validate(self) -> None:
-        if self.search_peak_count < 20:
-            raise ValueError("Visser zone indexing requires at least the first 20 lines")
+        if self.min_required_peaks < 6:
+            raise ValueError("min_required_peaks must be at least 6")
+        if self.search_peak_count < self.min_required_peaks:
+            raise ValueError("search_peak_count must be >= min_required_peaks")
         if self.max_input_peaks < self.search_peak_count:
             raise ValueError("max_input_peaks must be >= search_peak_count")
-        if self.best_zone_count < 2:
-            raise ValueError("best_zone_count must be at least 2")
-        if self.max_candidates < 1:
-            raise ValueError("max_candidates must be positive")
-        if self.trial_hkl_max < 2:
-            raise ValueError("trial_hkl_max must be at least 2")
-        if self.refinement_iterations < 0:
-            raise ValueError("refinement_iterations cannot be negative")
-        if self.two_theta_tolerance_deg <= 0:
-            raise ValueError("two_theta_tolerance_deg must be positive")
-        if self.q_absolute_tolerance <= 0 or self.q_relative_tolerance <= 0:
-            raise ValueError("Q tolerances must be positive")
-
-
-
-
-
-
+        if self.max_candidates < 1 or self.best_zones < 1:
+            raise ValueError("candidate and zone counts must be positive")
+        if not 1 <= self.zone_first_lines <= self.zone_second_lines:
+            raise ValueError("invalid zone line counts")
+        if self.zone_index_max < 1 or self.zone_min_count < 2 or self.d_min_count < 2:
+            raise ValueError("invalid zone or D settings")
+        if not 0 < self.zone_limit_fraction <= 1 or not 0 < self.d_relative_count <= 1:
+            raise ValueError("fractions must lie in (0, 1]")
+        if self.two_theta_tolerance_deg <= 0 or self.q_absolute_tolerance <= 0 \
+                or self.q_relative_tolerance <= 0:
+            raise ValueError("Tolerances must be positive")
+        if self.min_cell_length <= 0 or self.max_cell_length <= self.min_cell_length:
+            raise ValueError("Invalid cell-length limits")
 
 
 @dataclass(frozen=True)
 class VisserCandidate:
     rank: int
-    cell: UnitCell
+    cell: UnitCell                    # conventional cell (centring below)
     reciprocal_metric: tuple[tuple[float, float, float], ...]
     indexed_lines: tuple[IndexedLine, ...]
     unindexed_lines: tuple[UnindexedLine, ...]
@@ -186,6 +214,10 @@ class VisserCandidate:
     m20: float | None
     n20: int | None
     q20: float | None
+    merit_lines: int | None = None
+    f20: float | None = None
+    crystal_system: str = "triclinic"
+    centring: str = "P"
 
     @property
     def volume(self) -> float:
@@ -198,8 +230,11 @@ class VisserDiagnostics:
     retained_line_count: int
     search_line_count: int
     zones_found: int
-    raw_trial_cells: int
-    refined_trial_cells: int
+    zones: tuple[dict, ...]           # the evaluated zones, best first
+    combinations: int
+    lattices: int
+    distinct_lattices: int
+    deviations: tuple[str, ...]
     warnings: tuple[str, ...] = ()
 
 
@@ -219,35 +254,91 @@ class VisserResult:
         return self.candidates[0] if self.candidates else None
 
 
-@dataclass(frozen=True)
-class _PreparedPeak:
-    original_index: int
-    original_position: float
-    d: float
-    q: float
-    q_tolerance: float
-    intensity: float | None
-    label: str | None
+@dataclass
+class Zone:
+    A: float                          # Q(h, k) = h²A + k²B + hkF, reduced 0 ≤ F ≤ A ≤ B
+    B: float
+    F: float
+    lines: tuple[int, int]
+    count: int
+    quality: float = 0.0              # log10(1/C)
+    fitted: int = 0                   # No
+    calculated: int = 0               # Nc
+    tests: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True)
-class _Zone:
-    metric: np.ndarray = field(compare=False, repr=False)
-    matches: int
-    rms: float
-    signature: tuple[float, ...]
+@dataclass
+class _Lattice:
+    g: np.ndarray                     # reciprocal metric
+    fixed: frozenset = frozenset()    # angle-factor positions fixed at zero
+    source: str = ""
+    centring: str = "P"
+    system: str = "triclinic"
+    base: np.ndarray | None = None    # primitive lattice before the symmetry tests
+    review: dict = field(default_factory=dict)
 
 
-@dataclass(frozen=True)
-class _Trial:
-    metric: np.ndarray = field(compare=False, repr=False)
-    search_matches: int
-    rms: float
+def _reduce_net(A, B, F):
+    """Two-dimensional reduction: 0 ≤ F ≤ A ≤ B (F = 2a·b)."""
+    for _ in range(100):
+        if A > B:
+            A, B = B, A
+        if abs(F) <= A * (1 + 1e-12):
+            break
+        n = round(F / (2 * A))
+        B, F = B - n * F + n * n * A, F - 2 * n * A
+    return A, B, abs(F)
+
+
+def _net_points(A, B, F, q_limit, primitive_only=False):
+    det = A * B - F * F / 4
+    if det <= 0:
+        return np.zeros(0, int), np.zeros(0, int), np.zeros(0)
+    hmax = int(math.sqrt(q_limit * B / det)) + 1
+    kmax = int(math.sqrt(q_limit * A / det)) + 1
+    h, k = np.meshgrid(np.arange(0, hmax + 1), np.arange(-kmax, kmax + 1), indexing="ij")
+    h, k = h.ravel(), k.ravel()
+    half = (h > 0) | ((h == 0) & (k > 0))
+    h, k = h[half], k[half]
+    if primitive_only:
+        keep = np.gcd(h, k) == 1
+        h, k = h[keep], k[keep]
+    q = h * h * A + k * k * B + h * k * F
+    keep = q <= q_limit
+    return h[keep], k[keep], q[keep]
+
+
+def _clusters(values, tols, min_count, limit, relative=0.0):
+    """Groups of values equal within their tolerances, most populated first."""
+    values, tols = np.asarray(values, float), np.asarray(tols, float)
+    alive = np.ones(values.size, dtype=bool)
+    found = []
+    while len(found) < limit and alive.any():
+        best = None
+        for k in np.flatnonzero(alive):
+            members = alive & (np.abs(values - values[k]) <= np.maximum(tols, tols[k]))
+            count = int(members.sum())
+            if best is None or count > best[0]:
+                best = (count, members)
+        count, members = best
+        if count < min_count or (found and count < relative * found[0][1]):
+            break
+        weight = 1.0 / tols[members] ** 2
+        found.append((float(np.sum(weight * values[members]) / weight.sum()), count))
+        alive &= ~members
+    return found
+
+
+def _calculated(q, hkl) -> CalculatedLines:
+    order = np.argsort(q, kind="stable")
+    q, hkl = np.asarray(q)[order], np.asarray(hkl)[order]
+    new = np.ones(q.size, dtype=bool)
+    new[1:] = np.diff(q) > 1e-9 * q[1:]
+    starts = np.flatnonzero(new)
+    return CalculatedLines(q[starts], starts, hkl)
 
 
 class VisserIndexer:
-    """Independent implementation of the Visser zone-indexing workflow."""
-
     METHOD_ID: ClassVar[str] = METHOD_ID
     METHOD_NAME: ClassVar[str] = METHOD_NAME
     METHOD_DESCRIPTION: ClassVar[str] = METHOD_DESCRIPTION
@@ -258,935 +349,587 @@ class VisserIndexer:
     REFERENCE_CITATION: ClassVar[str] = REFERENCE_CITATION
     REFERENCE_BIBTEX: ClassVar[str] = REFERENCE_BIBTEX
 
-    def __init__(self, settings: VisserSettings | None = None, *, cancel_check=None) -> None:
-        self._cancel_check = cancel_check or (lambda: None)
+    def __init__(self, settings: VisserSettings | None = None, *, cancel_check=None, progress=None):
         self.settings = settings or VisserSettings()
         self.settings.validate()
-        self._vector_cache: dict[int, np.ndarray] = {}
+        self._cancel_check = cancel_check or (lambda: None)
+        self._progress = progress or (lambda info: None)
 
-    def index(
-        self,
-        peaks: Sequence[VisserPeak],
-        *,
-        input_kind: InputKind = "two_theta",
-        wavelength: float | None = None,
-    ) -> VisserResult:
-        prepared = self._prepare_peaks(peaks, input_kind=input_kind, wavelength=wavelength)
+    # ------------------------------------------------------------------ input
+
+    def _prepare(self, peaks, input_kind, wavelength) -> ObservedLines:
         s = self.settings
-        warnings: list[str] = []
-        input_count = len(prepared)
-        if input_count < s.search_peak_count:
-            raise ValueError(
-                f"Visser indexing needs at least {s.search_peak_count} valid lines; "
-                f"received {input_count}"
-            )
-        retained = prepared[: s.max_input_peaks]
-        if input_count > s.max_input_peaks:
-            warnings.append(
-                f"Only the first {s.max_input_peaks} lines were retained for this run."
-            )
+        return prepare_lines(peaks, input_kind, wavelength, two_theta_tolerance=s.two_theta_tolerance_deg,
+                             q_absolute=s.q_absolute_tolerance, q_relative=s.q_relative_tolerance)
 
-        search = retained[: s.search_peak_count]
-        q_search = np.asarray([peak.q for peak in search], dtype=float)
-        tol_search = np.asarray([peak.q_tolerance for peak in search], dtype=float)
-
-        zones = self._find_zones(q_search, tol_search)
-        raw_trials = self._combine_zones(zones, q_search, tol_search)
-        refined_trials = self._refine_trials(raw_trials, q_search, tol_search)
-        candidates = self._build_candidates(refined_trials, retained, search_count=len(search))
-
-        diagnostics = VisserDiagnostics(
-            input_line_count=input_count,
-            retained_line_count=len(retained),
-            search_line_count=len(search),
-            zones_found=len(zones),
-            raw_trial_cells=len(raw_trials),
-            refined_trial_cells=len(refined_trials),
-            warnings=tuple(warnings),
-        )
-        return VisserResult(
-            method_id=self.METHOD_ID,
-            method_name=self.METHOD_NAME,
-            publication=self.PUBLICATION,
-            m20_publication=self.M20_PUBLICATION,
-            input_kind=input_kind,
-            wavelength=wavelength,
-            candidates=tuple(candidates),
-            diagnostics=diagnostics,
-        )
-
-    # ------------------------------------------------------------------
-    # Input conversion
-    # ------------------------------------------------------------------
-
-    def _prepare_peaks(
-        self,
-        peaks: Sequence[VisserPeak],
-        *,
-        input_kind: InputKind,
-        wavelength: float | None,
-    ) -> list[_PreparedPeak]:
-        if input_kind not in {"two_theta", "d", "q"}:
+    def index(self, peaks: Sequence[VisserPeak], *, input_kind: InputKind = "two_theta",
+              wavelength: float | None = None) -> VisserResult:
+        s = self.settings
+        if input_kind not in ("two_theta", "d", "q"):
             raise ValueError("input_kind must be 'two_theta', 'd', or 'q'")
-        if input_kind == "two_theta":
-            if wavelength is None or not math.isfinite(wavelength) or wavelength <= 0:
-                raise ValueError("A positive wavelength is required for two_theta input")
-        elif wavelength is not None and (not math.isfinite(wavelength) or wavelength <= 0):
-            raise ValueError("wavelength must be positive when supplied")
+        if input_kind == "two_theta" and (wavelength is None or not math.isfinite(wavelength)
+                                          or wavelength <= 0):
+            raise ValueError("A positive wavelength is required for two_theta input")
+        lines = self._prepare(peaks, input_kind, wavelength)
+        if lines.count < s.min_required_peaks:
+            raise ValueError(f"Visser indexing needs at least {s.min_required_peaks} valid lines; "
+                             f"received {lines.count}")
+        warnings = []
+        input_count = lines.count
+        lines = lines.head(s.max_input_peaks)
+        if input_count > lines.count:
+            warnings.append(f"Only the first {lines.count} lines are used.")
+        search = lines.head(min(s.search_peak_count, lines.count))
+        if search.count < 20:
+            warnings.append(f"Only {search.count} lines for the final test; M(N) uses them.")
+        self._q, self._tol = lines.q0, lines.tol0
+        # Relative length tolerance for metric symmetry: Q tolerance / Q (twice the
+        # relative length error of one line, as cell lengths come from several).
+        self._relative = float(np.median(lines.tol0 / lines.q0))
 
-        prepared: list[_PreparedPeak] = []
-        for index, peak in enumerate(peaks):
+        self._progress(dict(stage="zones", method="visser"))
+        zones = self._find_zones()
+        best = zones[:s.best_zones]
+        self._progress(dict(stage="combinations", method="visser", zones=len(best)))
+        lattices, combinations = self._combine(best)
+        self._progress(dict(stage="final", method="visser", lattices=len(lattices)))
+        tested = []
+        for lattice in lattices:
             self._cancel_check()
-            if not peak.enabled:
+            reduced = self._reduce(lattice)
+            if reduced is None:
                 continue
-            value = float(peak.position)
-            if not math.isfinite(value):
-                continue
-            explicit_uncertainty = peak.uncertainty is not None
-            uncertainty = peak.uncertainty
-            if uncertainty is not None:
-                uncertainty = float(uncertainty)
-                if not math.isfinite(uncertainty) or uncertainty <= 0:
-                    raise ValueError("Peak uncertainty must be positive and finite")
+            tested.extend(self._final_test(reduced, search, lines))
+        distinct = self._distinct(tested)
+        distinct.sort(key=lambda x: _rank_key(x, search.count, lines.q0, lines.tol0))
+        distinct = _prefer_symmetry(distinct, lines.q0, lines.tol0)
+        candidates = tuple(self._candidate(rank + 1, lattice, lines, search.count)
+                           for rank, lattice in enumerate(distinct[:s.max_candidates]))
+        diagnostics = VisserDiagnostics(
+            input_line_count=input_count, retained_line_count=lines.count,
+            search_line_count=search.count, zones_found=len(zones),
+            zones=tuple(dict(A=z.A, B=z.B, F=z.F, quality_log10=z.quality, fitted=z.fitted,
+                             calculated=z.calculated, lines=z.lines, occurrences=z.count,
+                             tests=z.tests) for z in zones[:12]),
+            combinations=combinations, lattices=len(lattices), distinct_lattices=len(distinct),
+            deviations=DEVIATIONS, warnings=tuple(warnings))
+        return VisserResult(METHOD_ID, METHOD_NAME, VISSER_PUBLICATION, DE_WOLFF_PUBLICATION,
+                            input_kind, wavelength, candidates, diagnostics)
 
-            if input_kind == "two_theta":
-                if not 0.0 < value < 180.0:
+    def _tol_at(self, q):
+        return np.interp(q, self._q, self._tol)
+
+    # ------------------------------------------------------------ 1–2. zones
+
+    def _find_zones(self) -> list[Zone]:
+        s = self.settings
+        q, tol = self._q, self._tol
+        raw = []
+        for i in range(min(s.zone_first_lines, q.size)):
+            for j in range(i, min(s.zone_second_lines, q.size)):
+                self._cancel_check()
+                values, tols = [], []
+                for m in range(1, s.zone_index_max + 1):
+                    for n in range(1, s.zone_index_max + 1):
+                        if i == j and m > n:
+                            continue          # Q′ = Q″: (m, n) and (n, m) are the same point
+                        r = np.abs(q - m * m * q[i] - n * n * q[j]) / (m * n)
+                        rt = (tol + m * m * tol[i] + n * n * tol[j]) / (m * n)
+                        ok = r < 2 * math.sqrt(q[i] * q[j]) - rt
+                        values.extend(r[ok]); tols.extend(rt[ok])
+                kept = 0
+                for value, count in _clusters(values, tols, 2, 4 * s.zone_values_per_pair):
+                    # At least four occurrences (the paper's threshold), or
+                    # all the points this zone can place in the observed range.
+                    if count < min(s.zone_min_count, self._possible(q[i], q[j], value, i == j)):
+                        continue
+                    raw.append(Zone(*_reduce_net(q[i], q[j], value), lines=(i, j), count=count))
+                    kept += 1
+                    if kept == s.zone_values_per_pair:
+                        break
+        zones = []
+        for zone in raw:
+            self._cancel_check()
+            self._evaluate(zone)
+            if not any(self._same_zone(zone, other) for other in zones):
+                zones.append(zone)
+            else:
+                twin = next(other for other in zones if self._same_zone(zone, other))
+                if zone.quality > twin.quality:
+                    zones[zones.index(twin)] = zone
+        zones.sort(key=lambda z: -z.quality)
+        return zones
+
+    def _possible(self, q1, q2, r, same) -> int:
+        """Number of points m, n ≤ zone_index_max (both signs of R) inside the line list."""
+        top = float(self._q[-1] + self._tol[-1])
+        signs = (1,) if abs(r) <= self._tol_at(q1) + self._tol_at(q2) else (1, -1)
+        count = 0
+        for m in range(1, self.settings.zone_index_max + 1):
+            for n in range(1, self.settings.zone_index_max + 1):
+                if same and m > n:
                     continue
-                d = self._two_theta_to_d(value, float(wavelength))
-                q = 1.0 / (d * d)
-                if uncertainty is None:
-                    uncertainty = self.settings.two_theta_tolerance_deg
-                low = max(1e-9, value - uncertainty)
-                high = min(179.999999, value + uncertainty)
-                q_low = 1.0 / self._two_theta_to_d(low, float(wavelength)) ** 2
-                q_high = 1.0 / self._two_theta_to_d(high, float(wavelength)) ** 2
-                q_tol = max(abs(q - q_low), abs(q_high - q))
-            elif input_kind == "d":
-                if value <= 0:
+                count += sum(1 for sign in signs if m * m * q1 + n * n * q2 + sign * m * n * r <= top)
+        return count
+
+    def _same_zone(self, a: Zone, b: Zone) -> bool:
+        return (abs(a.A - b.A) <= self._tol_at(a.A) and abs(a.B - b.B) <= self._tol_at(a.B)
+                and abs(a.F - b.F) <= self._tol_at(a.A) + self._tol_at(a.B))
+
+    def _quality(self, A, B, F):
+        """log10 of 1/C, the reciprocal probability of a chance fit, with No and Nc."""
+        q, tol = self._q, self._tol
+        limit = self.settings.zone_limit_fraction * float(q[-1])
+        _h, _k, calc = _net_points(A, B, F, limit, primitive_only=True)
+        calc = np.unique(np.round(calc, 12))
+        inside = q <= limit
+        if calc.size == 0 or not inside.any():
+            return -math.inf, 0, 0
+        p = min(float(np.sum(2 * tol[inside])) / limit, 0.999)
+        pos = np.clip(np.searchsorted(q, calc), 1, q.size - 1)
+        fits = ((np.abs(q[pos] - calc) <= tol[pos]) | (np.abs(q[pos - 1] - calc) <= tol[pos - 1]))
+        n_calc, n_obs = int(calc.size) - 3, int(fits.sum()) - 3
+        if n_obs <= 0 or n_calc <= 0:
+            return 0.0, int(fits.sum()), int(calc.size)
+        n_obs = min(n_obs, n_calc)
+        # Probability of at least No chance fits among Nc points. The paper
+        # writes the single binomial term for No; for No above the chance
+        # expectation the two agree, below it the single term would also be
+        # small and rate a zone that fits worse than chance as a good one.
+        log_c = float(binom.logsf(n_obs - 1, n_calc, p))
+        return -log_c / math.log(10), int(fits.sum()), int(calc.size)
+
+    def _evaluate(self, zone: Zone) -> None:
+        """Halving and centring tests, quality, one round of least squares."""
+        current = (zone.A, zone.B, zone.F)
+        best = self._quality(*current)
+        tests = []
+        for _ in range(3):
+            A, B, F = current
+            options = {"a*/2": (A / 4, B, F / 2), "b*/2": (A, B / 4, F / 2),
+                       "centred": ((A + B + F) / 4, (A + B - F) / 4, (A - B) / 2),
+                       "decentred": (A + B + F, A + B - F, 2 * (A - B))}
+            scored = []
+            for name, net in options.items():
+                net = _reduce_net(*net)
+                scored.append((self._quality(*net), name, net))
+            (quality, name, net) = max(scored, key=lambda item: item[0][0])
+            if quality[0] <= best[0]:
+                break
+            current, best = net, quality
+            tests.append(name)
+        zone.A, zone.B, zone.F = current
+        zone.quality, zone.fitted, zone.calculated = best
+        zone.tests = tuple(tests)
+        refined = self._refine_zone(*current)
+        if refined is not None:
+            zone.A, zone.B, zone.F = _reduce_net(*refined)
+
+    def _refine_zone(self, A, B, F):
+        q, tol = self._q, self._tol
+        limit = self.settings.zone_limit_fraction * float(q[-1])
+        h, k, calc = _net_points(A, B, F, limit)
+        if calc.size < 3:
+            return None
+        lines = _calculated(calc, np.column_stack([h, k, np.zeros_like(h)]))
+        inside = q <= limit
+        match = match_lines(q[inside], tol[inside], lines)
+        if len(match) < 4:
+            return None
+        rows, obs, weight = [], [], []
+        for i, j in match.items():
+            hh, kk, _ = lines.group(j)[0]
+            rows.append((hh * hh, kk * kk, hh * kk)); obs.append(q[i]); weight.append(1 / tol[i])
+        rows, obs, weight = np.array(rows, float), np.array(obs), np.array(weight)
+        if np.linalg.matrix_rank(rows * weight[:, None]) < 3:
+            return None
+        A2, B2, F2 = np.linalg.lstsq(rows * weight[:, None], obs * weight, rcond=None)[0]
+        return (A2, B2, F2) if A2 > 0 and B2 > 0 and A2 * B2 - F2 * F2 / 4 > 0 else None
+
+    # ------------------------------------------------------ 3. combinations
+
+    def _combine(self, zones: list[Zone]):
+        lattices, combinations = [], 0
+        for i, first in enumerate(zones):
+            for second in zones[i:]:
+                self._cancel_check()
+                for p1 in LOW_POINTS:
+                    for p2 in LOW_POINTS:
+                        q1, q2 = _net_q(first, p1), _net_q(second, p2)
+                        if abs(q1 - q2) > 2 * self._tol_at(0.5 * (q1 + q2)):
+                            continue
+                        combinations += 1
+                        B, F = _complete(first, p1)
+                        C, E = _complete(second, p2)
+                        A = 0.5 * (q1 + q2)
+                        for D in self._d_values(A, B, C, E, F):
+                            g = np.array([[A, F / 2, E / 2], [F / 2, B, D / 2], [E / 2, D / 2, C]])
+                            if np.linalg.eigvalsh(g)[0] > 0:
+                                lattices.append(_Lattice(g, source=f"zones {zones.index(first) + 1}+"
+                                                                    f"{zones.index(second) + 1}"))
+        return lattices, combinations
+
+    def _d_values(self, A, B, C, E, F):
+        s = self.settings
+        q, tol = self._q, self._tol
+        values, tols = [], []
+        bound = 2 * math.sqrt(B * C)
+        for h in range(-2, 3):
+            for k in (-2, -1, 1, 2):
+                for l in (1, 2):
+                    d = (q - h * h * A - k * k * B - l * l * C - h * l * E - h * k * F) / (k * l)
+                    ok = np.abs(d) < bound
+                    values.extend(d[ok]); tols.extend(tol[ok] / abs(k * l))
+        found = _clusters(values, tols, s.d_min_count, s.d_values, relative=s.d_relative_count)
+        return [value for value, _count in found]
+
+    # ------------------------------------------------------------ 4. reduction
+
+    def _reduce(self, lattice: _Lattice) -> _Lattice | None:
+        g = lattice.g
+        basis = _shortest_basis(g)
+        if basis is None:
+            return None
+        g = basis @ g @ basis.T
+        base = g.copy()
+        fixed = set()
+        for _ in range(3):                       # at most a face-centred cell
+            changed = False
+            for i, j in CYCLIC_PAIRS:
+                qi, qj, f = g[i, i], g[j, j], 2 * g[i, j]
+                ti, tj = 2 * self._tol_at(qi), 2 * self._tol_at(qj)
+                if abs(f) <= ti + tj:
                     continue
-                d = value
-                q = 1.0 / (d * d)
-                if uncertainty is None:
-                    q_tol = max(
-                        self.settings.q_absolute_tolerance,
-                        self.settings.q_relative_tolerance * q,
-                    )
+                sign = math.copysign(1.0, f)
+                m = np.eye(3)
+                if abs(qi - qj) <= max(ti, tj):            # (a) equal axes, oblique
+                    m[i] = 0; m[j] = 0
+                    m[i, i], m[i, j] = 0.5, -0.5 * sign
+                    m[j, i], m[j, j] = 0.5, 0.5 * sign
+                elif abs(abs(f) - qi) <= ti:               # (b) F = A
+                    m[i] = 0; m[j] = 0
+                    m[i, i] = 0.5
+                    m[j, i], m[j, j] = -0.5 * sign, 1.0
+                elif abs(abs(f) - qj) <= tj:               # (b) F = B
+                    m[i] = 0; m[j] = 0
+                    m[j, j] = 0.5
+                    m[i, i], m[i, j] = 1.0, -0.5 * sign
                 else:
-                    d_low = max(1e-12, d - uncertainty)
-                    d_high = d + uncertainty
-                    q_tol = max(abs(q - 1.0 / d_low**2), abs(q - 1.0 / d_high**2))
-            else:
-                if value <= 0:
                     continue
-                q = value
-                d = 1.0 / math.sqrt(q)
-                q_tol = (
-                    uncertainty
-                    if uncertainty is not None
-                    else max(
-                        self.settings.q_absolute_tolerance,
-                        self.settings.q_relative_tolerance * q,
-                    )
-                )
-
-            q_tol = float(q_tol)
-            if not explicit_uncertainty:
-                q_tol = max(q_tol, self.settings.q_absolute_tolerance,
-                            self.settings.q_relative_tolerance * q)
-            prepared.append(
-                _PreparedPeak(
-                    original_index=index,
-                    original_position=value,
-                    d=d,
-                    q=q,
-                    q_tolerance=q_tol,
-                    intensity=None if peak.intensity is None else float(peak.intensity),
-                    label=peak.label,
-                )
-            )
-
-        # Visser consumes lines from lowest Bragg angle, equivalently lowest Q.
-        prepared.sort(key=lambda peak: peak.q)
-        return prepared
-
-    @staticmethod
-    def _two_theta_to_d(two_theta: float, wavelength: float) -> float:
-        sine = math.sin(math.radians(two_theta / 2.0))
-        if sine <= 0:
-            raise ValueError("Non-physical two_theta value")
-        return wavelength / (2.0 * sine)
-
-    # ------------------------------------------------------------------
-    # Zone discovery
-    # ------------------------------------------------------------------
-
-    def _find_zones(self, qobs: np.ndarray, tolerances: np.ndarray) -> list[_Zone]:
-        s = self.settings
-        n_seed = min(s.zone_seed_peak_count, len(qobs))
-        index_pairs = [
-            (h, k)
-            for h in range(-s.zone_seed_index_max, s.zone_seed_index_max + 1)
-            for k in range(-s.zone_seed_index_max, s.zone_seed_index_max + 1)
-            if h != 0 and k != 0 and math.gcd(abs(h), abs(k)) == 1
-        ]
-        best: dict[tuple[float, ...], _Zone] = {}
-
-        # A zone has Q(h,k) = A h^2 + B k^2 + 2 D h k.
-        # Two observed lines seed A and B; a third line plus a small integer
-        # (h,k) pair determines D.  The trial zone is then judged against all
-        # search lines, which is the deductive core of zone indexing.
-        for ia in range(n_seed):
-            self._cancel_check()
-            A = qobs[ia]
-            for ib in range(ia + 1, n_seed):
-                self._cancel_check()
-                B = qobs[ib]
-                for ic in range(n_seed):
-                    self._cancel_check()
-                    if ic in {ia, ib}:
-                        continue
-                    q_c = qobs[ic]
-                    for h, k in index_pairs:
-                        self._cancel_check()
-                        D = (q_c - h * h * A - k * k * B) / (2.0 * h * k)
-                        if D * D >= 0.99 * A * B:
-                            continue
-                        metric = np.asarray(((A, D), (D, B)), dtype=float)
-                        if float(np.linalg.det(metric)) <= 1e-14:
-                            continue
-                        groups = self._predicted_2d(metric, qobs[-1] + tolerances[-1])
-                        matches, rms = self._score_groups(groups, qobs, tolerances)
-                        if matches < s.zone_min_matches:
-                            continue
-                        signature = self._line_signature(groups, qobs[-1], count=12)
-                        zone = _Zone(metric, matches, rms, signature)
-                        previous = best.get(signature)
-                        if previous is None or (-matches, rms) < (-previous.matches, previous.rms):
-                            best[signature] = zone
-
-        return sorted(best.values(), key=lambda z: (-z.matches, z.rms))[: s.best_zone_count]
-
-    def _predicted_2d(
-        self, metric: np.ndarray, qmax: float
-    ) -> list[tuple[float, tuple[tuple[int, int], ...]]]:
-        m = self.settings.zone_prediction_index_max
-        vectors = np.asarray(
-            [
-                (h, k)
-                for h in range(-m, m + 1)
-                for k in range(-m, m + 1)
-                if (h, k) != (0, 0)
-            ],
-            dtype=int,
-        )
-        q = np.einsum("ni,ij,nj->n", vectors.astype(float), metric, vectors.astype(float))
-        mask = (q > 1e-14) & (q <= qmax * 1.03)
-        order = np.argsort(q[mask])
-        q = q[mask][order]
-        vectors = vectors[mask][order]
-        groups: list[list[object]] = []
-        for value, vector in zip(q, vectors):
-            self._cancel_check()
-            if not groups or abs(float(value) - float(groups[-1][0])) > 1e-8 * max(1.0, abs(float(value))):
-                groups.append([float(value), [tuple(map(int, vector))]])
-            else:
-                groups[-1][1].append(tuple(map(int, vector)))  # type: ignore[index]
-        return [(float(value), tuple(vectors_)) for value, vectors_ in groups]
-
-    # ------------------------------------------------------------------
-    # Combining two zones into a 3D reciprocal metric
-    # ------------------------------------------------------------------
-
-    def _combine_zones(
-        self,
-        zones: Sequence[_Zone],
-        qobs: np.ndarray,
-        tolerances: np.ndarray,
-    ) -> list[_Trial]:
-        if len(zones) < 2:
-            return []
-        raw: list[_Trial] = []
-
-        for index, first in enumerate(zones):
-            self._cancel_check()
-            rows_first = self._primitive_zone_rows(first.metric, qobs[-1] + tolerances[-1])
-            for second in zones[index + 1 :]:
-                self._cancel_check()
-                rows_second = self._primitive_zone_rows(second.metric, qobs[-1] + tolerances[-1])
-                common_rows: list[tuple[float, tuple[int, int], tuple[int, int]]] = []
-                for q1, row1 in rows_first:
-                    self._cancel_check()
-                    for q2, row2 in rows_second:
-                        self._cancel_check()
-                        tolerance = max(
-                            self.settings.q_absolute_tolerance,
-                            self.settings.q_relative_tolerance * max(q1, q2),
-                        )
-                        if abs(q1 - q2) <= tolerance:
-                            common_rows.append((abs(q1 - q2), row1, row2))
-                common_rows.sort(key=lambda item: item[0])
-
-                # A few best common rows are enough; later scoring rejects false
-                # coincidences against the full 20-line search set.
-                for _error, row1, row2 in common_rows[:4]:
-                    self._cancel_check()
-                    zone1 = self._move_common_row_to_first_basis(first.metric, row1)
-                    zone2 = self._move_common_row_to_first_basis(second.metric, row2)
-                    if zone1 is None or zone2 is None:
-                        continue
-
-                    A = 0.5 * (zone1[0, 0] + zone2[0, 0])
-                    B = zone1[1, 1]
-                    C = zone2[1, 1]
-                    D = zone1[0, 1]
-                    E = zone2[0, 1]
-
-                    # The two zones define five of the six independent terms of
-                    # G*.  A low-index line involving both remaining basis
-                    # vectors determines the final cross term F.
-                    for q_trial in qobs[: min(12, len(qobs))]:
-                        self._cancel_check()
-                        for m, n in ((1, 1), (1, -1), (1, 2), (2, 1)):
-                            self._cancel_check()
-                            F = (q_trial - m * m * B - n * n * C) / (2.0 * m * n)
-                            metric = np.asarray(
-                                ((A, D, E), (D, B, F), (E, F, C)), dtype=float
-                            )
-                            eigenvalues = np.linalg.eigvalsh(metric)
-                            if float(eigenvalues[0]) <= 1e-10:
-                                continue
-                            cell = self._metric_to_cell(metric)
-                            if cell is None or not self._cell_is_plausible(cell):
-                                continue
-                            matches, rms, _pairs, _groups = self._score_3d(
-                                metric, qobs, tolerances
-                            )
-                            if matches >= max(12, self.settings.min_indexed_search_lines - 3):
-                                raw.append(_Trial(metric, matches, rms))
-
-        raw.sort(key=lambda trial: (-trial.search_matches, trial.rms))
-        return raw[: max(self.settings.trial_keep_before_refine * 4, 200)]
-
-    def _primitive_zone_rows(
-        self, metric: np.ndarray, qmax: float
-    ) -> list[tuple[float, tuple[int, int]]]:
-        groups = self._predicted_2d(metric, qmax)
-        rows: list[tuple[float, tuple[int, int]]] = []
-        for q, equivalents in groups[:20]:
-            self._cancel_check()
-            for h, k in equivalents:
-                self._cancel_check()
-                if math.gcd(abs(h), abs(k)) == 1:
-                    rows.append((q, (h, k)))
-        return rows
-
-    @staticmethod
-    def _extended_gcd(a: int, b: int) -> tuple[int, int, int]:
-        old_r, r = abs(a), abs(b)
-        old_s, s = 1, 0
-        old_t, t = 0, 1
-        while r:
-            quotient = old_r // r
-            old_r, r = r, old_r - quotient * r
-            old_s, s = s, old_s - quotient * s
-            old_t, t = t, old_t - quotient * t
-        x = old_s * (1 if a >= 0 else -1)
-        y = old_t * (1 if b >= 0 else -1)
-        return old_r, x, y
-
-    def _move_common_row_to_first_basis(
-        self, metric: np.ndarray, row: tuple[int, int]
-    ) -> np.ndarray | None:
-        h, k = row
-        gcd, x, y = self._extended_gcd(h, k)
-        if gcd != 1:
+                g = m @ g @ m.T
+                g[i, j] = g[j, i] = 0.0
+                fixed.add((min(i, j), max(i, j)))
+                changed = True
+                break
+            if not changed:
+                break
+        # Angle factors already zero within their tolerance stay zero.
+        for i, j in ANGLE_FACTORS:
+            if abs(2 * g[i, j]) <= self._tol_at(g[i, i]) + self._tol_at(g[j, j]):
+                g[i, j] = g[j, i] = 0.0
+                fixed.add((i, j))
+        if np.linalg.eigvalsh(g)[0] <= 0:
             return None
-        # h*x + k*y = 1, therefore [[h, -y], [k, x]] is unimodular.
-        transform = np.asarray(((h, -y), (k, x)), dtype=int)
-        if abs(round(float(np.linalg.det(transform)))) != 1:
+        # A conventional cell may be up to four times the primitive one.
+        if np.sqrt(np.max(np.diag(np.linalg.inv(g)))) > 4 * self.settings.max_cell_length:
             return None
-        return transform.T @ metric @ transform
+        return _Lattice(g, frozenset(fixed), lattice.source, base=base)
 
-    # ------------------------------------------------------------------
-    # Trial-cell scoring and least-squares metric refinement
-    # ------------------------------------------------------------------
+    # ------------------------------------------------------------ 5. final test
 
-    def _refine_trials(
-        self,
-        trials: Sequence[_Trial],
-        qobs: np.ndarray,
-        tolerances: np.ndarray,
-    ) -> list[_Trial]:
-        refined: list[_Trial] = []
-        for trial in trials[: self.settings.trial_keep_before_refine]:
-            self._cancel_check()
-            metric = np.array(trial.metric, dtype=float)
-            for _ in range(self.settings.refinement_iterations):
-                self._cancel_check()
-                _matches, _rms, pairs, groups = self._score_3d(metric, qobs, tolerances)
-                if len(pairs) < 6:
+    def _final_test(self, lattice: _Lattice, search: ObservedLines, lines: ObservedLines) -> list[_Lattice]:
+        """Index the first lines with refinement and the Bravais test (twice)."""
+        q, tol = search.q0, search.tol0
+        top = float(q[-1] + 2 * tol[-1])
+        g, centring = lattice.g, "P"
+        for _round in range(2):                 # "This procedure is repeated once"
+            calc = lattice_lines(g, top).restricted(CENTRING_CONDITIONS[centring])
+            g = _refine_metric(g, lattice.fixed, q, tol, calc, match_lines(q, tol, calc))
+            if g is None:
+                return []
+            centring = self._bravais(g, q, tol)
+        # The lattice is the primitive lattice of the centred cell. When the
+        # lines also allow the cell itself (always), both lattices are kept:
+        # positions alone may not decide (a cubic P cell whose lines all allow
+        # C-centring is also a tetragonal lattice of half its volume).
+        variants = [primitive_reciprocal(g, centring)]
+        if centring != "P":
+            variants.append(g)
+        # The lattice as combined, before the symmetry tests: the paper's
+        # reduction handles symmetry above twofold poorly (a face-centred
+        # cubic lattice can end up described by a singular orthorhombic one).
+        if lattice.base is not None:
+            variants.append(lattice.base)
+        results = [self._finish(variant, lattice.source, search, lines) for variant in variants]
+        return [r for r in results if r is not None]
+
+    def _finish(self, primitive, source, search: ObservedLines, lines: ObservedLines):
+        """Describe the lattice by its standard conventional cell, refine it
+        with the constraints of its crystal system, review all lines."""
+        q, tol = search.q0, search.tol0
+        top = float(q[-1] + 2 * tol[-1])
+        try:
+            g, centring, system = conventional_cell(primitive, 3 * self._relative)
+            if centring not in CENTRING_CONDITIONS:
+                return None
+            for _ in range(3):
+                calc = lattice_lines(g, top).restricted(CENTRING_CONDITIONS[centring])
+                refined = _refine_system(system, g, q, tol, calc, match_lines(q, tol, calc))
+                if refined is None:
+                    return None
+                if np.allclose(refined, g, rtol=1e-10, atol=0):
                     break
-                design: list[list[float]] = []
-                target: list[float] = []
-                for observed_index, calc_index, _error in pairs:
-                    self._cancel_check()
-                    h, k, l = min(
-                        groups[calc_index][1],
-                        key=lambda item: (sum(abs(value) for value in item), item),
-                    )
-                    design.append(
-                        [h * h, k * k, l * l, 2 * h * k, 2 * h * l, 2 * k * l]
-                    )
-                    target.append(float(qobs[observed_index]))
-                parameters, *_ = np.linalg.lstsq(
-                    np.asarray(design, dtype=float),
-                    np.asarray(target, dtype=float),
-                    rcond=None,
-                )
-                proposed = np.asarray(
-                    (
-                        (parameters[0], parameters[3], parameters[4]),
-                        (parameters[3], parameters[1], parameters[5]),
-                        (parameters[4], parameters[5], parameters[2]),
-                    ),
-                    dtype=float,
-                )
-                if float(np.min(np.linalg.eigvalsh(proposed))) <= 1e-10:
-                    break
-                metric = proposed
-
-            metric = self._reduce_reciprocal_metric(metric)
-            matches, rms, _pairs, groups = self._score_3d(metric, qobs, tolerances)
-            if matches < self.settings.min_indexed_search_lines:
-                continue
-            cell = self._metric_to_cell(metric)
-            if cell is None or not self._cell_is_plausible(cell):
-                continue
-            refined.append(_Trial(metric, matches, rms))
-
-        # Faithful correction: compare full shared Niggli metrics, not partial spectra.
-        deduplicated: dict[tuple[float, ...], _Trial] = {}
-        for trial in refined:
-            self._cancel_check()
-            signature = metric_signature(trial.metric)
-            previous = deduplicated.get(signature)
-            if previous is None or (-trial.search_matches, trial.rms) < (
-                -previous.search_matches,
-                previous.rms,
-            ):
-                deduplicated[signature] = trial
-
-        return sorted(
-            deduplicated.values(),
-            key=lambda trial: (-trial.search_matches, trial.rms),
-        )
-
-    def _score_3d(
-        self,
-        metric: np.ndarray,
-        qobs: np.ndarray,
-        tolerances: np.ndarray,
-    ) -> tuple[
-        int,
-        float,
-        list[tuple[int, int, float]],
-        list[tuple[float, tuple[tuple[int, int, int], ...]]],
-    ]:
-        groups = self._predicted_3d(metric, qobs[-1] + tolerances[-1])
-        pairs = self._match_groups(groups, qobs, tolerances)
-        residuals = [error / tolerances[observed] for observed, _calc, error in pairs]
-        rms = (
-            float(np.sqrt(np.mean(np.square(residuals))))
-            if residuals
-            else math.inf
-        )
-        return len(pairs), rms, pairs, groups
-
-    def _predicted_3d(
-        self, metric: np.ndarray, qmax: float
-    ) -> list[tuple[float, tuple[tuple[int, int, int], ...]]]:
-        vectors = self._integer_vectors_3d(self.settings.trial_hkl_max)
-        floating = vectors.astype(float)
-        q = np.einsum("ni,ij,nj->n", floating, metric, floating)
-        mask = (q > 1e-14) & (q <= qmax * 1.03)
-        order = np.argsort(q[mask])
-        q = q[mask][order]
-        vectors = vectors[mask][order]
-        groups: list[list[object]] = []
-        for value, vector in zip(q, vectors):
-            self._cancel_check()
-            if not groups or abs(float(value) - float(groups[-1][0])) > 1e-8 * max(1.0, abs(float(value))):
-                groups.append([float(value), [tuple(map(int, vector))]])
-            else:
-                groups[-1][1].append(tuple(map(int, vector)))  # type: ignore[index]
-        return [(float(value), tuple(vectors_)) for value, vectors_ in groups]
-
-    def _integer_vectors_3d(self, maximum: int) -> np.ndarray:
-        cached = self._vector_cache.get(maximum)
-        if cached is not None:
-            return cached
-        values = []
-        for h in range(-maximum, maximum + 1):
-            self._cancel_check()
-            for k in range(-maximum, maximum + 1):
-                self._cancel_check()
-                for l in range(-maximum, maximum + 1):
-                    self._cancel_check()
-                    if h == k == l == 0:
-                        continue
-                    triplet = (h, k, l)
-                    first_nonzero = next(value for value in triplet if value != 0)
-                    if first_nonzero < 0:
-                        continue  # Friedel pair -h,-k,-l has the same Q.
-                    values.append(triplet)
-        array = np.asarray(values, dtype=int)
-        self._vector_cache[maximum] = array
-        return array
-
-    @staticmethod
-    def _match_groups(
-        groups: Sequence[tuple[float, Sequence[tuple[int, ...]]]],
-        qobs: np.ndarray,
-        tolerances: np.ndarray,
-    ) -> list[tuple[int, int, float]]:
-        if not groups:
-            return []
-        qcalc = np.asarray([group[0] for group in groups], dtype=float)
-        edges: list[tuple[float, float, int, int]] = []
-        for observed_index, q in enumerate(qobs):
-            insertion = int(np.searchsorted(qcalc, q))
-            for calc_index in range(
-                max(0, insertion - 2), min(len(qcalc), insertion + 3)
-            ):
-                error = abs(float(qcalc[calc_index] - q))
-                if error <= tolerances[observed_index]:
-                    edges.append(
-                        (
-                            error / tolerances[observed_index],
-                            error,
-                            observed_index,
-                            calc_index,
-                        )
-                    )
-        edges.sort()
-        used_observed: set[int] = set()
-        used_calculated: set[int] = set()
-        pairs: list[tuple[int, int, float]] = []
-        for _normalised, error, observed_index, calc_index in edges:
-            if observed_index in used_observed or calc_index in used_calculated:
-                continue
-            used_observed.add(observed_index)
-            used_calculated.add(calc_index)
-            pairs.append((observed_index, calc_index, error))
-        pairs.sort(key=lambda item: item[0])
-        return pairs
-
-    @staticmethod
-    def _score_groups(
-        groups: Sequence[tuple[float, Sequence[tuple[int, ...]]]],
-        qobs: np.ndarray,
-        tolerances: np.ndarray,
-    ) -> tuple[int, float]:
-        pairs = VisserIndexer._match_groups(groups, qobs, tolerances)
-        residuals = [error / tolerances[observed] for observed, _calc, error in pairs]
-        return (
-            len(pairs),
-            float(np.sqrt(np.mean(np.square(residuals)))) if residuals else math.inf,
-        )
-
-    @staticmethod
-    def _line_signature(
-        groups: Sequence[tuple[float, Sequence[tuple[int, ...]]]],
-        scale: float,
-        *,
-        count: int,
-    ) -> tuple[float, ...]:
-        if scale <= 0:
-            return ()
-        return tuple(round(float(group[0]) / scale, 5) for group in groups[:count])
-
-    # ------------------------------------------------------------------
-    # Public candidate construction and figures of merit
-    # ------------------------------------------------------------------
-
-    def _build_candidates(
-        self,
-        trials: Sequence[_Trial],
-        peaks: Sequence[_PreparedPeak],
-        *,
-        search_count: int,
-    ) -> list[VisserCandidate]:
-        if not trials:
-            return []
-        q_all = np.asarray([peak.q for peak in peaks], dtype=float)
-        tol_all = np.asarray([peak.q_tolerance for peak in peaks], dtype=float)
-        built: list[VisserCandidate] = []
-
-        for trial in trials:
-            self._cancel_check()
-            cell = self._metric_to_cell(trial.metric)
-            if cell is None:
-                continue
-            groups = self._predicted_3d(trial.metric, q_all[-1] + tol_all[-1])
-            pairs = self._match_groups(groups, q_all, tol_all)
-            by_observed = {observed: (calc, error) for observed, calc, error in pairs}
-
-            indexed: list[IndexedLine] = []
-            unindexed: list[UnindexedLine] = []
-            residuals: list[float] = []
-            search_matches = 0
-            for observed_index, peak in enumerate(peaks):
-                self._cancel_check()
-                pair = by_observed.get(observed_index)
-                if pair is None:
-                    unindexed.append(
-                        UnindexedLine(
-                            peak.original_index,
-                            peak.original_position,
-                            peak.d,
-                            peak.q,
-                            peak.intensity,
-                            peak.label,
-                        )
-                    )
-                    continue
-                calc_index, error = pair
-                q_calc, equivalents = groups[calc_index]
-                h, k, l = min(
-                    equivalents,
-                    key=lambda item: (sum(abs(value) for value in item), item),
-                )
-                d_calc = 1.0 / math.sqrt(q_calc)
-                norm = error / peak.q_tolerance
-                residuals.append(norm)
-                if observed_index < search_count:
-                    search_matches += 1
-                indexed.append(
-                    IndexedLine(
-                        observed_index=peak.original_index,
-                        observed_position=peak.original_position,
-                        observed_d=peak.d,
-                        observed_q=peak.q,
-                        h=h,
-                        k=k,
-                        l=l,
-                        calculated_d=d_calc,
-                        calculated_q=q_calc,
-                        delta_q=peak.q - q_calc,
-                        normalized_residual=norm,
-                        intensity=peak.intensity,
-                        label=peak.label,
-                    )
-                )
-
-            mean_abs_delta_q = (
-                float(np.mean([abs(line.delta_q) for line in indexed]))
-                if indexed
-                else math.inf
-            )
-            rms = (
-                float(np.sqrt(np.mean(np.square(residuals))))
-                if residuals
-                else math.inf
-            )
-            m20, n20, q20 = self._m20(indexed, groups, peaks)
-            built.append(
-                VisserCandidate(
-                    rank=0,
-                    cell=cell,
-                    reciprocal_metric=tuple(
-                        tuple(float(value) for value in row) for row in trial.metric
-                    ),
-                    indexed_lines=tuple(indexed),
-                    unindexed_lines=tuple(unindexed),
-                    indexed_search_lines=search_matches,
-                    indexed_total_lines=len(indexed),
-                    mean_abs_delta_q=mean_abs_delta_q,
-                    rms_normalized_residual=rms,
-                    m20=m20,
-                    n20=n20,
-                    q20=q20,
-                )
-            )
-
-        def merit_value(candidate: VisserCandidate) -> float:
-            value = candidate.m20
-            return value if value is not None and not math.isnan(value) else -math.inf
-
-        built.sort(
-            key=lambda candidate: (
-                -candidate.indexed_search_lines,
-                -candidate.indexed_total_lines,
-                -merit_value(candidate),
-                candidate.rms_normalized_residual,
-                candidate.volume,
-            )
-        )
-        return [
-            VisserCandidate(
-                rank=rank,
-                cell=candidate.cell,
-                reciprocal_metric=candidate.reciprocal_metric,
-                indexed_lines=candidate.indexed_lines,
-                unindexed_lines=candidate.unindexed_lines,
-                indexed_search_lines=candidate.indexed_search_lines,
-                indexed_total_lines=candidate.indexed_total_lines,
-                mean_abs_delta_q=candidate.mean_abs_delta_q,
-                rms_normalized_residual=candidate.rms_normalized_residual,
-                m20=candidate.m20,
-                n20=candidate.n20,
-                q20=candidate.q20,
-            )
-            for rank, candidate in enumerate(built[: self.settings.max_candidates], start=1)
-        ]
-
-    @staticmethod
-    def _m20(
-        indexed: Sequence[IndexedLine],
-        groups: Sequence[tuple[float, Sequence[tuple[int, ...]]]],
-        peaks: Sequence[_PreparedPeak],
-    ) -> tuple[float | None, int | None, float | None]:
-        if len(peaks) < 20:
-            return None, None, None
-        first_ids = {p.original_index for p in peaks[:20]}
-        ordered = sorted((line for line in indexed if line.observed_index in first_ids),
-                         key=lambda line: line.observed_q)
-        if len(ordered) < 20:
-            return None, None, None
-        first_twenty = ordered[:20]
-        q20 = first_twenty[-1].observed_q
-        mean_error = float(np.mean([abs(line.delta_q) for line in first_twenty]))
-        n20 = sum(1 for q, _equivalents in groups if q <= q20 + 1e-12)
-        if n20 == 0:
-            return None, None, q20
-        if mean_error <= 1e-15:
-            return math.inf, n20, q20
-        return q20 / (2.0 * mean_error * n20), n20, q20
-
-    def _reduce_reciprocal_metric(self, metric: np.ndarray) -> np.ndarray:
-        """Return a short primitive basis for an equivalent reciprocal metric.
-
-        Visser's workflow includes a cell-reduction stage.  Here the same
-        purpose is served by a bounded unimodular search in the direct lattice:
-        short primitive direct-lattice vectors are combined into determinant-1
-        bases and the shortest well-conditioned basis is selected.  This keeps
-        equivalent sheared descriptions from being presented to the caller when
-        a shorter primitive cell is available.
-
-        This is intentionally self-contained; it does not attempt to assign a
-        Bravais lattice or a conventional crystallographic setting.
-        """
-
-        try:
-            direct = np.linalg.inv(metric)
-        except np.linalg.LinAlgError:
-            return metric
-
-        vectors: list[tuple[float, np.ndarray]] = []
-        span = 2
-        for triplet in itertools.product(range(-span, span + 1), repeat=3):
-            self._cancel_check()
-            if triplet == (0, 0, 0):
-                continue
-            divisor = math.gcd(math.gcd(abs(triplet[0]), abs(triplet[1])), abs(triplet[2]))
-            if divisor != 1:
-                continue
-            first_nonzero = next(value for value in triplet if value != 0)
-            if first_nonzero < 0:
-                continue
-            vector = np.asarray(triplet, dtype=int)
-            floating = vector.astype(float)
-            length2 = float(floating @ direct @ floating)
-            if length2 > 0 and math.isfinite(length2):
-                vectors.append((length2, vector))
-        vectors.sort(key=lambda item: item[0])
-        short = [vector for _length, vector in vectors[:36]]
-
-        best_transform: np.ndarray | None = None
-        best_key: tuple[float, float, float] | None = None
-        for first, second, third in itertools.combinations(short, 3):
-            self._cancel_check()
-            transform = np.column_stack((first, second, third))
-            if abs(round(float(np.linalg.det(transform)))) != 1:
-                continue
-            proposed = transform.T @ direct @ transform
-            lengths = np.sqrt(np.diag(proposed))
-            if np.any(~np.isfinite(lengths)) or np.any(lengths <= 0):
-                continue
-            angular = sum(
-                abs(float(proposed[i, j]) / (lengths[i] * lengths[j]))
-                for i, j in ((0, 1), (0, 2), (1, 2))
-            )
-            key = (float(np.max(lengths)), float(np.sum(lengths * lengths)), angular)
-            if best_key is None or key < best_key:
-                best_key = key
-                best_transform = transform
-
-        if best_transform is None:
-            return metric
-
-        # Canonicalise permutations and signs: lengths increase a <= b <= c;
-        # where supplementary-angle choices are possible, prefer the setting
-        # with fewer acute angles.  This is presentation canonicalisation, not
-        # a space-group/conventional-cell assignment.
-        canonical: tuple[tuple[object, ...], np.ndarray] | None = None
-        for permutation in itertools.permutations(range(3)):
-            self._cancel_check()
-            permute = np.eye(3, dtype=int)[:, permutation]
-            for signs in itertools.product((1, -1), repeat=3):
-                self._cancel_check()
-                if signs[0] < 0:
-                    continue
-                signed = np.diag(signs)
-                transform = best_transform @ permute @ signed
-                proposed = transform.T @ direct @ transform
-                lengths = np.sqrt(np.diag(proposed))
-                if not (
-                    lengths[0] <= lengths[1] + 1e-10
-                    and lengths[1] <= lengths[2] + 1e-10
-                ):
-                    continue
-                angles = []
-                for i, j, left, right in (
-                    (1, 2, lengths[1], lengths[2]),
-                    (0, 2, lengths[0], lengths[2]),
-                    (0, 1, lengths[0], lengths[1]),
-                ):
-                    self._cancel_check()
-                    cosine = float(proposed[i, j]) / float(left * right)
-                    angles.append(math.degrees(math.acos(max(-1.0, min(1.0, cosine)))))
-                acute = sum(angle < 89.999999 for angle in angles)
-                key: tuple[object, ...] = (
-                    *(round(float(value), 10) for value in lengths),
-                    acute,
-                    *(round(abs(angle - 90.0), 10) for angle in angles),
-                )
-                if canonical is None or key < canonical[0]:
-                    canonical = (key, proposed)
-
-        if canonical is None:
-            return metric
-        try:
-            reduced = np.linalg.inv(canonical[1])
-        except np.linalg.LinAlgError:
-            return metric
-        return reduced if np.all(np.isfinite(reduced)) else metric
-
-    @staticmethod
-    def _metric_to_cell(metric: np.ndarray) -> UnitCell | None:
-        try:
-            direct = np.linalg.inv(metric)
-        except np.linalg.LinAlgError:
+                g = refined
+            reduced = reduced_direct(primitive_reciprocal(g, centring))
+        except (np.linalg.LinAlgError, SpglibError, ReflectionLimitError):
             return None
-        diagonal = np.diag(direct)
-        if np.any(diagonal <= 0) or not np.all(np.isfinite(direct)):
+        except IndexingError as error:
+            if error.code != "reduction_failed":
+                raise
             return None
-        a, b, c = (math.sqrt(float(diagonal[index])) for index in range(3))
-
-        def angle(i: int, j: int, left: float, right: float) -> float:
-            cosine = float(direct[i, j]) / (left * right)
-            return math.degrees(math.acos(max(-1.0, min(1.0, cosine))))
-
-        return UnitCell(
-            a,
-            b,
-            c,
-            angle(1, 2, b, c),
-            angle(0, 2, a, c),
-            angle(0, 1, a, b),
-        )
-
-    def _cell_is_plausible(self, cell: UnitCell) -> bool:
+        edges = np.sqrt(np.diag(reduced))
         s = self.settings
-        if not all(s.min_cell_length <= value <= s.max_cell_length for value in (cell.a, cell.b, cell.c)):
-            return False
-        if not all(
-            s.min_cell_angle_deg <= value <= s.max_cell_angle_deg
-            for value in (cell.alpha, cell.beta, cell.gamma)
-        ):
-            return False
-        return math.isfinite(cell.volume) and cell.volume > 0
+        if edges.min() < s.min_cell_length * 0.98 or edges.max() > s.max_cell_length * 1.02:
+            return None
+        result = _Lattice(g, frozenset(), source, centring, system)
+        result.review = self._review(g, centring, lines, search.count)
+        result.review["reduced"] = reduced
+        return result if result.review["search_indexed"] >= 6 else None
+
+    def _bravais(self, g, q, tol) -> str:
+        """The most restrictive centring that every indexable line allows."""
+        calc = lattice_lines(g, float(q[-1] + 2 * tol[-1]))
+        if len(calc) == 0:
+            return "P"
+        windows = []
+        for value, t in zip(q, tol):
+            start = int(np.searchsorted(calc.q, value - t, side="left"))
+            stop = int(np.searchsorted(calc.q, value + t, side="right"))
+            if stop > start:
+                windows.append(np.array([hkl for j in range(start, stop) for hkl in calc.group(j)]))
+        if len(windows) < 6:
+            return "P"
+        for centring in CENTRING_ORDER:
+            condition = CENTRING_CONDITIONS[centring]
+            if all(condition(hkl).any() for hkl in windows):
+                return centring
+        return "P"
+
+    def _review(self, g, centring, lines: ObservedLines, search_count: int) -> dict:
+        q, tol = lines.q0, lines.tol0
+        calc = lattice_lines(g, float(q[-1] + 2 * tol[-1])).restricted(CENTRING_CONDITIONS[centring])
+        match = match_lines(q, tol, calc)
+        delta_q = {i: float(q[i] - calc.q[j]) for i, j in match.items()}
+        delta_tt = None
+        if lines.two_theta is not None and lines.wavelength is not None:
+            delta_tt = {i: float(lines.two_theta[i] - two_theta(calc.q[j], lines.wavelength))
+                        for i, j in match.items()}
+        merit = figures_of_merit(q, delta_q, calc.q, first=min(20, search_count),
+                                 delta_two_theta=delta_tt)
+        return dict(calc=calc, match=match, merit=merit,
+                    search_indexed=sum(1 for i in match if i < search_count))
+
+    def _distinct(self, lattices: list[_Lattice]) -> list[_Lattice]:
+        ordered = sorted(lattices, key=lambda x: (-x.review["search_indexed"], -_merit(x)))  # best of each lattice
+        kept: list[_Lattice] = []
+        for lattice in ordered:
+            if not any(same_reduced(lattice.review["reduced"], other.review["reduced"])
+                       for other in kept):
+                kept.append(lattice)
+        return kept
+
+    def _candidate(self, rank, lattice: _Lattice, lines: ObservedLines, search_count) -> VisserCandidate:
+        review = lattice.review
+        g, calc, match, merit = lattice.g, review["calc"], review["match"], review["merit"]
+        q, tol = lines.q0, lines.tol0
+        indexed, unindexed = [], []
+        for i in range(lines.count):
+            original = int(lines.index[i])
+            observed_tt = None if lines.two_theta is None else float(lines.two_theta[i])
+            if i not in match:
+                unindexed.append(UnindexedLine(original, float(lines.position[i]), 1 / math.sqrt(q[i]),
+                                               float(q[i]), lines.intensity[i], lines.label[i]))
+                continue
+            j = match[i]
+            h, k, l = calc.group(j)[0]
+            q_calc = float(calc.q[j])
+            calc_tt = None if lines.wavelength is None else float(two_theta(q_calc, lines.wavelength))
+            if calc_tt is not None and not math.isfinite(calc_tt):
+                calc_tt = None
+            indexed.append(IndexedLine(
+                observed_index=original, observed_position=float(lines.position[i]),
+                observed_d=1 / math.sqrt(q[i]), observed_q=float(q[i]), h=h, k=k, l=l,
+                calculated_d=1 / math.sqrt(q_calc), calculated_q=q_calc,
+                delta_q=float(q[i] - q_calc), normalized_residual=abs(q[i] - q_calc) / tol[i],
+                intensity=lines.intensity[i], label=lines.label[i], equivalent_hkls=calc.group(j),
+                observed_two_theta=observed_tt, calculated_two_theta=calc_tt,
+                delta_two_theta=None if observed_tt is None or calc_tt is None else observed_tt - calc_tt))
+        cell = cell_from_metric(np.linalg.inv(g))
+        residuals = [line.normalized_residual for line in indexed]
+        return VisserCandidate(
+            rank=rank, cell=cell, reciprocal_metric=tuple(tuple(float(v) for v in row) for row in g),
+            indexed_lines=tuple(indexed), unindexed_lines=tuple(unindexed),
+            indexed_search_lines=review["search_indexed"], indexed_total_lines=len(indexed),
+            mean_abs_delta_q=float(np.mean([abs(l.delta_q) for l in indexed])) if indexed else math.inf,
+            rms_normalized_residual=float(math.sqrt(np.mean(np.square(residuals)))) if residuals else math.inf,
+            m20=None if merit is None else merit.m, n20=None if merit is None else merit.n_calc,
+            q20=None if merit is None else merit.q_n, merit_lines=None if merit is None else merit.lines,
+            f20=None if merit is None else merit.f,
+            crystal_system=lattice.system, centring=lattice.centring)
 
 
-def index_visser(
-    positions: Sequence[float],
-    *,
-    wavelength: float | None = None,
-    input_kind: InputKind = "two_theta",
-    intensities: Sequence[float] | None = None,
-    uncertainties: Sequence[float] | None = None,
-    labels: Sequence[str | None] | None = None,
-    settings: VisserSettings | None = None,
-) -> VisserResult:
-    """Convenience function for callers that already have plain arrays.
+SYSTEM_RANK = ("cubic", "hexagonal", "tetragonal", "orthorhombic", "monoclinic", "triclinic")
 
-    Parameters
-    ----------
-    positions:
-        Peak positions.  For ``two_theta`` they are degrees; for ``d`` they are
-        Angstrom; for ``q`` they are 1/d^2 in A^-2.
-    wavelength:
-        X-ray wavelength in Angstrom.  Required only for ``two_theta`` input.
-    input_kind:
-        ``"two_theta"``, ``"d"``, or ``"q"``.
-    intensities, uncertainties, labels:
-        Optional metadata aligned one-to-one with ``positions``.  Intensities
-        do not influence the Visser search.
-    settings:
-        Optional numerical controls.  Classical defaults use 20 search lines,
-        six best zones, and at most four returned cells.
-    """
 
+def _prefer_symmetry(lattices: list[_Lattice], q, tol) -> list[_Lattice]:
+    """Cells that predict the same powder lines (lattice metric singularities,
+    e.g. a cubic lattice and a tetragonal one of half its volume) cannot be
+    told apart by positions: such a group is listed in decreasing symmetry
+    at the place of its best member."""
+    items = list(lattices)
+    i = 0
+    while i < len(items):
+        rank = SYSTEM_RANK.index(items[i].system)
+        best = None
+        for j in range(i + 1, len(items)):
+            other = SYSTEM_RANK.index(items[j].system)
+            if other < rank and _same_lines(items[i], items[j], q, tol):
+                best, rank = j, other
+        if best is None:
+            i += 1
+        else:
+            items.insert(i, items.pop(best))
+    return items
+
+
+def _same_lines(a: _Lattice, b: _Lattice, q, tol) -> bool:
+    merit = a.review["merit"]
+    top = merit.q_n if merit is not None else float(q[min(19, q.size - 1)])
+    return same_powder_pattern(a.review["calc"].q, b.review["calc"].q, q, tol, top)
+
+
+def _rank_key(lattice: _Lattice, search_count: int, q, tol):
+    """De Wolff (1968): an indexing of the first 20 lines with at most two of
+    them unindexed is judged by M20. Such cells come first, the others after.
+    To compare cells that leave different numbers of lines unindexed, the
+    ranking figure counts each unindexed line among the first 20 with the
+    largest accepted discrepancy (its tolerance); the reported M(N) is de
+    Wolff's, over the indexed lines."""
+    first = min(20, search_count)
+    unindexed = first - lattice.review["search_indexed"]
+    review = lattice.review
+    calc_q = review["calc"].q
+    match = review["match"]
+    errors = [abs(q[i] - calc_q[match[i]]) if i in match else tol[i] for i in range(first)]
+    n_calc = int(np.count_nonzero(calc_q <= q[first - 1] * (1 + 1e-9)))
+    mean = float(np.mean(errors))
+    figure = q[first - 1] / (2 * mean * n_calc) if mean > 0 and n_calc else math.inf
+    return (unindexed > 2, unindexed if unindexed > 2 else 0, -figure)
+
+
+def _merit(lattice: _Lattice) -> float:
+    merit = lattice.review.get("merit")
+    return -math.inf if merit is None or merit.m is None else merit.m
+
+
+def _net_q(zone: Zone, point) -> float:
+    h, k = point
+    return h * h * zone.A + k * k * zone.B + h * k * zone.F
+
+
+def _complete(zone: Zone, point):
+    """Second axis of the zone with ``point`` as first: the shortest vector
+    completing a basis; returns its Q and the angle factor (≥ 0)."""
+    h, k = point
+    g = np.array([[zone.A, zone.F / 2], [zone.F / 2, zone.B]])
+    p = np.array([h, k], float)
+    # h·s − k·r = 1 with (r, s) the second basis vector.
+    for r, s in itertools.product(range(-2, 3), repeat=2):
+        if h * s - k * r == 1:
+            w = np.array([r, s], float)
+            break
+    n = round(-(w @ g @ p) / (p @ g @ p))
+    w = w + n * p
+    factor = 2 * float(w @ g @ p)
+    return float(w @ g @ w), abs(factor)
+
+
+def _shortest_basis(g) -> np.ndarray | None:
+    """Shortest non-coplanar translations (forming a basis) of a reciprocal lattice."""
+    vectors = np.array([v for v in itertools.product(range(-4, 5), repeat=3)
+                        if any(v) and next(x for x in v if x) > 0], dtype=float)
+    q = np.einsum("ni,ij,nj->n", vectors, g, vectors)
+    order = np.argsort(q)
+    chosen = []
+    for index in order:
+        v = vectors[index]
+        if not chosen:
+            chosen.append(v)
+        elif len(chosen) == 1:
+            cross = np.cross(chosen[0], v)
+            if np.any(cross) and math.gcd(*map(int, np.abs(cross))) == 1:
+                chosen.append(v)
+        elif round(abs(np.linalg.det(np.array([*chosen, v])))) == 1:
+            chosen.append(v)
+            return np.array(chosen)
+    return None
+
+
+def _refine_system(system, g, q, tol, calc: CalculatedLines, match) -> np.ndarray | None:
+    """Weighted least squares of a standard conventional cell with the metric
+    constraints of its crystal system (Q linear in reciprocal parameters)."""
+    from . import dichotomy as D
+    if len(match) < max(D.DIMENSIONS[system] + 1, 4):
+        return None
+    rows, obs, weight = [], [], []
+    for i, j in match.items():
+        rows.append(D.coefficients(system, *calc.group(j)[0])); obs.append(q[i]); weight.append(1 / tol[i])
+    rows, obs, weight = np.array(rows), np.array(obs), np.array(weight)
+    if np.linalg.matrix_rank(rows * weight[:, None]) < rows.shape[1]:
+        return None
+    p = np.linalg.lstsq(rows * weight[:, None], obs * weight, rcond=None)[0]
+    new = D.metric(system, p)
+    return new if np.linalg.eigvalsh(new)[0] > 0 else None
+
+
+def _refine_metric(g, fixed, q, tol, calc: CalculatedLines, match) -> np.ndarray | None:
+    """Weighted least squares of the six constants; fixed angle factors stay zero."""
+    if len(match) < 6:
+        return None
+    columns = [("d", 0, 0), ("d", 1, 1), ("d", 2, 2)] + [("o", i, j) for i, j in ANGLE_FACTORS
+                                                         if (i, j) not in fixed]
+    rows, obs, weight = [], [], []
+    for i, j in match.items():
+        h = np.array(calc.group(j)[0], float)
+        rows.append([h[a] * h[b] * (1 if kind == "d" else 2) for kind, a, b in columns])
+        obs.append(q[i]); weight.append(1 / tol[i])
+    rows, obs, weight = np.array(rows), np.array(obs), np.array(weight)
+    if np.linalg.matrix_rank(rows * weight[:, None]) < len(columns):
+        return g
+    values = np.linalg.lstsq(rows * weight[:, None], obs * weight, rcond=None)[0]
+    new = np.zeros((3, 3))
+    for (kind, a, b), value in zip(columns, values):
+        new[a, b] = new[b, a] = value
+    try:
+        if np.linalg.eigvalsh(new)[0] <= 0:
+            return None
+    except np.linalg.LinAlgError:
+        return None
+    return new
+
+
+def index_visser(positions: Sequence[float], *, wavelength: float | None = None,
+                 input_kind: InputKind = "two_theta", intensities=None, uncertainties=None,
+                 labels=None, settings: VisserSettings | None = None) -> VisserResult:
+    """Convenience function for array-like peak lists (2θ in degrees, d in Å, Q = 1/d²)."""
     count = len(positions)
-    for optional, name in (
-        (intensities, "intensities"),
-        (uncertainties, "uncertainties"),
-        (labels, "labels"),
-    ):
+    for optional, name in ((intensities, "intensities"), (uncertainties, "uncertainties"),
+                           (labels, "labels")):
         if optional is not None and len(optional) != count:
             raise ValueError(f"{name} must have the same length as positions")
-
-    peaks = [
-        VisserPeak(
-            float(position),
-            None if intensities is None else float(intensities[index]),
-            None if uncertainties is None else float(uncertainties[index]),
-            None if labels is None else labels[index],
-        )
-        for index, position in enumerate(positions)
-    ]
-    return VisserIndexer(settings).index(
-        peaks,
-        input_kind=input_kind,
-        wavelength=wavelength,
-    )
-
-
-__all__ = [
-    "DE_WOLFF_PUBLICATION",
-    "IndexedLine",
-    "METHOD_DESCRIPTION",
-    "METHOD_ID",
-    "METHOD_NAME",
-    "Publication",
-    "REFERENCE_AUTHOR",
-    "REFERENCE_BIBTEX",
-    "REFERENCE_CITATION",
-    "REFERENCE_DOI",
-    "REFERENCE_JOURNAL",
-    "REFERENCE_PAGES",
-    "REFERENCE_TITLE",
-    "REFERENCE_URL",
-    "REFERENCE_VOLUME",
-    "REFERENCE_YEAR",
-    "UnitCell",
-    "UnindexedLine",
-    "VISSER_PUBLICATION",
-    "VisserCandidate",
-    "VisserDiagnostics",
-    "VisserIndexer",
-    "VisserPeak",
-    "VisserResult",
-    "VisserSettings",
-    "index_visser",
-]
+    peaks = [VisserPeak(float(value),
+                        None if intensities is None else float(intensities[i]),
+                        None if uncertainties is None else float(uncertainties[i]),
+                        None if labels is None else labels[i])
+             for i, value in enumerate(positions)]
+    return VisserIndexer(settings).index(peaks, input_kind=input_kind, wavelength=wavelength)

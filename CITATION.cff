@@ -5,10 +5,10 @@ type: software
 authors:
 - family-names: Mirushchenko
   given-names: Mikhail
+  orcid: https://orcid.org/0000-0002-5571-8525
 repository-code: https://github.com/ofussr/XRD-Combine
 url: https://github.com/ofussr/XRD-Combine
-orcid: https://orcid.org/0000-0002-5571-8525
-version: 3.0.2
-date-released: 2026-10-19
+version: 3.0.3
+date-released: 2026-11-27
 doi: 10.5281/zenodo.22809711
 license: MIT

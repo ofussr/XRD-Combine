@@ -12,10 +12,9 @@ from xrd_workbench.models.data_errors import XRDDataError
 from xrd_workbench.models.project import ProjectStore, VIEWER
 from xrd_workbench.models.radiation import RadiationSettings
 from xrd_workbench.models.scan import Scan1D
-from xrd_workbench.services.peak_fitting import (
-    companion_two_theta, fit_voigt_region, refit_voigt_peaks,
-)
+from xrd_workbench.services.peak_fitting import companion_two_theta, fit_voigt_region
 from xrd_workbench.services.background import BackgroundAnchors
+from xrd_workbench.models.background import FittedBackground
 
 
 def sample_peaks(count=2):
@@ -31,58 +30,6 @@ def sample_peaks(count=2):
 
 
 class VoigtSearchTests(unittest.TestCase):
-    def test_joint_refit_improves_sum_of_overlapping_accepted_peaks(self):
-        x = np.linspace(20.0, 22.0, 501)
-        base = 30.0 + 2.0 * (x - 20.0)
-        actual = [(20.8, 170.0, .075, .025),
-                  (20.97, 260.0, .045, .025),
-                  (21.16, 100.0, .06, .03)]
-        def profile(values, seed):
-            centre, height, sigma, gamma = seed
-            return height * voigt_profile(values - centre, sigma, gamma) / voigt_profile(
-                0.0, sigma, gamma)
-        y = base + sum((profile(x, seed) for seed in actual), np.zeros_like(x))
-        seeds = [(20.78, 130.0, .05, .045),
-                 (20.99, 190.0, .07, .035),
-                 (21.19, 140.0, .045, .04)]
-        before = base + sum((profile(x, seed) for seed in seeds), np.zeros_like(x))
-        result = refit_voigt_peaks(x, y, base, seeds)
-        self.assertLess(np.linalg.norm(result.fitted - y),
-                        np.linalg.norm(before - y) * .01)
-        np.testing.assert_allclose(result.fitted, result.background + sum(
-            (peak.profile for peak in result.peaks), np.zeros_like(x)))
-        np.testing.assert_allclose([peak.center for peak in result.peaks],
-                                   [seed[0] for seed in actual], atol=.001)
-        self.assertEqual(len(result.peaks[0].profile), len(x))
-
-    def test_joint_refit_does_not_absorb_unaccepted_distant_peak(self):
-        x, y = sample_peaks()
-        base = 5.0 + .1 * (x - 22.0)
-        result = refit_voigt_peaks(x, y, base, [(21.42, 60, .05, .025)])
-        self.assertAlmostEqual(result.peaks[0].center, 21.42, delta=.005)
-        self.assertAlmostEqual(result.peaks[0].height, 60, delta=3)
-
-    def test_local_background_refit_uses_shoulders_and_preserves_distant_range(self):
-        x = np.linspace(18, 24, 1201)
-        correct_base = 20 + .25 * (x - 20)
-        wrong_base = correct_base + 12 * np.exp(-.5 * ((x - 21) / 1.2) ** 2)
-        y = correct_base.copy()
-        seeds = []
-        for centre, height in ((20.7, 120), (21.45, 90)):
-            y += height * voigt_profile(x - centre, .06, .025) / voigt_profile(
-                0, .06, .025)
-            seeds.append((centre, .8 * height, .07, .03))
-        fixed = refit_voigt_peaks(x, y, wrong_base, seeds)
-        refined = refit_voigt_peaks(x, y, wrong_base, seeds,
-                                    refine_background=True)
-        self.assertLess(np.linalg.norm(refined.fitted - y),
-                        np.linalg.norm(fixed.fitted - y) * .8)
-        self.assertLess(float(np.interp(21, x, refined.background)),
-                        float(np.interp(21, x, wrong_base)))
-        np.testing.assert_allclose(refined.background[x < 19], wrong_base[x < 19])
-        np.testing.assert_allclose(refined.background[x > 23], wrong_base[x > 23])
-        self.assertIsNotNone(refined.background_delta)
-
     def test_search_bounds_select_centres_without_truncating_fitted_tails(self):
         x, y = sample_peaks(count=1)
         fitted = fit_voigt_region(
@@ -194,6 +141,11 @@ class ViewerPeakTableTests(unittest.TestCase):
         self.viewer = ViewerPage(self.store, RadiationSettings())
         self.viewer.select_uid(self.document.uid)
         self.viewer.set_plot_renderer("pyqtgraph")
+        # Background calculation shows a dialog only when steps are found;
+        # tests that need it patch suggest_steps themselves.
+        no_steps = patch("xrd_workbench.ui_qt.viewer_page.suggest_steps", return_value=[])
+        no_steps.start()
+        self.addCleanup(no_steps.stop)
 
     def tearDown(self):
         self.viewer.close()
@@ -304,10 +256,12 @@ class ViewerPeakTableTests(unittest.TestCase):
         ))
         self.viewer.activate_peak_search()
         self.viewer._fit_peak_bounds(20.6, 0, 21.9, 500)
+        background = self.store.analysis.background_for(uid, item.scan.axis_name)
         self.viewer._confirm_peak_preview()
         self.assertEqual(len(self.store.analysis.peaks), 2)
-        self.assertTrue(all(len(peak.source_x) == len(x)
-                            for peak in self.store.analysis.peaks))
+        # Accepted peaks wait for Do Fit; the shared background is unchanged.
+        self.assertTrue(all(not peak.refined for peak in self.store.analysis.peaks))
+        self.assertIs(self.store.analysis.background_for(uid, item.scan.axis_name), background)
         first = self.store.analysis.peaks[0]
         self.store.analysis.put_peak(replace(
             first, source_height=first.source_height * .5,
@@ -317,6 +271,7 @@ class ViewerPeakTableTests(unittest.TestCase):
         _axis, before = self.viewer._peak_sum_curve(item, 0)
         self.viewer.open_peak_table()
         self.viewer._peak_table_dialog.fit_button.click()
+        self.viewer.wait_for_analysis()
         _axis, after = self.viewer._peak_sum_curve(item, 0)
         self.assertLess(np.linalg.norm(after - item.scan.y),
                         np.linalg.norm(before - item.scan.y) * .1)
@@ -324,8 +279,12 @@ class ViewerPeakTableTests(unittest.TestCase):
         self.assertEqual(self.store.analysis.peaks[0].hkl_assignments,
                          (("phase", 1, 1, 0),))
         self.assertFalse(self.store.analysis.peaks[0].filled)
+        self.assertTrue(all(peak.refined and "area" in peak.errors
+                            for peak in self.store.analysis.peaks))
+        self.assertIsInstance(self.store.analysis.background_for(uid, item.scan.axis_name),
+                              FittedBackground)
 
-    def test_second_region_refits_only_its_nearby_peak_group(self):
+    def test_confirming_a_second_region_changes_nothing_else(self):
         x = np.linspace(10, 80, 25001)
         baseline = 30 + .05 * x
         y = baseline.copy()
@@ -347,25 +306,18 @@ class ViewerPeakTableTests(unittest.TestCase):
         self.viewer._confirm_peak_preview()
         first = next(peak for peak in self.store.analysis.peaks
                      if peak.scan_uid == document.uid)
-        prior_background = float(self.viewer._background_for(item).values(np.array([25.0]))[0])
-        from xrd_workbench.services import analysis as analysis_service
-        original = analysis_service.refit_voigt_peaks
-        sizes = []
-        def recorded(*args, **kwargs):
-            sizes.append(len(args[3]))
-            return original(*args, **kwargs)
-        with patch.object(analysis_service, "refit_voigt_peaks", side_effect=recorded):
+        prior_background = self.viewer._background_for(item)
+        with patch.object(self.viewer, "_start_analysis",
+                          side_effect=AssertionError("Confirming must not refit")):
             self.viewer.activate_peak_search()
             self.viewer._fit_peak_bounds(64.75, 0, 65.25, 500)
             self.viewer._confirm_peak_preview()
-        self.assertEqual(sizes, [1])
         self.assertEqual(len([p for p in self.store.analysis.peaks
                               if p.scan_uid == document.uid]), 2)
         current = next(peak for peak in self.store.analysis.peaks
                        if peak.number == first.number)
         self.assertIs(current, first)
-        self.assertAlmostEqual(float(self.viewer._background_for(item).values(
-            np.array([25.0]))[0]), prior_background, places=7)
+        self.assertIs(self.viewer._background_for(item), prior_background)
 
     def test_second_region_search_subtracts_tails_of_accepted_peaks(self):
         x = np.linspace(28, 35, 3001)
@@ -418,19 +370,26 @@ class ViewerPeakTableTests(unittest.TestCase):
         ))
 
         self.viewer._fit_drawn_bounds(item, 21.42, 65.0, 21.50, 5.0)
+        # The drawn top is read on the curve: the accepted peak's tail there is
+        # not counted twice.
+        existing = float(self.viewer._accepted_peak_profiles(item, np.array([21.42]))[0])
+        self.assertGreater(existing, 0)
         proposal = self.viewer._pending_peak_fit.result.peaks[0]
         self.assertEqual(proposal.center, 21.42)
-        self.assertEqual(proposal.height, 60)
+        self.assertAlmostEqual(proposal.height, 60 - existing, places=9)
         self.assertAlmostEqual(proposal.fwhm, .16)
         with patch.object(self.viewer, "_refit_session_peaks") as refit:
             self.viewer._confirm_peak_preview()
             refit.assert_not_called()
         drawn = self.store.analysis.peaks[-1]
         self.assertEqual(drawn.source_center, 21.42)
-        self.assertEqual(drawn.source_height, 60)
+        self.assertAlmostEqual(drawn.source_height, 60 - existing, places=9)
         self.assertAlmostEqual(drawn.source_fwhm, .16)
+        self.assertFalse(drawn.refined)
+        self.assertEqual(drawn.hint_level, 5.0)
         self.viewer.open_peak_table()
         self.viewer._peak_table_dialog.fit_button.click()
+        self.viewer.wait_for_analysis()
         _axis, model = self.viewer._peak_sum_curve(item, 0)
         self.assertEqual(len(self.store.analysis.peaks), 2)
         self.assertLess(np.sqrt(np.mean((model - item.scan.y) ** 2)), 1.0)
@@ -464,26 +423,44 @@ class ViewerPeakTableTests(unittest.TestCase):
         self.viewer._peak_table_dialog.draw_button.click()
         self.assertTrue(self.viewer._manual_peak_active)
         self.viewer._fit_peak_bounds(21.0, 130.0, 21.08, 4.0)
-        pending = self.viewer._pending_peak_fit
         self.viewer._confirm_peak_preview()
         self.assertEqual(len(self.store.analysis.peaks), 1)
         self.assertAlmostEqual(self.store.analysis.peaks[0].source_center, 21.0,
                                delta=.02)
-        np.testing.assert_allclose(
-            self.viewer._background_for(item).values(pending.source_x),
-            np.interp(pending.source_x, self.store.analysis.peaks[0].source_x,
-                      self.store.analysis.peaks[0].source_background),
-            atol=.1,
-        )
+        # The drawn level is kept as a hint; the background is not created or moved.
+        self.assertIsNone(self.viewer._background_for(item))
+        self.assertEqual(self.store.analysis.peaks[0].hint_level, 4.0)
+        self.assertFalse(self.store.analysis.peaks[0].refined)
+        drawn = self.store.analysis.peaks[0]
+        self.assertAlmostEqual(drawn.max_fwhm, 5 * drawn.source_fwhm)
         self.assertIsNone(self.viewer._pending_peak_fit)
 
-        # Re-drawing the same peak updates its fit and keeps its table number.
+        # A broad component drawn right under it is a new component.
         number = self.store.analysis.peaks[0].number
         self.viewer.activate_drawn_peak()
-        self.viewer._fit_peak_bounds(21.0, 130.0, 21.08, 4.0)
+        self.viewer._fit_peak_bounds(21.0, 150.0, 21.6, 2.0)
         self.viewer._confirm_peak_preview()
-        self.assertEqual(len(self.store.analysis.peaks), 1)
-        self.assertEqual(self.store.analysis.peaks[0].number, number)
+        self.assertEqual(len(self.store.analysis.peaks), 2)
+        narrow = self.store.analysis.peak(number)
+        self.assertLess(narrow.source_fwhm, .2)
+
+        # "Redraw selected" replaces exactly the selected peak and keeps its number.
+        broad = next(p for p in self.store.analysis.peaks if p.number != number)
+        table = self.viewer._peak_table_dialog
+        self.assertFalse(table.redraw_button.isEnabled())
+        row = next(r for r in range(table.table.rowCount())
+                   if int(table.table.item(r, 0).data(Qt.ItemDataRole.UserRole)) == number)
+        table.table.selectRow(row)
+        self.assertTrue(table.redraw_button.isEnabled())
+        table.redraw_button.click()
+        self.assertTrue(self.viewer._manual_peak_active)
+        self.viewer._fit_peak_bounds(21.0, 130.0, 21.05, 4.0)
+        self.viewer._confirm_peak_preview()
+        self.assertEqual(len(self.store.analysis.peaks), 2)
+        self.assertEqual(sorted(p.number for p in self.store.analysis.peaks),
+                         sorted((number, broad.number)))
+        self.assertIs(self.store.analysis.peak(broad.number), broad)
+        self.assertNotEqual(self.store.analysis.peak(number).source_fwhm, narrow.source_fwhm)
 
     def test_cancel_preview_then_confirm_on_default_plot(self):
         self.viewer.activate_peak_search()
@@ -512,6 +489,7 @@ class ViewerPeakTableTests(unittest.TestCase):
         peak = self._insert_peak(uid, 21.42, 1)
         self.store.analysis.assign_hkl(uid, peak.number, ("phase", 1, 0, 0))
         self.viewer.calculate_background()
+        self.viewer.wait_for_analysis()
         self.viewer.open_peak_table()
         self.store.assign(uid, VIEWER, False)
         self.viewer.refresh_documents()
@@ -530,8 +508,9 @@ class ViewerPeakTableTests(unittest.TestCase):
         uid = self.document.uid
         peak = self._insert_peak(uid, 21.42, 1)
         self.store.analysis.assign_hkl(uid, peak.number, ("phase", 1, 0, 0))
-        retained = self.store.analysis.peak(peak.number)
         self.viewer.calculate_background()
+        self.viewer.wait_for_analysis()
+        retained = self.store.analysis.peak(peak.number)
         background = self.store.analysis.background_for(uid, "2Theta")
         row = self.viewer.documents.topLevelItem(0)
         row.setCheckState(1, Qt.CheckState.Unchecked)
@@ -551,6 +530,7 @@ class ViewerPeakTableTests(unittest.TestCase):
         uid = self.document.uid
         self._insert_peak(uid, 21.42, 1)
         self.viewer.calculate_background()
+        self.viewer.wait_for_analysis()
         self.viewer.remove_selected()
         self.viewer.refresh_documents()
         self.assertIn(uid, self.store.documents)
@@ -562,6 +542,7 @@ class ViewerPeakTableTests(unittest.TestCase):
         self.viewer.select_uid(uid)
         self._insert_peak(uid, 21.42, 2)
         self.viewer.calculate_background()
+        self.viewer.wait_for_analysis()
         self.viewer.clear_all()
         self.viewer.refresh_documents()
         self.assertIn(uid, self.store.documents)
@@ -572,8 +553,10 @@ class ViewerPeakTableTests(unittest.TestCase):
     def test_recreating_viewer_uses_the_same_project_analysis(self):
         from PySide6.QtCore import QEvent
         uid = self.document.uid
-        peak = self._insert_peak(uid, 21.42, 1)
+        self._insert_peak(uid, 21.42, 1)
         self.viewer.calculate_background()
+        self.viewer.wait_for_analysis()
+        peak = self.store.analysis.peak(1)
         self.viewer.close()
         self.viewer.deleteLater()
         self.app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
@@ -602,6 +585,7 @@ class ViewerPeakTableTests(unittest.TestCase):
     def test_model_update_keeps_active_region_selection_without_rebuilding_tree(self):
         peak = self._insert_peak(self.document.uid, 21.42, 1)
         self.viewer.calculate_background()
+        self.viewer.wait_for_analysis()
         self.viewer.activate_peak_search()
         self.store.analysis.update_peak(peak.number, filled=False)
         self.assertTrue(self.viewer._peak_search_active)
@@ -618,6 +602,7 @@ class ViewerPeakTableTests(unittest.TestCase):
         uid = self.document.uid
         self._insert_peak(uid, 21.42, 1)
         self.viewer.calculate_background()
+        self.viewer.wait_for_analysis()
         self.viewer.open_peak_table()
         self.viewer.activate_peak_search()
         self.viewer._fit_peak_bounds(20.6, 0, 21.25, 500)
@@ -638,7 +623,7 @@ class ViewerPeakTableTests(unittest.TestCase):
         self._insert_peak(self.document.uid, 21.0, 2)
         self.viewer.open_peak_table()
         first = self.viewer._peak_table_dialog
-        self.assertEqual(first.table.columnCount(), 9)
+        self.assertEqual(first.table.columnCount(), 10)
         self.assertNotIn("Measurement", [first.table.horizontalHeaderItem(n).text()
                                           for n in range(first.table.columnCount())])
         self.assertEqual([first.table.item(n, 2).text() for n in range(2)],
@@ -690,25 +675,47 @@ class ViewerPeakTableTests(unittest.TestCase):
         structure_uid = self.store.add_cif_document(
             Path("phase.cif"), SimpleNamespace(name="First phase")).uid
         self.viewer._assign_peak_hkl(uid, 42, structure_uid, 1, 1, 1)
-        self.assertIn("First phase (1 1 1)", table.item(0, 8).text())
+        self.assertIn("First phase (1 1 1)", table.item(0, 9).text())
         second_uid = self.store.add_cif_document(
             Path("second-phase.cif"), SimpleNamespace(name="Second phase")).uid
         self.viewer._assign_peak_hkl(uid, 42, second_uid, 1, 3, 1)
-        self.assertIn("Second phase (1 3 1)", table.item(0, 8).text())
+        self.assertIn("Second phase (1 3 1)", table.item(0, 9).text())
         self.assertEqual(self.store.analysis.peaks[0].hkl_assignments,
                          ((structure_uid, 1, 1, 1), (second_uid, 1, 3, 1)))
+
+    def test_background_change_scale_control(self):
+        # The control shows the scale of background change: 4 knot spacings.
+        self.assertEqual(self.viewer.background_spacing_spin.value(), 3.0)
+        self.assertAlmostEqual(self.viewer.viewer_state.background_spacing, .75)
+        self.viewer.background_spacing_spin.setValue(2.0)
+        self.assertAlmostEqual(self.viewer.viewer_state.background_spacing, .5)
+        presets = [a.text() for a in self.viewer.background_scale_presets.menu().actions()]
+        self.assertEqual(presets, ["1", "2", "3", "5", "8"])
+        self.viewer.background_scale_presets.menu().actions()[3].trigger()
+        self.assertEqual(self.viewer.background_spacing_spin.value(), 5.0)
+        self.viewer.calculate_background()
+        self.viewer.wait_for_analysis()
+        background = self.viewer._background_for(self.viewer.items[self.document.uid])
+        self.assertAlmostEqual(background.spacing, 1.25)
 
     def test_background_gap_and_local_fit_are_source_axis_based(self):
         uid = self.document.uid
         item = self.viewer.items[uid]
-        self.viewer.background_spacing_spin.setValue(.1)
+        self.viewer.background_spacing_spin.setValue(.4)   # scale; knot spacing .1
         self.viewer.calculate_background()
+        self.viewer.wait_for_analysis()
         background = self.viewer._background_for(item)
         self.assertIsNotNone(background)
         item.x_shift = .25
         self.viewer._exclude_background_region(item, 20.9 + .25, 21.1 + .25)
-        active_x, _active_y = self.viewer._background_for(item).active_anchors()
-        self.assertFalse(np.any((active_x >= 20.9) & (active_x <= 21.1)))
+        self.viewer.wait_for_analysis()
+        excluded = self.viewer._background_for(item).excluded
+        self.assertEqual(len(excluded), 1)
+        np.testing.assert_allclose(excluded[0], (20.9, 21.1), atol=1e-9)
+        self.viewer._exclude_background_region(item, 23.0 + .25, 23.4 + .25, "ignored")
+        self.viewer.wait_for_analysis()
+        np.testing.assert_allclose(self.viewer._background_for(item).ignored[0],
+                                   (23.0, 23.4), atol=1e-9)
         self.viewer.activate_peak_search()
         self.viewer._fit_peak_bounds(20.6 + .25, 0, 21.25 + .25, 500)
         self.assertAlmostEqual(self.viewer._pending_peak_fit.result.peaks[0].center,
@@ -754,3 +761,137 @@ class ViewerPeakTableTests(unittest.TestCase):
         self.viewer._refresh_peak_table()
         self.assertTrue(table.alpha2_button.isEnabled())
         self.assertFalse(table.beta_button.isEnabled())
+
+    def test_unrefined_rows_are_grey_and_refined_show_errors(self):
+        uid = self.document.uid
+        self.viewer._fit_drawn_bounds(self.viewer.items[uid], 21.0, 125.0, 21.06, 5.0)
+        self.viewer._confirm_peak_preview()
+        self.viewer.open_peak_table()
+        table = self.viewer._peak_table_dialog.table
+        self.assertNotIn("±", table.item(0, 5).text())
+        self.assertEqual(table.item(0, 2).background().color().name(), "#9e9e9e")
+        self.viewer._peak_table_dialog.fit_button.click()
+        self.viewer.wait_for_analysis()
+        self.assertTrue(self.store.analysis.peaks[0].refined)
+        self.assertIn("±", table.item(0, 5).text())
+        self.assertNotEqual(table.item(0, 2).background().color().name(), "#9e9e9e")
+
+    def test_asymmetry_checkbox_forbids_a_split_profile(self):
+        uid = self.document.uid
+        peak = self._insert_peak(uid, 21.0, 7)
+        self.viewer.open_peak_table()
+        table = self.viewer._peak_table_dialog.table
+        from xrd_workbench.ui_qt.peak_table import PROFILE_COLUMN
+        cell = table.item(0, PROFILE_COLUMN)
+        self.assertEqual(cell.checkState(), Qt.CheckState.Checked)
+        cell.setCheckState(Qt.CheckState.Unchecked)
+        self.assertTrue(self.store.analysis.peak(peak.number).symmetric_only)
+
+    def test_found_steps_are_offered_and_choices_are_remembered(self):
+        from xrd_workbench.services.background_steps import StepCandidate
+        from xrd_workbench.ui_qt.background_steps_dialog import BackgroundStepsDialog
+        uid = self.document.uid
+        item = self.viewer.items[uid]
+        found = [StepCandidate(21.7, 3.0, .01, 12.0, "data"),
+                 StepCandidate(22.5, 2.0, .01, 11.0, "data")]
+        shown = []
+
+        def choose(dialog):
+            shown.append([row.position for row in dialog.rows])
+            dialog.table.item(1, 0).setCheckState(Qt.CheckState.Unchecked)  # reject 22.5
+            return 1
+
+        with patch("xrd_workbench.ui_qt.viewer_page.suggest_steps", return_value=found), \
+                patch.object(BackgroundStepsDialog, "exec", choose):
+            self.viewer.calculate_background()
+            self.viewer.wait_for_analysis()
+        self.assertEqual(shown, [[21.7, 22.5]])
+        background = self.viewer._background_for(item)
+        self.assertIsInstance(background, FittedBackground)
+        self.assertEqual([p for p, _w, _h in background.steps], [21.7])
+        self.assertEqual(background.rejected_steps, (22.5,))
+
+    def test_cancelling_the_step_dialog_keeps_the_previous_background(self):
+        from xrd_workbench.services.background_steps import StepCandidate
+        from xrd_workbench.ui_qt.background_steps_dialog import BackgroundStepsDialog
+        item = self.viewer.items[self.document.uid]
+        with patch("xrd_workbench.ui_qt.viewer_page.suggest_steps",
+                   return_value=[StepCandidate(21.7, 3.0, .01, 12.0, "data")]), \
+                patch.object(BackgroundStepsDialog, "exec", lambda dialog: 0):
+            self.viewer.calculate_background()
+            self.viewer.wait_for_analysis()
+        self.assertIsNone(self.viewer._background_for(item))
+        self.assertIsNone(self.viewer._step_preview)
+
+    def test_failed_do_fit_keeps_results_and_reports(self):
+        from xrd_workbench.services.analysis import AnalysisFitError
+        uid = self.document.uid
+        peak = self._insert_peak(uid, 21.0, 3)
+        with patch("xrd_workbench.ui_qt.viewer_page.run_fit",
+                   side_effect=AnalysisFitError("fit_limit", "limit")), \
+                patch("xrd_workbench.ui_qt.viewer_page.QMessageBox.warning") as warning:
+            self.viewer._do_peak_fit(uid)
+            self.viewer.wait_for_analysis()
+        warning.assert_called_once()
+        self.assertIs(self.store.analysis.peak(peak.number), peak)
+
+    def test_do_fit_runs_in_the_background_and_can_be_cancelled(self):
+        import threading
+        uid = self.document.uid
+        self._insert_peak(uid, 21.0, 3)
+        release = threading.Event()
+        from xrd_workbench.services import analysis as analysis_service
+        real_run = analysis_service.run_fit
+
+        def slow(job, cancelled=None):
+            release.wait(10)
+            return real_run(job, cancelled=cancelled)
+
+        with patch("xrd_workbench.ui_qt.viewer_page.run_fit", side_effect=slow):
+            self.viewer._do_peak_fit(uid)
+            # The GUI thread returns at once; editing this measurement is locked.
+            self.assertTrue(self.viewer.analysis_running(uid))
+            self.assertTrue(self.viewer.analysis_cancel_button.isVisibleTo(self.viewer))
+            self.assertFalse(self.viewer.peak_do_fit_button.isEnabled())
+            self.assertFalse(self.viewer.background_auto_button.isEnabled())
+            self.viewer.cancel_analysis(uid)
+            release.set()
+            self.assertTrue(self.viewer.wait_for_analysis())
+        self.assertFalse(self.viewer.analysis_running(uid))
+        text = self.viewer.status.text().lower()
+        self.assertTrue(any(word in text for word in ("cancel", "annul", "отмен")), text)
+        self.assertFalse(self.store.analysis.peak(3).errors)
+        self.assertTrue(self.viewer.background_auto_button.isEnabled())
+
+    def test_cancel_after_the_worker_finished_still_discards_the_result(self):
+        uid = self.document.uid
+        self._insert_peak(uid, 21.0, 3)
+        self.viewer._do_peak_fit(uid)
+        # The worker completes, but its result has not been delivered yet.
+        self.viewer._analysis_thread_pool.waitForDone(60000)
+        self.viewer.cancel_analysis(uid)
+        self.assertTrue(self.viewer.wait_for_analysis())
+        self.assertFalse(self.store.analysis.peak(3).errors)
+        text = self.viewer.status.text().lower()
+        self.assertTrue(any(word in text for word in ("cancel", "annul", "отмен")), text)
+
+    def test_result_is_discarded_when_peaks_change_during_the_fit(self):
+        import threading
+        uid = self.document.uid
+        self._insert_peak(uid, 21.0, 3)
+        release = threading.Event()
+        from xrd_workbench.services import analysis as analysis_service
+        real_run = analysis_service.run_fit
+
+        def slow(job, cancelled=None):
+            release.wait(10)
+            return real_run(job, cancelled=cancelled)
+
+        with patch("xrd_workbench.ui_qt.viewer_page.run_fit", side_effect=slow):
+            self.viewer._do_peak_fit(uid)
+            # A change that bypasses the locked controls must not be overwritten.
+            self.store.analysis.update_peak(3, source_center=21.01)
+            release.set()
+            self.assertTrue(self.viewer.wait_for_analysis())
+        self.assertFalse(self.store.analysis.peak(3).errors)
+        self.assertAlmostEqual(self.store.analysis.peak(3).source_center, 21.01)

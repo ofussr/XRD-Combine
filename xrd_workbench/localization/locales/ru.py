@@ -26,6 +26,8 @@ STRINGS: dict[str, str] = {
     "qt.theme_dark": "Тёмная",
     "qt.theme_save_error": "Не удалось сохранить настройку цветовой схемы.",
     "qt.reference_edit_note": "Двойной щелчок по названию или углу позволяет изменить значение. Изменения записываются только при нажатии «Сохранить».",
+    "qt.reference_clear_fields": "Очистить поля",
+    "qt.reference_unadded_draft": "Перед сохранением добавьте новый опорный пик или очистите поля.",
     "qt.reference_invalid": "Строка {row}: укажите название и конечное числовое значение 2θ.",
     "qt.reference_duplicate": "Строка {row}: название «{name}» уже существует. Укажите другое название или измените существующую запись.",
     "text.view_along_h_k_l_normal": "Вид вдоль нормали к (h k l)",
@@ -459,6 +461,16 @@ STRINGS: dict[str, str] = {
     "qt.correction_saved": "Сдвинутые данные сохранены в {name}.",
     "qt.correction_peak_aligned": "Центр пика {centre}° совмещён с {target}°; сдвиг X {shift}°.",
     "qt.radiation_other": "Другое…",
+    "workspace.new": "Открыть новую",
+    "workspace.duplicate": "Дублировать",
+    "workspace.close": "Закрыть",
+    "workspace.close_last": "Должна оставаться хотя бы одна вкладка каждого типа.",
+    "workspace.close_unsaved": "Закрыть вкладку «{title}»? Несохранённые результаты обработки и анализа этой вкладки будут потеряны. Исходники останутся в Project data.",
+    "qt.debug_transparency": "Прозрачность 3D",
+    "qt.debug_oit_rotate": "Weighted Blended OIT при вращении",
+    "qt.debug_oit_always": "Weighted Blended OIT постоянно",
+    "qt.debug_oit_note": "Применяется ко всем 3D-видам в цветном режиме. Постоянный режим имеет приоритет. Настройки сохраняются между запусками программы.",
+    "workspace.limit": "В проекте может быть не более 256 вкладок.",
 }
 
 __all__ = ["STRINGS"]

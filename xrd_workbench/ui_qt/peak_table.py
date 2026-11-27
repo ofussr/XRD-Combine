@@ -19,6 +19,18 @@ from ..models.analysis import CompanionProposal, SessionPeak
 
 
 PEAK_COLOURS = {"primary": "#888888", "ka2": "#bc7512", "kb": "#7c4ab2"}
+UNREFINED_COLOUR = "#9e9e9e"
+FILL_COLUMN, PROFILE_COLUMN = 7, 8
+
+
+def with_error(value: float, error: float | None) -> str:
+    """'value ± error' with the error to two significant digits."""
+    if error is None or not np.isfinite(error) or error <= 0:
+        return f"{value:.5g}"
+    digits = max(0, 1 - int(np.floor(np.log10(error))))
+    if digits > 8:
+        return f"{value:.5g} ± {error:.2g}"
+    return f"{value:.{digits}f} ± {error:.{digits}f}"
 
 
 class CompanionReviewDialog(QDialog):
@@ -69,12 +81,14 @@ class PeakTableDialog(QDialog):
     clear_requested = Signal()
     add_requested = Signal()
     draw_requested = Signal()
+    redraw_requested = Signal(int)
     fit_requested = Signal()
     sum_visible_changed = Signal(bool)
     find_alpha2_requested = Signal()
     find_beta_requested = Signal()
     fill_changed = Signal(int, bool)
     assign_hkl_requested = Signal(int, str, int, int, int)
+    symmetric_changed = Signal(int, bool)
     clear_hkl_requested = Signal(int)
     index_requested = Signal()
 
@@ -85,12 +99,18 @@ class PeakTableDialog(QDialog):
         self.setModal(False)
         self.resize(880, 360)
         layout = QVBoxLayout(self)
-        self.table = QTableWidget(0, 9)
+        self.correction_label = QLabel()
+        self.correction_label.setWordWrap(True)
+        layout.addWidget(self.correction_label)
+        self.table = QTableWidget(0, 10)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.itemChanged.connect(self._item_changed)
+        self.table.itemSelectionChanged.connect(self._selection_changed)
+        self._busy = False
+        self._has_primary = False
         layout.addWidget(self.table)
         self.show_sum_check = QCheckBox()
         self.show_sum_check.setChecked(True)
@@ -99,7 +119,7 @@ class PeakTableDialog(QDialog):
         self.phases: list[tuple[str, str]] = []
         self.index_button = QPushButton()
         self.index_button.clicked.connect(self.index_requested.emit)
-        self.index_button.hide()
+        self.index_button.setEnabled(False)
         index_actions = QHBoxLayout()
         index_actions.addWidget(self.index_button)
         index_actions.addStretch(1)
@@ -111,6 +131,10 @@ class PeakTableDialog(QDialog):
         self.draw_button = QPushButton()
         self.draw_button.clicked.connect(self.draw_requested.emit)
         actions.addWidget(self.draw_button)
+        self.redraw_button = QPushButton()
+        self.redraw_button.clicked.connect(self._redraw_selected)
+        self.redraw_button.setEnabled(False)
+        actions.addWidget(self.redraw_button)
         self.fit_button = QPushButton()
         self.fit_button.clicked.connect(self.fit_requested.emit)
         actions.addWidget(self.fit_button)
@@ -153,12 +177,36 @@ class PeakTableDialog(QDialog):
             localised("Area", "Aire", "Площадь"),
             tr("text.line"),
             localised("Fill", "Remplir", "Заливка"),
+            localised("Asymmetry", "Asymétrie", "Асимметрия"),
             "hkl",
         ))
+        header = self.table.horizontalHeaderItem(PROFILE_COLUMN)
+        if header is not None:
+            header.setToolTip(localised(
+                "Checked: Do Fit may use an asymmetric (split) profile when the data "
+                "clearly need it. Unchecked: the peak stays symmetric.",
+                "Coché : Do Fit peut utiliser un profil asymétrique si les données "
+                "l'exigent nettement. Décoché : le pic reste symétrique.",
+                "Отмечено: Do Fit может выбрать асимметричный профиль, если данные "
+                "явно этого требуют. Снято: пик остаётся симметричным."))
         self.add_button.setText(localised("Add peaks", "Ajouter des pics", "Добавить пики"))
         self.draw_button.setText(localised("Draw peak", "Dessiner un pic", "Нарисовать пик"))
+        self.draw_button.setToolTip(localised(
+            "Draw a new component; it is added even under an existing peak",
+            "Dessiner une nouvelle composante, ajoutée même sous un pic existant",
+            "Нарисовать новый компонент; он добавляется, даже если под ним уже есть пик"))
+        self.redraw_button.setText(localised(
+            "Redraw selected…", "Redessiner la sélection…", "Перерисовать выбранный…"))
+        self.redraw_button.setToolTip(localised(
+            "Draw the selected peak again; it keeps its number, hkl and fill",
+            "Redessiner le pic sélectionné ; il garde son numéro, hkl et remplissage",
+            "Нарисовать выбранный пик заново; номер, hkl и заливка сохраняются"))
         self.fit_button.setText("Do Fit")
         self.index_button.setText(localised("Index cell…", "Indexer la maille…", "Индексировать ячейку…"))
+        self.index_button.setToolTip(localised(
+            "Search unit cells for the primary peaks of this measurement (Kα2 and Kβ companions are left out)",
+            "Chercher des mailles pour les pics principaux de cette mesure (compagnons Kα2 et Kβ exclus)",
+            "Поиск элементарных ячеек по основным пикам этого измерения (спутники Kα2 и Kβ не используются)"))
         self.fit_button.setToolTip(localised(
             "Refine all accepted peaks together against the shared background",
             "Réajuster ensemble tous les pics validés sur le fond commun",
@@ -182,8 +230,29 @@ class PeakTableDialog(QDialog):
         self.clear_button.setText(localised("Clear table", "Vider le tableau", "Очистить таблицу"))
         self.close_button.setText(tr("text.close"))
 
-    def set_indexation_enabled(self, enabled: bool) -> None:
-        self.index_button.setVisible(enabled)
+    def set_correction(self, text: str, pending: bool) -> None:
+        """Show whether positions include an applied or previewed correction."""
+        self.correction_label.setText(text)
+        self.correction_label.setStyleSheet(
+            "QLabel { background: #fff3cd; color: #6b4e00; padding: 3px; }" if pending else "")
+
+    def set_busy(self, busy: bool) -> None:
+        """Lock editing while this measurement is being refined."""
+        self._busy = bool(busy)
+        for button in (self.add_button, self.draw_button, self.fit_button,
+                       self.remove_button, self.clear_button):
+            button.setEnabled(not busy)
+        self.table.setEnabled(not busy)
+        self.index_button.setEnabled(not busy and self._has_primary)
+        self._selection_changed()
+
+    def _selection_changed(self) -> None:
+        self.redraw_button.setEnabled(not self._busy and self._selected_number() is not None)
+
+    def _redraw_selected(self) -> None:
+        number = self._selected_number()
+        if number is not None:
+            self.redraw_requested.emit(number)
 
     def refresh(self, peaks: tuple[SessionPeak, ...], item, *, wavelength: float,
                 display_mode: str, copper: bool, alpha2_available: bool,
@@ -213,22 +282,52 @@ class PeakTableDialog(QDialog):
                 f"{phase_names.get(uid, uid)} ({h} {k} {l})"
                 for uid, h, k, l in peak.hkl_assignments
             )
+            errors = peak.errors if peak.refined else {}
+            x_factor, y_factor = abs(item.x_scale), abs(item.y_factor)
+
+            def scaled(name, factor):
+                error = errors.get(name)
+                return None if error is None else error * factor
+
+            centre_text = f"{position(peak):.5f}"
+            if (errors.get("center") and not (display_mode == "d"
+                                              and is_two_theta(peak.axis_name))):
+                centre_text = with_error(position(peak), scaled("center", x_factor))
+            if peak.asymmetry is not None:
+                shape_text = localised(f"left/right {peak.asymmetry:.2f}",
+                                       f"gauche/droite {peak.asymmetry:.2f}",
+                                       f"лев./прав. {peak.asymmetry:.2f}")
+            else:
+                shape_text = ""
             values = (
-                str(row + 1), peak.axis_name, f"{position(peak):.5f}",
-                f"{peak.source_height * item.y_factor:.5g}",
-                f"{peak.source_fwhm * abs(item.x_scale):.5g}",
-                f"{peak.source_area * item.y_factor * abs(item.x_scale):.5g}", label,
-                "", assignments,
+                str(row + 1), peak.axis_name, centre_text,
+                with_error(peak.source_height * item.y_factor, scaled("height", y_factor)),
+                with_error(peak.source_fwhm * x_factor, scaled("fwhm", x_factor)),
+                with_error(peak.source_area * item.y_factor * x_factor,
+                           scaled("area", y_factor * x_factor)), label,
+                "", shape_text, assignments,
             )
             for column, value in enumerate(values):
                 cell = QTableWidgetItem(value)
                 if column == 0:
                     cell.setData(Qt.ItemDataRole.UserRole, peak.number)
-                if column == 7:
+                if column == FILL_COLUMN:
                     cell.setFlags(cell.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                     cell.setCheckState(Qt.CheckState.Checked if peak.filled
                                        else Qt.CheckState.Unchecked)
-                if peak.kind != "primary":
+                if column == PROFILE_COLUMN:
+                    cell.setFlags(cell.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    cell.setCheckState(Qt.CheckState.Unchecked if peak.symmetric_only
+                                       else Qt.CheckState.Checked)
+                if not peak.refined:
+                    grey = QColor(UNREFINED_COLOUR)
+                    grey.setAlpha(70)
+                    cell.setBackground(QBrush(grey))
+                    cell.setToolTip(localised(
+                        "Not refined yet: press Do Fit.",
+                        "Pas encore ajusté : cliquez sur Do Fit.",
+                        "Ещё не уточнён: нажмите Do Fit."))
+                elif peak.kind != "primary":
                     colour = QColor(PEAK_COLOURS[peak.kind])
                     tint = QColor(colour)
                     tint.setAlpha(35)
@@ -254,6 +353,8 @@ class PeakTableDialog(QDialog):
         ))
         self.clear_button.setEnabled(bool(own_peaks))
         self.remove_button.setEnabled(bool(own_peaks))
+        self._has_primary = any(peak.kind == "primary" for peak in own_peaks)
+        self.index_button.setEnabled(not self._busy and self._has_primary)
         self.assign_button.setEnabled(bool(own_peaks) and bool(self.phases))
         self.clear_hkl_button.setEnabled(bool(own_peaks))
         self.show_sum_check.setEnabled(bool(own_peaks))
@@ -265,16 +366,23 @@ class PeakTableDialog(QDialog):
 
     def _selected_number(self) -> int | None:
         row = self.table.currentRow()
-        cell = self.table.item(row, 0) if row >= 0 else None
+        if row < 0 or not self.table.selectionModel().isRowSelected(row):
+            return None
+        cell = self.table.item(row, 0)
         return int(cell.data(Qt.ItemDataRole.UserRole)) if cell is not None else None
 
     def _item_changed(self, cell: QTableWidgetItem) -> None:
-        if cell.column() != 7:
+        if cell.column() not in (FILL_COLUMN, PROFILE_COLUMN):
             return
         identifier = self.table.item(cell.row(), 0)
-        if identifier is not None:
-            self.fill_changed.emit(int(identifier.data(Qt.ItemDataRole.UserRole)),
-                                   cell.checkState() == Qt.CheckState.Checked)
+        if identifier is None:
+            return
+        number = int(identifier.data(Qt.ItemDataRole.UserRole))
+        checked = cell.checkState() == Qt.CheckState.Checked
+        if cell.column() == FILL_COLUMN:
+            self.fill_changed.emit(number, checked)
+        else:
+            self.symmetric_changed.emit(number, not checked)
 
     def _assign_hkl(self) -> None:
         number = self._selected_number()

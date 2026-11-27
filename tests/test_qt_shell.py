@@ -283,8 +283,12 @@ class QtWindowTests(unittest.TestCase):
         self.application.processEvents()
         self.assertEqual(
             structures.radiation_selector.combo.currentData(),
-            "cu_ka12",
+            "cu_ka1",
         )
+        self.assertEqual({row.radiation for row in structures.reflection_table.rows}, {"Cu Kα1"})
+        structures.radiation_selector.combo.setCurrentIndex(
+            structures.radiation_selector.combo.findData("cu_ka12"))
+        self.application.processEvents()
         self.assertEqual(
             {row.radiation for row in structures.reflection_table.rows},
             {"Cu Kα1", "Cu Kα2"},

@@ -34,7 +34,8 @@ from ..localization import localised, tr
 from ..models.cell_phase import CellPhaseDocument
 from ..models.project import CELL_PHASE, CIF, POLE_DATA, RSM_DATA, SCAN, ProjectDocument
 from ..space_groups import (BY_HALL_NUMBER, CRYSTAL_SYSTEMS, SETTINGS,
-                            cell_parameter_rules, setting_from_user_text)
+                            cell_parameter_rules, default_indexed_setting,
+                            setting_from_user_text)
 from ..services.project_files import SUPPORTED_SUFFIXES
 
 
@@ -60,7 +61,8 @@ class CellPhaseDialog(QDialog):
     """Qt editor for an atom-free phase already supported by the core."""
 
     def __init__(self, parent=None, initial: CellPhaseDocument | None = None, *,
-                 initial_cell=None, initial_name: str = "") -> None:
+                 initial_cell=None, initial_name: str = "", initial_system: str | None = None,
+                 initial_centring: str = "P") -> None:
         super().__init__(parent)
         self.result_document: CellPhaseDocument | None = None
         self.setWindowTitle(tr("text.cell_parameter_phase"))
@@ -71,12 +73,22 @@ class CellPhaseDialog(QDialog):
         self.name_edit = QLineEdit(initial.name if initial else initial_name)
         form.addRow(tr("text.name_2"), self.name_edit)
 
+        defaults = initial.cell if initial else (initial_cell or (5.0, 5.0, 5.0, 90.0, 90.0, 90.0))
+        indexed_system = initial_system if initial is None and initial_system in CRYSTAL_SYSTEMS else None
+        if initial is not None:
+            setting = initial.setting
+        elif indexed_system is not None:
+            setting = default_indexed_setting(indexed_system, defaults, centring=initial_centring)
+            if setting is not None:
+                indexed_system = setting.crystal_system
+        else:
+            setting = BY_HALL_NUMBER[1]
+
         self.group_combo = QComboBox()
         self.group_combo.setEditable(True)
         self.group_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.group_combo.addItems([setting.label for setting in SETTINGS])
-        setting = initial.setting if initial else BY_HALL_NUMBER[1]
-        self.group_combo.setCurrentText(setting.label)
+        self.group_combo.setCurrentText(setting.label if setting is not None else "")
         form.addRow(tr("text.space_group"), self.group_combo)
 
         systems = QWidget()
@@ -97,6 +109,8 @@ class CellPhaseDialog(QDialog):
             check.toggled.connect(self._filter_groups)
             systems_layout.addWidget(check, index // 4, index % 4)
             self.system_checks[system] = check
+        if indexed_system is not None:
+            self.system_checks[indexed_system].setChecked(True)
         form.addRow(localised("Filter systems", "Filtrer les systèmes", "Фильтр систем"), systems)
         help_label = QLabel(tr("text.enter_a_number_symbol_or_hall_n"))
         help_label.setWordWrap(True)
@@ -105,7 +119,6 @@ class CellPhaseDialog(QDialog):
 
         cell_box = QGroupBox(tr("text.cell"))
         cell_layout = QGridLayout(cell_box)
-        defaults = initial.cell if initial else (initial_cell or (5.0, 5.0, 5.0, 90.0, 90.0, 90.0))
         self.cell_inputs: list[FlexibleDoubleSpinBox] = []
         for column, (label, value) in enumerate(
             zip(("a, Å", "b, Å", "c, Å", "α, °", "β, °", "γ, °"), defaults)
@@ -123,13 +136,14 @@ class CellPhaseDialog(QDialog):
             cell_layout.addWidget(field, 1, column)
         layout.addWidget(cell_box)
 
-        self._cell_rules = cell_parameter_rules(setting)
+        self._cell_rules = tuple(range(6))
         for field in self.cell_inputs:
             field.valueChanged.connect(self._update_dependent_fields)
         self.group_combo.currentIndexChanged.connect(self._group_changed)
         self.group_combo.activated.connect(self._group_changed)
         self.group_combo.lineEdit().editingFinished.connect(self._group_changed)
-        self._apply_setting_constraints(setting)
+        if setting is not None:
+            self._apply_setting_constraints(setting)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok

@@ -115,7 +115,7 @@ Si1 Si 0 0 0
 """
 
 
-NON_P1_WITHOUT_OPERATIONS = """\
+AMBIGUOUS_CIF_WITHOUT_OPERATIONS = """\
 data_bad
 _cell_length_a 4
 _cell_length_b 4
@@ -123,8 +123,8 @@ _cell_length_c 4
 _cell_angle_alpha 90
 _cell_angle_beta 90
 _cell_angle_gamma 90
-_space_group_name_H-M_alt 'P m -3 m'
-_space_group_IT_number 221
+_space_group_name_H-M_alt 'F d -3 m'
+_space_group_IT_number 227
 loop_
 _atom_site_label
 _atom_site_type_symbol
@@ -858,17 +858,17 @@ class CoreTests(unittest.TestCase):
         self.assertIn("ligne CIF 1", str(caught.exception))
         self.assertNotRegex(str(caught.exception), r"[А-Яа-я]")
 
-    def test_non_p1_without_operations_is_rejected_in_table(self) -> None:
+    def test_ambiguous_cif_without_operations_is_rejected_in_table(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "bad.cif"
-            path.write_text(NON_P1_WITHOUT_OPERATIONS, encoding="utf-8")
+            path.write_text(AMBIGUOUS_CIF_WITHOUT_OPERATIONS, encoding="utf-8")
             with self.assertRaises(ValueError):
                 load_cif_document(path)
 
-    def test_non_p1_without_operations_is_rejected_in_pole_tool(self) -> None:
+    def test_ambiguous_cif_without_operations_is_rejected_in_pole_tool(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "bad.cif"
-            path.write_text(NON_P1_WITHOUT_OPERATIONS, encoding="utf-8")
+            path.write_text(AMBIGUOUS_CIF_WITHOUT_OPERATIONS, encoding="utf-8")
             with self.assertRaises(ValueError):
                 Crystal.from_cif(read_cif_data(path))
 
