@@ -1,11 +1,15 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""Windows one-directory build with an early, image-only startup splash."""
+"""One-directory build with an early startup splash on Windows."""
 
+import os
 from pathlib import Path
+import sys
+
 from PyInstaller.utils.hooks import collect_all
 
 
-project = Path(SPECPATH).resolve()
+project = Path(os.environ.get("XRD_COMBINE_SOURCE_DIR", SPECPATH)).resolve()
+with_splash = sys.platform == "win32"
 resources = project / "xrd_workbench" / "resources"
 runtime_files = (
     "xrd_combine.ico",
@@ -37,22 +41,27 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=[] if with_splash else ["pyi_splash"],
     noarchive=False,
 )
 pyz = PYZ(a.pure)
-splash = Splash(
-    str(resources / "startup_splash.png"),
-    binaries=a.binaries,
-    datas=a.datas,
-    max_img_size=(650, 434),
-    text_pos=None,
-    center="active",
-)
+splash_targets = ()
+splash_binaries = ()
+if with_splash:
+    splash = Splash(
+        str(resources / "startup_splash.png"),
+        binaries=a.binaries,
+        datas=a.datas,
+        max_img_size=(650, 434),
+        text_pos=None,
+        center="active",
+    )
+    splash_targets = (splash,)
+    splash_binaries = (splash.binaries,)
 exe = EXE(
     pyz,
     a.scripts,
-    splash,
+    *splash_targets,
     [],
     exclude_binaries=True,
     name="XRD Combine",
@@ -64,6 +73,6 @@ coll = COLLECT(
     exe,
     a.binaries,
     a.datas,
-    splash.binaries,
+    *splash_binaries,
     name="XRD Combine",
 )
