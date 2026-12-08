@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   build:
-    name: Build ${{ matrix.label }} x64
+    name: Build ${{ matrix.label }} ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -22,10 +22,27 @@ jobs:
         include:
           - label: Windows
             runner: windows-2025
+            arch: x64
+          - label: Windows
+            runner: windows-11-arm
+            arch: arm64
           - label: Linux
             runner: ubuntu-24.04
+            arch: x64
+          - label: Linux
+            runner: ubuntu-24.04-arm
+            arch: arm64
+          - label: macOS
+            runner: macos-15-intel
+            arch: x64
+          - label: macOS
+            runner: macos-15
+            arch: arm64
     env:
       XRD_COMBINE_SOURCE_DIR: ${{ github.workspace }}/source
+      XRD_PACKAGE_ARCH: ${{ matrix.arch }}
+      XRD_SPGLIB_VERSION: '2.8.0'
+      XRD_UNIT_CELL_GUI_VERSION: '0.3.2'
     steps:
       - name: Check out packaging configuration
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -47,7 +64,7 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-          architecture: x64
+          architecture: ${{ matrix.arch }}
           cache: pip
           cache-dependency-path: source/requirements.txt
 
@@ -60,12 +77,43 @@ jobs:
             libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 \
             libxcb-keysyms1 libxcb-render-util0 libxcb-xinerama0 libxcb-xinput0
 
+      - name: Build the missing spglib wheel for macOS Intel
+        if: runner.os == 'macOS' && matrix.arch == 'x64'
+        shell: bash
+        run: |
+          CC="$(xcrun --find clang)"
+          CXX="$(xcrun --find clang++)"
+          export CC CXX MACOSX_DEPLOYMENT_TARGET=14.0
+          python -m pip wheel --no-deps --only-binary=:all: --no-binary=spglib \
+            --wheel-dir "$RUNNER_TEMP/xrd-wheels" "spglib==$XRD_SPGLIB_VERSION"
+
       - name: Install dependencies from wheels
-        run: >-
-          python -m pip install --only-binary=:all: -r source/requirements.txt pyinstaller==6.22.3
+        shell: bash
+        run: |
+          wheelhouse=()
+          if [[ -d "$RUNNER_TEMP/xrd-wheels" ]]; then
+            wheelhouse=(--find-links "$RUNNER_TEMP/xrd-wheels")
+          fi
+          python -m pip install "${wheelhouse[@]}" --only-binary=:all: -r source/requirements.txt \
+            "spglib==$XRD_SPGLIB_VERSION" "unit-cell-gui==$XRD_UNIT_CELL_GUI_VERSION" pyinstaller==6.22.3
 
       - name: Check installed dependencies
-        run: python -m pip check
+        shell: bash
+        run: |
+          python -m pip check
+          python - <<'PY'
+          import importlib
+          import os
+          import platform
+
+          expected = os.environ["XRD_PACKAGE_ARCH"]
+          names = {"x64": {"x86_64", "amd64"}, "arm64": {"arm64", "aarch64"}}
+          actual = platform.machine().lower()
+          if actual not in names[expected]:
+              raise SystemExit(f"Python architecture: expected {expected}, got {actual}")
+          for name in ("PySide6.QtWidgets", "scipy.optimize", "spglib", "unit_cell_gui._ucg_native"):
+              importlib.import_module(name)
+          PY
 
       - name: Build XRD Combine
         env:
@@ -95,15 +143,41 @@ jobs:
             }
           }
 
-          $archive = Join-Path $env:GITHUB_WORKSPACE "XRD.Combine.$version.windows.pyinstaller.zip"
+          $expectedMachine = if ($env:XRD_PACKAGE_ARCH -eq 'arm64') { 0xAA64 } else { 0x8664 }
+          $extension = Get-ChildItem -LiteralPath $dist -Recurse -File -Filter '_ucg_native*.pyd' | Select-Object -First 1
+          foreach ($binary in @((Join-Path $dist 'XRD Combine.exe'), $extension.FullName)) {
+            $reader = [System.IO.BinaryReader]::new([System.IO.File]::OpenRead($binary))
+            try {
+              $reader.BaseStream.Position = 0x3c
+              $header = $reader.ReadUInt32()
+              $reader.BaseStream.Position = $header
+              if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne $expectedMachine) {
+                throw "Unexpected PE architecture: $binary"
+              }
+            } finally {
+              $reader.Dispose()
+            }
+          }
+
+          $archive = Join-Path $env:GITHUB_WORKSPACE "XRD.Combine.$version.windows-$env:XRD_PACKAGE_ARCH.pyinstaller.zip"
           [System.IO.Compression.ZipFile]::CreateFromDirectory(
             $dist, $archive, [System.IO.Compression.CompressionLevel]::Optimal, $true
           )
+          $unpacked = Join-Path $env:RUNNER_TEMP 'xrd-windows-package'
+          Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
+          $exe = Join-Path $unpacked 'XRD Combine/XRD Combine.exe'
+          $probe = Start-Process -FilePath $exe -ArgumentList '--version' -PassThru
+          if (-not $probe.WaitForExit(30000)) {
+            Stop-Process -Id $probe.Id -Force
+            throw 'The packaged application timed out'
+          }
+          if ($probe.ExitCode -ne 0) { throw "Packaged executable exited with code $($probe.ExitCode)" }
+
           $source = git -C source rev-parse HEAD
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value @(
-            "XRD Combine $version (Windows x64)",
+            "XRD Combine $version (Windows $env:XRD_PACKAGE_ARCH)",
             "",
             "Source commit: $source",
             "ZIP SHA-256: $hash"
@@ -135,7 +209,17 @@ jobs:
             fi
           done
 
-          archive="$GITHUB_WORKSPACE/XRD.Combine.$version.linux-x86_64.pyinstaller.tar.gz"
+          case "$XRD_PACKAGE_ARCH" in
+            x64) package_arch=x86_64; machine='Advanced Micro Devices X86-64' ;;
+            arm64) package_arch=aarch64; machine='AArch64' ;;
+            *) exit 1 ;;
+          esac
+          extension=$(find "$dist" -type f -name '_ucg_native*.so' -print -quit)
+          for binary in "$dist/XRD Combine" "$extension"; do
+            LC_ALL=C readelf -h "$binary" | grep -Eq "Machine:[[:space:]]+$machine$"
+          done
+
+          archive="$GITHUB_WORKSPACE/XRD.Combine.$version.linux-$package_arch.pyinstaller.tar.gz"
           tar -czf "$archive" -C dist 'XRD Combine'
           unpacked=$(mktemp -d)
           trap 'rm -rf -- "$unpacked"' EXIT
@@ -146,14 +230,53 @@ jobs:
           fi
           source_sha=$(git -C source rev-parse HEAD)
           hash=$(sha256sum -- "$archive")
-          printf 'XRD Combine %s (Linux x64)\n\nSource commit: %s\nArchive SHA-256: %s\n' \
-            "$version" "$source_sha" "$(cut -d ' ' -f 1 <<< "$hash")" >> "$GITHUB_STEP_SUMMARY"
+          printf 'XRD Combine %s (Linux %s)\n\nSource commit: %s\nArchive SHA-256: %s\n' \
+            "$version" "$XRD_PACKAGE_ARCH" "$source_sha" "$(cut -d ' ' -f 1 <<< "$hash")" >> "$GITHUB_STEP_SUMMARY"
+          printf 'archive=%s\n' "$archive" >> "$GITHUB_OUTPUT"
+
+      - name: Verify and zip the macOS app
+        id: macos_package
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          version=$(python source/run_xrd_combine.py --version)
+          if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?$ ]]; then
+            printf 'Unexpected XRD Combine version: %s\n' "$version" >&2
+            exit 1
+          fi
+          case "$XRD_PACKAGE_ARCH" in
+            x64) package_arch=x86_64 ;;
+            arm64) package_arch=arm64 ;;
+            *) exit 1 ;;
+          esac
+
+          archive="$GITHUB_WORKSPACE/XRD.Combine.$version.macos-$package_arch.pyinstaller.zip"
+          ditto -c -k --keepParent 'dist/XRD Combine.app' "$archive"
+          unpacked=$(mktemp -d)
+          trap 'rm -rf -- "$unpacked"' EXIT
+          ditto -x -k "$archive" "$unpacked"
+          app="$unpacked/XRD Combine.app"
+          exe="$app/Contents/MacOS/XRD Combine"
+          for file in LICENSE THIRD_PARTY_NOTICES.txt pivo.json startup_splash.png; do
+            test -f "$app/Contents/Resources/$file"
+          done
+          extension=$(find "$app/Contents/Frameworks" -type f -name '_ucg_native*.so' -print -quit)
+          test -n "$extension"
+          test -n "$(find "$app/Contents/Frameworks" -type f -name 'libqcocoa.dylib' -print -quit)"
+          lipo -verify_arch "$package_arch" "$exe"
+          lipo -verify_arch "$package_arch" "$extension"
+          codesign --verify --deep --strict "$app"
+          test "$("$exe" --version)" = "$version"
+          source_sha=$(git -C source rev-parse HEAD)
+          hash=$(shasum -a 256 "$archive")
+          printf 'XRD Combine %s (macOS %s)\n\nSource commit: %s\nArchive SHA-256: %s\n' \
+            "$version" "$package_arch" "$source_sha" "$(cut -d ' ' -f 1 <<< "$hash")" >> "$GITHUB_STEP_SUMMARY"
           printf 'archive=%s\n' "$archive" >> "$GITHUB_OUTPUT"
 
       - name: Upload desktop package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: ${{ steps.windows_package.outputs.zip || steps.linux_package.outputs.archive }}
+          path: ${{ steps.windows_package.outputs.zip || steps.linux_package.outputs.archive || steps.macos_package.outputs.archive }}
           archive: false
           if-no-files-found: error
           retention-days: 14

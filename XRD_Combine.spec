@@ -3,6 +3,8 @@
 
 import os
 from pathlib import Path
+import runpy
+import sys
 
 from PyInstaller.utils.hooks import collect_all
 
@@ -51,8 +53,8 @@ exe = EXE(
     exclude_binaries=True,
     name="XRD Combine",
     console=False,
-    contents_directory=".",
-    icon=str(resources / "xrd_combine.ico"),
+    contents_directory="_internal" if sys.platform == "darwin" else ".",
+    icon=str(resources / "xrd_combine.ico") if sys.platform == "win32" else None,
 )
 coll = COLLECT(
     exe,
@@ -60,3 +62,14 @@ coll = COLLECT(
     a.datas,
     name="XRD Combine",
 )
+
+if sys.platform == "darwin":
+    version = runpy.run_path(str(project / "xrd_workbench" / "version.py"))["APP_VERSION"]
+    app = BUNDLE(
+        coll,
+        name="XRD Combine.app",
+        icon=str(resources / "xrd_combine.png"),
+        bundle_identifier="io.github.ofussr.xrd-combine",
+        version=version,
+        info_plist={"NSHighResolutionCapable": True},
+    )
