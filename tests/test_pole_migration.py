@@ -441,7 +441,7 @@ class PoleQtIntegrationTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as directory:
                 target = Path(directory) / 'experimental.png'
                 with patch(
-                    'xrd_workbench.ui_qt.pyqtgraph_experimental.'
+                    'xrd_workbench.ui_qt.plot_export.'
                     'QFileDialog.getSaveFileName',
                     return_value=(str(target), 'PNG (*.png)'),
                 ):

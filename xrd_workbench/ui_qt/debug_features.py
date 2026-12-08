@@ -2,6 +2,8 @@
 
 from PySide6.QtCore import QObject, QSettings, Signal
 
+from ..services.timings import TimingRecorder
+
 WBOIT_ROTATE_KEY = "debug/weighted_blended_oit_when_rotate"
 WBOIT_ALWAYS_KEY = "debug/weighted_blended_oit"
 
@@ -11,6 +13,7 @@ class DebugFeatures(QObject):
 
     def __init__(self, settings=None, parent=None):
         super().__init__(parent)
+        self.timings = TimingRecorder()
         self.settings = settings if settings is not None else QSettings("XRD Combine", "XRD Combine")
         # Indexing is always available since 3.0.3rc1; a value saved under the
         # former "debug/indexation_enabled" key is no longer read.

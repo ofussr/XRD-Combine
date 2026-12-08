@@ -5,7 +5,8 @@ from __future__ import annotations
 import cmath
 import math
 from collections import defaultdict
-from typing import Iterable, Sequence
+from functools import lru_cache
+from typing import Callable, Iterable, Sequence
 
 import numpy as np
 
@@ -124,11 +125,14 @@ def _structure_factor_squared(
     d: float,
     atoms: Iterable[DiffractionAtom],
     factors: ScatteringFactors,
+    *,
+    atomic_factor: Callable[[str, float], float] | None = None,
 ) -> float:
     s = 1.0 / (2.0 * d)
     total = 0j
     for atom in atoms:
-        f0 = _atomic_factor(atom.element, s, factors)
+        f0 = (_atomic_factor(atom.element, s, factors) if atomic_factor is None
+              else atomic_factor(atom.element, s))
         debye_waller = math.exp(-max(0.0, atom.b_iso) * s * s)
         phase = 2.0 * math.pi * (h * atom.x + k * atom.y + l * atom.z)
         total += atom.occupancy * f0 * debye_waller * cmath.exp(1j * phase)
@@ -298,6 +302,12 @@ def calculate_reflections(
     grouped: dict[float, dict[str, object]] = {}
     max_single_f2 = 0.0
     candidates: list[tuple[int, int, int, float, float]] = []
+
+    @lru_cache(maxsize=8192)
+    def atomic_factor(element: str, s: float) -> float:
+        # Scoped to this calculation and keyed by the exact scattering coordinate.
+        return _atomic_factor(element, s, factors)
+
     for h in range(-limits[0], limits[0] + 1):
         for k in range(-limits[1], limits[1] + 1):
             for l in range(-limits[2], limits[2] + 1):
@@ -310,7 +320,7 @@ def calculate_reflections(
                 if d < d_min * (1.0 - 1e-10):
                     continue
                 f2 = _structure_factor_squared(
-                    h, k, l, d, structure.atoms, factors
+                    h, k, l, d, structure.atoms, factors, atomic_factor=atomic_factor,
                 )
                 max_single_f2 = max(max_single_f2, f2)
                 candidates.append((h, k, l, d, f2))

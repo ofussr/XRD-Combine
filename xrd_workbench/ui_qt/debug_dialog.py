@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -12,18 +14,21 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
 )
 
 from ..file_associations import ASSOCIATION_SUFFIXES, WindowsFileAssociations
-from ..localization import localised, tr
+from ..localization import tr
+from ..services.timings import TimingRecorder
+from ..version import APP_VERSION
 from .plot_renderer import PLOT_RENDERER_KEYS, pyqtgraph_available
 from .transparency_dialog import TransparencyControls
 
 
 class DebugDialog(QDialog):
-    """Diagnostic rendering controls."""
+    """Diagnostic options for rendering and computation."""
 
     def __init__(
         self,
@@ -33,6 +38,7 @@ class DebugDialog(QDialog):
         file_associations: WindowsFileAssociations | None = None,
         weighted_blended_oit_when_rotate: bool = False,
         weighted_blended_oit: bool = False,
+        timings: TimingRecorder | None = None,
     ) -> None:
         super().__init__(parent)
         self.renderer_controller = renderer_controller
@@ -63,6 +69,18 @@ class DebugDialog(QDialog):
         self.oit_always_check = self.transparency_controls.oit_always_check
         oit_layout.addWidget(self.transparency_controls)
         root.addWidget(oit_box)
+
+        self.timings = timings if timings is not None else TimingRecorder()
+        timing_box = QGroupBox(tr("qt.debug_timings"))
+        timing_layout = QVBoxLayout(timing_box)
+        self.timing_check = QCheckBox(tr("qt.debug_timings_enable"))
+        self.timing_check.setChecked(self.timings.enabled)
+        self.timing_check.setToolTip(tr("qt.debug_timings_hint"))
+        timing_layout.addWidget(self.timing_check)
+        timing_button = QPushButton(tr("qt.debug_timings_report"))
+        timing_button.clicked.connect(self._show_timings)
+        timing_layout.addWidget(timing_button)
+        root.addWidget(timing_box)
 
         self.file_associations = file_associations or WindowsFileAssociations()
         association_box = QGroupBox(tr("qt.debug_file_associations"))
@@ -124,6 +142,38 @@ class DebugDialog(QDialog):
 
     def selected_render_policy(self) -> dict:
         return self.transparency_controls.selected_render_policy()
+
+    def _show_timings(self) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle(tr("qt.debug_timings"))
+        dialog.resize(640, 450)
+        layout = QVBoxLayout(dialog)
+        note = QLabel(tr("qt.debug_timings_note"))
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        entries = self.timings.entries()
+        # Stable operation names and decimal format make reports comparable
+        # across machines and independent of the application's language.
+        lines = [f"XRD Combine {APP_VERSION}"]
+        for entry in reversed(entries):
+            counts = ", ".join(f"{key}={value}" for key, value in entry.counts)
+            lines.extend(("", f"{entry.operation}: {entry.nanoseconds / 1e9:.3f} s"
+                              f" [{entry.status}]" + (f"  {counts}" if counts else "")))
+            for sample in sorted(entry.stages, key=lambda span: -span.nanoseconds):
+                lines.append(f"  {sample.name}: {sample.nanoseconds / 1e9:.3f} s"
+                             f"  ({sample.calls}×)")
+        text = QPlainTextEdit()
+        text.setReadOnly(True)
+        text.setPlainText("\n".join(lines) if entries else tr("qt.debug_timings_empty"))
+        layout.addWidget(text)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.button(QDialogButtonBox.StandardButton.Close).setText(tr("text.close"))
+        copy = buttons.addButton(tr("qt.debug_timings_copy"), QDialogButtonBox.ButtonRole.ActionRole)
+        copy.setEnabled(bool(entries))
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(text.toPlainText()))
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
 
     def _refresh_file_association_status(self) -> None:
         try:

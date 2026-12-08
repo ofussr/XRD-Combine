@@ -171,7 +171,7 @@ class SessionActions:
         if not tab:
             self._project_path = path.resolve()
         self._remember_workspace_results([self.current_workspace()] if tab else self.project.instances)
-        self.statusBar().showMessage(tr('session.saved', path=str(path)), 8000)
+        self.project_panel.show_status_message(tr('session.saved', path=str(path)))
         return True
 
     def open_project(self, path=None, *, resolver=None):
@@ -208,7 +208,7 @@ class SessionActions:
             return False
         if not tab:
             self._project_path = Path(path).resolve()
-        self.statusBar().showMessage(tr('session.loaded', path=str(path)), 8000)
+        self.project_panel.show_status_message(tr('session.loaded', path=str(path)))
         if loaded.warnings:
             QMessageBox.warning(self, tr('session.source_warning'), '\n\n'.join(loaded.warnings[:12]))
         return True

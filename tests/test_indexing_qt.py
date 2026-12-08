@@ -209,6 +209,77 @@ class IndexingQtTests(unittest.TestCase):
         assignments = [p.hkl_assignments for p in self.store.analysis.peaks]
         self.assertTrue(all(len(values) == 1 and values[0][0] == phases[0].uid for values in assignments))
 
+    def test_debug_timings_capture_boultif_louer_without_changing_results(self):
+        dialog = self.open_indexing()
+        self.configure_silicon(dialog)
+        recorder = self.window.debug_features.timings
+        self.assertFalse(recorder.enabled)
+
+        dialog.start()
+        self.wait_until(lambda: dialog._future is None)
+        without_timings = dialog.result
+        self.assertIsNotNone(without_timings, dialog.status.text())
+        self.assertEqual(recorder.entries(), ())
+
+        recorder.enabled = True
+        dialog.start()
+        self.wait_until(lambda: dialog._future is None)
+        self.assertEqual(dialog.result, without_timings)
+        with_timings, = recorder.entries()
+        self.assertEqual(with_timings.operation, "indexing.boultif_louer")
+        self.assertEqual(with_timings.status, without_timings.diagnostics["search_status"])
+        self.assertEqual(dict(with_timings.counts)["peaks"], 11)
+        self.assertEqual(dict(with_timings.counts)["candidates"], len(without_timings.candidates))
+        self.assertGreater(dict(with_timings.counts)["domains"], 0)
+        self.assertTrue({"boultif_louer.search.cubic", "boultif_louer.subdivide_domains",
+                         "boultif_louer.test_candidates", "indexing.prepare_candidates"}
+                        <= {entry.name for entry in with_timings.stages})
+
+    def test_debug_timings_capture_visser_stages(self):
+        from xrd_workbench.indexing.indexing_visser import VisserSettings
+        from xrd_workbench.indexing.models import IndexingRequest, Peak
+        from xrd_workbench.services.timings import TimingRecorder
+        from xrd_workbench.ui_qt.indexing_dialog import _run_indexing_worker
+
+        recorder = TimingRecorder()
+        recorder.enabled = True
+        peaks = tuple(Peak(angle, uncertainty=.002) for angle in NIST_SI_ANGLES)
+        request = IndexingRequest(
+            peaks, "visser", "two_theta", NIST_SI_WAVELENGTH,
+            VisserSettings(best_zones=3, max_cell_length=15.),
+        )
+        result = _run_indexing_worker(request, Event(), None, recorder)
+        self.assertTrue(result.candidates)
+        visser, = recorder.entries()
+        self.assertEqual(visser.operation, "indexing.visser")
+        self.assertEqual(visser.status, "zone_search")
+        self.assertGreater(dict(visser.counts)["lattices"], 0)
+        self.assertTrue({"visser.find_zones", "visser.combine_zones", "visser.test_lattices",
+                         "indexing.prepare_candidates"} <= {entry.name for entry in visser.stages})
+        self.assertTrue(all(0 <= entry.nanoseconds <= visser.nanoseconds
+                            for entry in visser.stages))
+
+    def test_debug_timings_keep_the_domain_limit_as_the_result_status(self):
+        from xrd_workbench.indexing import dichotomy
+
+        dialog = self.open_indexing()
+        self.configure_silicon(dialog)
+        recorder = self.window.debug_features.timings
+        recorder.enabled = True
+
+        def exhaust_budget(*args, stats, **kwargs):
+            stats.boxes += 1000
+            raise dichotomy.SearchAborted()
+
+        with patch.object(dichotomy, "search", side_effect=exhaust_budget):
+            dialog.start()
+            self.wait_until(lambda: dialog._future is None)
+        self.assertIsNotNone(dialog.result, dialog.status.text())
+        self.assertEqual(dialog.result.diagnostics["search_status"], "domain_limit")
+        timing, = recorder.entries()
+        self.assertEqual(timing.status, "domain_limit")
+        self.assertEqual(dict(timing.counts)["domains"], 1000)
+
     def test_report_records_completed_search_and_rejects_stale_results(self):
         dialog = self.open_indexing()
         self.assertFalse(dialog.report_button.isEnabled())
@@ -354,6 +425,8 @@ class IndexingQtTests(unittest.TestCase):
         dialog.start()
         self.wait_until(lambda: dialog._future is None)
         self.assertTrue(dialog.create_button.isEnabled())
+        recorder = self.window.debug_features.timings
+        recorder.enabled = True
         started = Event()
         def waiting(request, cancel, progress=None):
             started.set()
@@ -372,6 +445,7 @@ class IndexingQtTests(unittest.TestCase):
             self.assertEqual(dialog.candidate_table.rowCount(), 0)
             dialog.cancel_button.click()
             self.wait_until(lambda: dialog._future is None)
+        self.assertEqual(recorder.entries()[-1].status, "cancelled")
         self.assertIn("Cancelled", dialog.status.text())
         self.assertIn("not completed", dialog.status.text())
         self.assertIsNone(dialog.result)
@@ -385,6 +459,7 @@ class IndexingQtTests(unittest.TestCase):
             dialog.start()
             self.wait_until(lambda: dialog._future is None)
         self.assertIsNone(dialog.result)
+        self.assertEqual(recorder.entries()[-1].status, "too_few_lines")
         self.assertNotIn("Candidates", dialog.status.text())
         self.assertIn("8", dialog.status.text())
         self.assertFalse(dialog.create_button.isEnabled())

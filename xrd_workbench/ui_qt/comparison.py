@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from .plot_toolbar import PlotToolbar
 from .pyqtgraph_viewer import PyQtGraphViewerPlot
+from .plot_export import plot_image
 from matplotlib.figure import Figure
 
 from ..bruker_raw import read_bruker_raw
@@ -952,18 +953,19 @@ class ComparisonPage(QWidget):
         source_plot: PyQtGraphViewerPlot | None = None,
     ) -> None:
         if source_plot is not None:
-            image = source_plot.graphs.grab().toImage()
-            if not image.isNull():
-                QApplication.clipboard().setImage(image)
-                return
-        buffer = io.BytesIO()
-        figure = Figure(figsize=(7, 4), dpi=150)
-        axis = figure.add_subplot(111)
-        figure.subplots_adjust(left=0.1, right=0.96, top=0.96, bottom=0.15)
-        self.plot_assembly(axis, assembly, assembly.view)
-        figure.savefig(buffer, format="png", dpi=150)
-        figure.clear()
-        image = QImage.fromData(buffer.getvalue(), "PNG")
+            try:
+                image = plot_image(source_plot.graphs)
+            except OSError:
+                image = QImage()
+        else:
+            buffer = io.BytesIO()
+            figure = Figure(figsize=(7, 4), dpi=150)
+            axis = figure.add_subplot(111)
+            figure.subplots_adjust(left=0.1, right=0.96, top=0.96, bottom=0.15)
+            self.plot_assembly(axis, assembly, assembly.view)
+            figure.savefig(buffer, format="png", dpi=150)
+            figure.clear()
+            image = QImage.fromData(buffer.getvalue(), "PNG")
         if image.isNull():
             QMessageBox.critical(
                 self,

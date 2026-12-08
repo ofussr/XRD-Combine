@@ -286,29 +286,19 @@ class MainWindow(SessionActions, QMainWindow):
 
         window_rect = self.rect()
         menu = self.menuBar()
-        status = self.statusBar()
         menu_height = menu.sizeHint().height() if menu.isVisible() else 0
-        status_height = status.sizeHint().height() if status.isVisible() else 0
 
         menu_geometry = QRect(0, 0, window_rect.width(), menu_height)
         central_geometry = QRect(
             0,
             menu_height,
             window_rect.width(),
-            max(0, window_rect.height() - menu_height - status_height),
-        )
-        status_geometry = QRect(
-            0,
-            max(menu_height, window_rect.height() - status_height),
-            window_rect.width(),
-            status_height,
+            max(0, window_rect.height() - menu_height),
         )
         if menu.geometry() != menu_geometry:
             menu.setGeometry(menu_geometry)
         if central.geometry() != central_geometry:
             central.setGeometry(central_geometry)
-        if status.geometry() != status_geometry:
-            status.setGeometry(status_geometry)
 
         central_layout = central.layout()
         if central_layout is not None:
@@ -442,7 +432,6 @@ class MainWindow(SessionActions, QMainWindow):
 
         if install:
             self.setCentralWidget(central)
-        self.statusBar()
         return central
 
     def _build_menu(self) -> None:
@@ -697,8 +686,10 @@ class MainWindow(SessionActions, QMainWindow):
     def open_debug(self) -> None:
         dialog = DebugDialog(self.plot_renderer_controller, self,
                              weighted_blended_oit_when_rotate=self.debug_features.weighted_blended_oit_when_rotate,
-                             weighted_blended_oit=self.debug_features.weighted_blended_oit)
+                             weighted_blended_oit=self.debug_features.weighted_blended_oit,
+                             timings=self.debug_features.timings)
         if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.debug_features.timings.enabled = dialog.timing_check.isChecked()
             self.change_plot_renderer(dialog.selected_renderer())
             try:
                 self.debug_features.set_render_policy(**dialog.selected_render_policy())
@@ -782,7 +773,6 @@ class MainWindow(SessionActions, QMainWindow):
         if self.comparison_dialog is not None:
             self.comparison_dialog.setWindowTitle(tr("text.substrate_comparison"))
             self.comparison_dialog.page.retranslate()
-        self._show_project_count()
 
     def _workspace_changed(self, _index: int) -> None:
         uid = self.current_workspace()
@@ -909,24 +899,17 @@ class MainWindow(SessionActions, QMainWindow):
                 tr("qt.some_files_failed") if errors else localised('Import warning', 'Avertissement d’import', 'Предупреждение при импорте'),
                 "\n\n".join((errors + warnings)[:12]),
             )
-        self._show_project_count()
         return loaded
 
     def _project_event(self, _event, _document, _workspace) -> None:
         for uid, page in self.pages.items():
             if _workspace is None or uid == _workspace:
                 page.refresh_documents()
-        self._show_project_count()
 
     def _structure_preparation_failed(self, document, error) -> None:
         QMessageBox.warning(
             self, tr("text.could_not_open_cif"),
             f"{Path(document.source).name}: {error}",
-        )
-
-    def _show_project_count(self) -> None:
-        self.statusBar().showMessage(
-            tr("qt.project_objects_count", count=len(self.project.documents))
         )
 
     def _comparison_documents(self):

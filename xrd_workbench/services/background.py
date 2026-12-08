@@ -4,9 +4,59 @@ from __future__ import annotations
 
 import numpy as np
 from scipy.ndimage import gaussian_filter1d, percentile_filter
+from scipy.special import ndtr
 
 
 from ..models.background import BackgroundAnchors
+from .timings import timed_stage
+
+
+@timed_stage("background.sonneveld_visser")
+def estimate_search_background(
+    x: np.ndarray,
+    y: np.ndarray,
+    *,
+    steps: tuple[tuple[float, float], ...] = (),
+) -> np.ndarray | None:
+    """Average shifted Sonneveld–Visser estimates without smoothing across steps.
+
+    Inputs are the sorted, finite samples in the search interval. If a
+    segment is too short for the grids, use the caller's existing estimator.
+    """
+    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+    if (x.ndim != 1 or y.shape != x.shape or x.size < 65
+            or not np.all(np.isfinite(x)) or not np.all(np.isfinite(y))
+            or np.any(np.diff(x) <= 0)):
+        return None
+
+    cuts = sorted((p, w) for p, w in steps if x[0] < p < x[-1])
+    if any(not np.isfinite(w) or w <= 0 for _p, w in cuts):
+        return None
+    edges = [(-np.inf, 0.), *cuts, (np.inf, 0.)]
+    estimates = []
+    for (lo, lw), (hi, hw) in zip(edges, edges[1:]):
+        # Skip only the anchors in the transition. These observations still
+        # enter peak search and joint refinement.
+        use = (x > lo + 2.5 * lw) & (x < hi - 2.5 * hw)
+        if np.count_nonzero(use) < 65:
+            return None
+        u, v = x[use], y[use]
+        mean = np.zeros_like(u)
+        for stride in (10, 20):
+            for offset in range(stride):
+                samples, levels = u[offset::stride], v[offset::stride].copy()
+                fraction = np.diff(samples)[:-1] / (samples[2:] - samples[:-2])
+                for _ in range(30):
+                    chord = levels[:-2] + fraction * (levels[2:] - levels[:-2])
+                    levels[1:-1] = np.minimum(levels[1:-1], chord)
+                mean += np.interp(u, samples, levels)
+        estimates.append(np.interp(x, u, mean / 30.))
+
+    result = estimates[0]
+    for (pos, width), after in zip(cuts, estimates[1:]):
+        fraction = ndtr((x - pos) / width)
+        result = (1. - fraction) * result + fraction * after
+    return result
 
 
 def estimate_background(

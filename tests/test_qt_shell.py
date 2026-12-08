@@ -123,11 +123,16 @@ class QtWindowTests(unittest.TestCase):
         self.assertEqual(viewer.viewer_state.plot.phase_layout, "overlay")
         self.assertFalse(viewer.phase_section.isHidden())
         self.assertFalse(viewer.pyqtgraph_plot.phase_visible)
+        from xrd_workbench.localization import tr
+        self.assertEqual(window.project_panel.object_count.text(),
+                         tr("qt.project_objects_count", count=2))
 
         window.toggle_project_panel()
         self.application.processEvents()
         self.assertTrue(window.project_panel.isHidden())
         self.assertFalse(window.project_rail.isHidden())
+        self.assertFalse(window.project_panel.object_count.isVisible())
+        self.assertEqual(window.centralWidget().geometry().bottom(), window.rect().bottom())
         window.toggle_project_panel()
         self.assertFalse(window.project_panel.isHidden())
         self.assertTrue(window.project_rail.isHidden())
@@ -216,7 +221,9 @@ class QtWindowTests(unittest.TestCase):
         self.assertIn(documents[0].uid, store.documents)
 
         self.assertTrue(viewer.comparison_button.isEnabled())
-        window.open_comparison()
+        self.assertTrue(viewer.data_section.isAncestorOf(viewer.comparison_button))
+        viewer.data_section.set_expanded(True)
+        viewer.comparison_button.click()
         self.application.processEvents()
         comparison = window.comparison_dialog
         self.assertIsNotNone(comparison)

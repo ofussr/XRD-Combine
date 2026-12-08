@@ -104,7 +104,7 @@ class ViewerModelTests(unittest.TestCase):
         logarithmic = transformed_intensity(values, "log")
 
         np.testing.assert_array_equal(linear, values)
-        np.testing.assert_array_equal(logarithmic[:4], [1.0, 1.0, 1.0, 4.0])
+        np.testing.assert_array_equal(logarithmic[:4], [-1.0, 0.0, 1.0, 4.0])
         self.assertTrue(np.isnan(logarithmic[4]))
         np.testing.assert_allclose(
             transformed_intensity(values, "sqrt")[:4], [0, 0, 1, 2]

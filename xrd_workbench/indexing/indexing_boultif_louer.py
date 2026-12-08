@@ -63,6 +63,7 @@ import math
 import numpy as np
 from spglib import SpglibError
 
+from ..services.timings import stage, timed_stage
 from . import dichotomy as D
 from .lattice import (ObservedLines, dq_dtwo_theta, figures_of_merit, lattice_lines,
                       match_lines, prepare_lines, reduced_direct, same_powder_pattern, same_reduced,
@@ -412,8 +413,9 @@ class BoultifLouerIndexer:
         estimate: ZeroShiftEstimate | None = None
         zeros = [0.0]
         if settings.estimate_zero_shift:
-            estimate = estimate_zero_shift(lines.two_theta, window=settings.zero_shift_window_deg,
-                                           tolerance=float(np.median(lines.tol_two_theta)))
+            with stage("boultif_louer.estimate_zero_shift"):
+                estimate = estimate_zero_shift(lines.two_theta, window=settings.zero_shift_window_deg,
+                                               tolerance=float(np.median(lines.tol_two_theta)))
             if estimate.corrections:
                 zeros = list(estimate.corrections)
             else:
@@ -480,8 +482,9 @@ class BoultifLouerIndexer:
         for system in CRYSTAL_SYSTEMS:
             if system not in self.settings.systems:
                 continue
-            found, run = self._search_system(system, search, lines, zero, limit,
-                                             limit < self.settings.max_cell_volume)
+            with stage(f"boultif_louer.search.{system}"):
+                found, run = self._search_system(system, search, lines, zero, limit,
+                                                 limit < self.settings.max_cell_volume)
             solutions.extend(found)
             runs.append(run)
             credible = [s.volume for s in found if self._credible(s)]
@@ -523,11 +526,12 @@ class BoultifLouerIndexer:
                             case=None if case is None else (case_number + 1, len(boxes)))
                 self._progress(dict(info, domains=0, boxes=stats.boxes))
                 try:
-                    leaves.extend(D.search(
-                        system, q, tol, limits, volume_range=shell,
-                        box=None if lo is None else (lo, hi), cancel=self._cancel_check,
-                        stats=stats, progress=lambda depth, n, info=info: self._progress(
-                            dict(info, level=depth, domains=n, boxes=stats.boxes))))
+                    with stage("boultif_louer.subdivide_domains"):
+                        leaves.extend(D.search(
+                            system, q, tol, limits, volume_range=shell,
+                            box=None if lo is None else (lo, hi), cancel=self._cancel_check,
+                            stats=stats, progress=lambda depth, n, info=info: self._progress(
+                                dict(info, level=depth, domains=n, boxes=stats.boxes))))
                 except D.SearchAborted:
                     incomplete.extend("all" if c is None else _case_text(c)
                                       for c, _lo, _hi in boxes[case_number:])
@@ -554,6 +558,7 @@ class BoultifLouerIndexer:
                                 "higher_symmetry_solution" if capped else "settings")
         return found, run
 
+    @timed_stage("boultif_louer.test_candidates")
     def _solutions(self, system, leaves, search: _Lines, lines: _Lines, zero, known) -> list[_Solution]:
         """Least squares on each leaf assignment, then review of all lines."""
         q, tol = search.q(zero), search.tol(zero)

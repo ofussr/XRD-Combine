@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 
-from PySide6.QtCore import QLockFile, QObject, QThread, Signal, Slot
+from PySide6.QtCore import QCoreApplication, QLockFile, QObject, QThread, Qt, Signal, Slot
 
 
 MAX_REQUEST_BYTES = 1024 * 1024
@@ -121,22 +121,34 @@ def _allow_activation(pid: int):
         ctypes.windll.user32.AllowSetForegroundWindow(pid)
 
 
-class SingleInstance(QObject):
+class _MailboxReceiver(QObject):
+    """Deliver requests in the main thread once Qt has an application."""
+
+    def __init__(self, receive):
+        super().__init__()
+        self.receive = receive
+
+    @Slot(list)
+    def deliver(self, paths):
+        self.receive(paths)
+
+
+class SingleInstance:
     """Elect one owner and queue acknowledged requests until its UI is ready."""
 
     def __init__(self, *, name=None, lock_directory=None):
-        super().__init__()
         self.name = name or instance_name()
         directory = Path(lock_directory or tempfile.gettempdir())
         self.lock = QLockFile(str(directory / f"{self.name}.lock"))
         self.lock.setStaleLockTime(0)  # A live application may run indefinitely.
         self.directory = directory / f"{self.name}.ipc"
         self.thread = None
+        self._mailbox_receiver = None
         self.generation = None
         self.receiver = None
         self.pending = deque()
 
-    def _become_owner(self):
+    def _become_owner(self, defer_mailbox: bool):
         try:
             self.directory.mkdir(mode=0o700, exist_ok=True)
             if self.directory.is_symlink() or not self.directory.is_dir():
@@ -151,14 +163,23 @@ class SingleInstance(QObject):
             self.generation = uuid.uuid4().hex
             _write_json(self.directory / "owner.json", {
                 "pid": os.getpid(), "generation": self.generation})
-            self.thread = _MailboxThread(self.directory, self.generation)
-            self.thread.received.connect(self._receive)
-            self.thread.start()
+            if not defer_mailbox:
+                self.start_mailbox()
         except Exception:
             self.close()
             raise
 
-    def start_or_forward(self, paths, *, timeout=10.0) -> bool:
+    def start_mailbox(self) -> None:
+        if self.thread is not None:
+            return
+        if self.generation is None or QCoreApplication.instance() is None:
+            raise RuntimeError("The mailbox requires the owner and a Qt application")
+        self._mailbox_receiver = _MailboxReceiver(self._receive)
+        self.thread = _MailboxThread(self.directory, self.generation)
+        self.thread.received.connect(self._mailbox_receiver.deliver, Qt.ConnectionType.QueuedConnection)
+        self.thread.start()
+
+    def start_or_forward(self, paths, *, timeout=10.0, defer_mailbox=False) -> bool:
         paths = list(paths)
         if len(paths) > MAX_REQUEST_PATHS:
             raise OSError(f"At most {MAX_REQUEST_PATHS} file paths can be opened in one launch request")
@@ -184,7 +205,7 @@ class SingleInstance(QObject):
                     except (OSError, TypeError, ValueError, UnicodeError):
                         pass
                 if self.lock.tryLock(0):
-                    self._become_owner()
+                    self._become_owner(defer_mailbox)
                     return True
                 if self.lock.error() != QLockFile.LockError.LockFailedError:
                     raise OSError("Cannot create the application instance lock")
@@ -205,7 +226,6 @@ class SingleInstance(QObject):
             message.unlink(missing_ok=True)
             acknowledgement.unlink(missing_ok=True)
 
-    @Slot(list)
     def _receive(self, paths):
         if self.receiver is None:
             self.pending.append(paths)
@@ -222,6 +242,7 @@ class SingleInstance(QObject):
             self.thread.stopping.set()
             self.thread.wait()
             self.thread = None
+        self._mailbox_receiver = None
         self.receiver = None
         if self.generation is not None:
             (self.directory / "owner.json").unlink(missing_ok=True)

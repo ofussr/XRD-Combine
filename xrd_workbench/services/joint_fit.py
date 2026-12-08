@@ -20,9 +20,10 @@ from scipy import sparse
 from scipy.interpolate import BSpline
 from scipy.optimize import least_squares, lsq_linear, nnls
 from scipy.sparse.linalg import spsolve
-from scipy.special import erf, voigt_profile
+from scipy.special import erf, erfcx, voigt_profile, wofz
 
-from .background import estimate_background
+from .background import estimate_background, estimate_search_background
+from .timings import timed_stage, stage
 
 KAPPA = 4.0            # minimum background bend, in FWHM of a nearby component
 REACH = 1.0            # stiff region around a component, in its FWHM
@@ -47,6 +48,13 @@ class JointFitError(ValueError):
 
 class FitCancelled(Exception):
     """The caller asked the refinement to stop."""
+
+
+@dataclass(frozen=True)
+class JointFitProgress:
+    passes: float
+    struggling: bool = False
+    uncertainty: bool = False
 
 
 @dataclass(frozen=True)
@@ -143,6 +151,62 @@ def shape(x: np.ndarray, center: float, sigma: float, gamma: float,
     left = x < center
     values[left] = voigt(x[left], 1.0, center, sigma * ratio, gamma * ratio)
     return values
+
+
+# Coefficients of w'(z) in the tail: -(i/sqrt(pi)) z^-2 times a
+# polynomial in z^-2. Differentiate DLMF 7.12.1 term by term.
+_INV_SQRT_PI = 1.0 / np.sqrt(np.pi)
+_FADDEEVA_SLOPE_TAIL = (
+    1., 1.5, 3.75, 13.125, 59.0625, 324.84375, 2111.484375,
+    15836.1328125, 134607.12890625,
+)
+
+
+def _faddeeva_tail_slope(z):
+    inverse_squared = (1.0 / z) ** 2
+    return (-1j * _INV_SQRT_PI * inverse_squared
+            * np.polynomial.polynomial.polyval(inverse_squared, _FADDEEVA_SLOPE_TAIL))
+
+
+def _shape_derivatives(x, center, sigma, gamma, ratio=1., *, asymmetric=False):
+    """Derivatives of a unit-height split Voigt in solver column order.
+
+    The left side uses the reduced displacement (x - center) / ratio.
+    Chain-rule derivatives are with respect to center, sigma, gamma and,
+    for a split profile, log(ratio). The profile is normalized at x = center,
+    so the width derivatives include the derivative of that normalizer.
+    """
+    inverse_width = 1.0 / (np.sqrt(2.) * sigma)
+    dx = x - center
+    if asymmetric:
+        left = dx < 0.
+        center_scale = np.where(left, 1. / ratio, 1.)
+        u = dx * (center_scale * inverse_width)
+    else:
+        center_scale = 1.
+        u = dx * inverse_width
+    eta = gamma * inverse_width
+    z = u + 1j * eta
+    w = wofz(z)
+    norm = erfcx(eta)                       # w(i*eta), real and positive
+    if eta >= 16.:
+        w_prime = _faddeeva_tail_slope(z)
+        norm_prime = -_faddeeva_tail_slope(1j * eta).imag
+    else:
+        # DLMF 7.10.2. The imaginary terms nearly cancel in the tails.
+        w_prime = 2j * _INV_SQRT_PI - 2. * z * w
+        norm_prime = 2. * eta * norm - 2. * _INV_SQRT_PI
+        tail = u*u + eta*eta >= 256.
+        if np.any(tail):
+            w_prime[tail] = _faddeeva_tail_slope(z[tail])
+    slope_u = w_prime.real / norm
+    slope_eta = (-w_prime.imag - (w.real / norm) * norm_prime) / norm
+    columns = (-slope_u * (center_scale * inverse_width),
+               -(u * slope_u + eta * slope_eta) / sigma,
+               slope_eta * inverse_width)
+    if asymmetric:
+        columns += (np.where(left, -u * slope_u, 0.),)
+    return columns
 
 
 def split_fwhm(sigma: float, gamma: float, ratio: float = 1.0) -> float:
@@ -398,6 +462,7 @@ class _Problem:
         return (int(np.searchsorted(self.x, center - left)),
                 int(np.searchsorted(self.x, center + right, side="right")))
 
+    @timed_stage("fit.profiles")
     def profiles(self, nonlinear):
         """Unit-height profiles as a sparse (points × components) matrix."""
         rows, cols, values = [], [], []
@@ -419,6 +484,7 @@ class _Problem:
         normal = np.block([[self.normal_bb, cross], [cross.T, pp]])
         return normal, wp
 
+    @timed_stage("fit.linear_coefficients")
     def solve(self, nonlinear):
         """Exact coefficients and heights for the given centres and widths."""
         key = np.asarray(nonlinear, dtype=float).tobytes()
@@ -502,6 +568,7 @@ class _Problem:
                                    / self.hint_sigma) ** 2))
         return total
 
+    @timed_stage("fit.residual")
     def residual(self, nonlinear):
         theta, profiles = self.solve(nonlinear)
         c, heights = theta[:self.m], theta[self.m:]
@@ -511,36 +578,13 @@ class _Problem:
             parts.append((self.hint_design @ c - self.hint_levels) / self.hint_sigma)
         return np.concatenate(parts)
 
+    @timed_stage("fit.jacobian")
     def jacobian(self, nonlinear):
         """Kaufman's variable-projection Jacobian: J = -(I - P) (dA/dθ) c."""
         theta, profiles = self.solve(nonlinear)
         _key, _theta, _profiles, normal, wp, free = self._cache
         heights = theta[self.m:]
-        size = np.asarray(nonlinear).size
-        rows, cols, values = [], [], []
-        for (offset, asymmetric), height, parameters in zip(self.layout, heights,
-                                                             self.shapes(nonlinear)):
-            a, b = self.window(*parameters)
-            xs = self.x[a:b]
-            own = np.array(nonlinear[offset:offset + (4 if asymmetric else 3)], dtype=float)
-
-            def unit(values_):
-                ratio = float(np.exp(values_[3])) if asymmetric else 1.0
-                return shape(xs, values_[0], values_[1], values_[2], ratio)
-
-            base = unit(own)
-            fwhm = voigt_fwhm(own[1], own[2])
-            for j in range(own.size):
-                delta = 1e-6 * (max(abs(own[0]), fwhm) if j == 0 else
-                                max(abs(own[j]), 1e-12) if j < 3 else 1.0)
-                shifted = own.copy()
-                shifted[j] += delta
-                rows.append(np.arange(a, b))
-                cols.append(np.full(b - a, offset + j))
-                values.append(self.omega[a:b] * height * (unit(shifted) - base) / delta)
-        directions = sparse.csc_matrix((np.concatenate(values),
-                                        (np.concatenate(rows), np.concatenate(cols))),
-                                       shape=(self.x.size, size))
+        directions = self._directions(nonlinear, heights)
         # Remove what the exactly solved linear parameters can absorb.
         projected = np.r_[np.asarray((self.weighted_design_t @ directions).todense()),
                           np.asarray((wp.T @ directions).todense())]
@@ -552,6 +596,30 @@ class _Problem:
             parts.append(-(self.hint_design @ zb) / self.hint_sigma[:, None])
         return np.vstack(parts)
 
+    @timed_stage("fit.voigt_derivatives")
+    def _directions(self, nonlinear, heights):
+        """Assemble weighted profile derivative columns in sparse CSC order."""
+        rows, values, bounds = [], [], [0]
+        for (_, asymmetric), height, parameters in zip(self.layout, heights,
+                                                       self.shapes(nonlinear), strict=True):
+            count = 4 if asymmetric else 3
+            if height == 0.:
+                bounds.extend([bounds[-1]] * count)
+                continue
+            first, last = self.window(*parameters)
+            offset, length = bounds[-1], last - first
+            bounds.extend(offset + j * length for j in range(1, count + 1))
+            rows.extend([np.arange(first, last, dtype=np.int32)] * count)
+            weight = self.omega[first:last] * height
+            values.extend(weight * column for column in _shape_derivatives(
+                self.x[first:last], *parameters, asymmetric=asymmetric))
+        shape = (self.x.size, np.asarray(nonlinear).size)
+        if not values:
+            return sparse.csc_matrix(shape)
+        return sparse.csc_matrix((np.concatenate(values), np.concatenate(rows),
+                                  np.asarray(bounds)), shape=shape)
+
+    @timed_stage("fit.uncertainty_jacobian")
     def full_jacobian(self, heights, nonlinear, minimum):
         """Jacobian in all parameters, for the covariance at the solution.
 
@@ -585,11 +653,12 @@ class _Problem:
         return np.vstack([top, *extra])
 
 
+@timed_stage("fit.joint")
 def joint_fit(x: np.ndarray, y: np.ndarray, seeds, *, spacing: float,
               hints=(), excluded=(), steps=(), ignored=(),
               background: np.ndarray | None = None,
               noise: tuple[float, float] | None = None,
-              max_nfev: int = 200, cancelled=None) -> JointFitResult:
+              max_nfev: int = 200, cancelled=None, progress=None) -> JointFitResult:
     """Refine every component and the background against the measurement.
 
     ``background`` (values on ``x``) is the starting background; without it a
@@ -669,6 +738,8 @@ def joint_fit(x: np.ndarray, y: np.ndarray, seeds, *, spacing: float,
     lower, upper = np.asarray(lower), np.asarray(upper)
 
     warm = background is not None
+    if not warm and steps and not seeds and not excluded and not ignored:
+        background = estimate_search_background(x, y, steps=steps)
     if background is None:
         background = initial_background(x, y, seeds, spacing=spacing, excluded=excluded,
                                         steps=[position for position, _width in steps])
@@ -708,6 +779,7 @@ def joint_fit(x: np.ndarray, y: np.ndarray, seeds, *, spacing: float,
         if not counts:
             noise = _update_noise(model, y - model, floor)
         robust = _robust_weights((y - model) / np.sqrt(_variance(noise, model, floor)))
+    struggling = False
     for _outer in range(OUTER_PASSES):
         variance = _variance(noise, reference, floor)
         omega = robust / np.sqrt(variance)
@@ -718,10 +790,25 @@ def joint_fit(x: np.ndarray, y: np.ndarray, seeds, *, spacing: float,
                     + noise[0] + noise[1] * max(h.level, 0.0)) for h in hints])
         problem.set_weights(omega, penalty, hint_sigma)
         if count:
+            jacobian = problem.jacobian
+            if progress is not None:
+                jacobian_calls = 0
+
+                def report_jacobian(parameters):
+                    nonlocal jacobian_calls
+                    matrix = problem.jacobian(parameters)
+                    jacobian_calls += 1
+                    # Report work on the existing jacobian hook. Older
+                    # SciPy versions do not have a solver callback.
+                    fraction = jacobian_calls / (jacobian_calls + 8.)
+                    progress(JointFitProgress(_outer + fraction, struggling))
+                    return matrix
+
+                jacobian = report_jacobian
             try:
-                with _single_thread_blas():
+                with _single_thread_blas(), stage("fit.nonlinear_solver"):
                     result = least_squares(problem.residual, np.clip(nonlinear, lower, upper),
-                                           jac=problem.jacobian, bounds=(lower, upper),
+                                           jac=jacobian, bounds=(lower, upper),
                                            method="trf", x_scale="jac", max_nfev=max_nfev)
             except (ValueError, np.linalg.LinAlgError, FloatingPointError) as exc:
                 raise JointFitError(f"Refinement failed: {exc}") from exc
@@ -762,11 +849,22 @@ def joint_fit(x: np.ndarray, y: np.ndarray, seeds, *, spacing: float,
             if changes[-1] < CHI2_TOLERANCE:
                 status = "converged"
                 break
+            if progress is not None:
+                # Require the existing oscillation signal on two consecutive
+                # comparisons before marking slow or oscillating convergence.
+                struggling = len(changes) >= 4 and all(
+                    new > max(CHI2_TOLERANCE, OSCILLATION_RATIO * old)
+                    for old, new in zip(changes[-4:-2], changes[-2:], strict=True)
+                )
+        if progress is not None:
+            progress(JointFitProgress(_outer + 1, struggling))
         previous = current
     else:
         message = (f"The background and components still changed after "
                    f"{OUTER_PASSES} reweighting passes")
 
+    if progress is not None and status == "converged":
+        progress(JointFitProgress(_outer + 1, uncertainty=True))
     theta, profiles = problem.solve(nonlinear)
     c, heights = theta[:m], theta[m:]
     model = design @ c + profiles @ heights
@@ -844,6 +942,7 @@ def _solve_normal(normal: np.ndarray, rhs: np.ndarray, free: np.ndarray) -> np.n
     return result
 
 
+@timed_stage("fit.covariance")
 def _covariance(jac, scale: float) -> np.ndarray:
     matrix = np.asarray(jac)
     norms = np.sqrt(np.maximum(np.sum(matrix * matrix, axis=0), 1e-300))

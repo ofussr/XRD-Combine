@@ -8,6 +8,7 @@ from functools import lru_cache
 import numpy as np
 
 from ..models.data_errors import XRDDataError
+from .timings import timed_stage
 
 try:
     from scipy.ndimage import gaussian_filter1d
@@ -92,24 +93,28 @@ class VoigtRegionFit:
 MAX_MANUAL_PEAKS = 6
 
 
+@timed_stage("peaks.voigt_region")
 def fit_voigt_region(coordinates: np.ndarray, intensities: np.ndarray,
                      background: np.ndarray | None = None, *,
-                     search_bounds: tuple[float, float] | None = None) -> VoigtRegionFit:
+                     search_bounds: tuple[float, float] | None = None,
+                     allow_local_background: bool = False) -> VoigtRegionFit:
     """Fit up to six resolved maxima with Voigt profiles.
 
     Search bounds limit which peak centres may be proposed; all supplied
     coordinates, including the margins outside those bounds, enter the fit.
     The model count is selected by comparing residuals; ambiguous shoulders
     remain one fitted peak. The caller always confirms the proposed components.
-    An explicitly supplied background is fixed across all peak regions; only
-    without one is a local linear background fitted alongside the profiles.
+    Without a supplied background, fit a local line alongside the profiles.
+    With one, keep it fixed unless the caller allows a local correction and
+    the supplied level prevents detection of a prominent maximum. The line
+    is then added to the supplied shape, preserving its curvature and steps.
     """
     if least_squares is None:
         raise XRDDataError("peak_fit_scipy")
     x = np.asarray(coordinates, dtype=float)
     y = np.asarray(intensities, dtype=float)
     fixed_background = background is not None
-    if fixed_background:
+    if background is not None:
         base = np.asarray(background, dtype=float)
         if x.shape != y.shape or base.shape != x.shape:
             raise ValueError("Background must match scan coordinates")
@@ -138,24 +143,43 @@ def fit_voigt_region(coordinates: np.ndarray, intensities: np.ndarray,
     edge_count = max(2, x.size // 8)
     left = float(np.median(residual_y[:edge_count]))
     right = float(np.median(residual_y[-edge_count:]))
-    baseline = (np.zeros_like(x) if fixed_background else
-                left + (right - left) * (x - x[0]) / spread)
-    smoothed = gaussian_filter1d(residual_y - baseline, 1.1)
-    differences = np.diff(residual_y - baseline)
+    differences = np.diff(residual_y)
     noise = float(
         1.4826 * np.median(np.abs(differences - np.median(differences))) / np.sqrt(2)
     )
-    # A fixed fraction of the strongest peak hides real weak peaks in a region
-    # containing both an intense substrate reflection and a film reflection.
-    # Require statistical contrast and a positive height over the shared
-    # background instead. A tiny scale-dependent floor handles noiseless data.
     threshold = max(4.0 * noise, 1e-6 * signal)
+    peak_height_floor = max(3.0 * noise, 1e-6 * signal)
+
+    def in_search(indices):
+        if search_bounds is None:
+            return indices
+        return indices[(x[indices] >= search_low) & (x[indices] <= search_high)]
+
+    # A maximum must be prominent even when its height is underestimated.
+    # Use a local line only if the residual also shows a systematic negative
+    # offset; otherwise even a prominent fluctuation below the background
+    # must not be offered as a peak.
+    fixed_count = 0
+    if allow_local_background and fixed_background and np.median(residual_y) < -noise:
+        raw_smoothed = gaussian_filter1d(residual_y, 1.1)
+        prominent, _ = find_peaks(raw_smoothed, prominence=threshold, distance=3)
+        heights = raw_smoothed[in_search(prominent)]
+        fixed_count = np.count_nonzero(heights >= threshold)
+        fixed_background = fixed_count == heights.size
+
+    baseline = (np.zeros_like(x) if fixed_background else
+                left + (right - left) * (x - x[0]) / spread)
+    smoothed = gaussian_filter1d(residual_y - baseline, 1.1)
+    # After an offset correction, height is only a sanity check; prominence
+    # from the nearest valleys still has to meet the original threshold.
+    corrected = background is not None and not fixed_background
+    height_threshold = peak_height_floor if corrected else threshold
     maxima, _properties = find_peaks(
-        smoothed, prominence=threshold,
-        height=threshold, distance=3,
+        smoothed, prominence=threshold, height=height_threshold, distance=3,
     )
-    if search_bounds is not None:
-        maxima = maxima[(x[maxima] >= search_low) & (x[maxima] <= search_high)]
+    maxima = in_search(maxima)
+    if corrected and maxima.size <= fixed_count:
+        return fit_voigt_region(x, y, base, search_bounds=search_bounds)
     if maxima.size == 0:
         raise XRDDataError("peak_fit_flat")
     if maxima.size > MAX_MANUAL_PEAKS:
@@ -180,7 +204,7 @@ def fit_voigt_region(coordinates: np.ndarray, intensities: np.ndarray,
         return total
 
     def fitted(indices):
-        guess = [] if fixed_background else [left, (right - left) / spread]
+        guess = [] if fixed_background else [(left + right) / 2.0, (right - left) / spread]
         lower = [] if fixed_background else [-np.inf, -np.inf]
         upper = [] if fixed_background else [np.inf, np.inf]
         for index in indices:
@@ -212,8 +236,10 @@ def fit_voigt_region(coordinates: np.ndarray, intensities: np.ndarray,
         # prohibitively slow and poorly conditioned. Fit all well-separated
         # detected maxima together and let the user inspect the preview.
         parameters, _rss = fitted([int(index) for index in strongest_first])
-        if (min(parameters[peak_offset::4]) < max(3.0 * noise, 1e-6 * signal)
+        if (min(parameters[peak_offset::4]) < peak_height_floor
                 or min(np.diff(np.sort(parameters[peak_offset + 1::4]))) < 2.0 * step):
+            if corrected and fixed_count:
+                return fit_voigt_region(x, y, base, search_bounds=search_bounds)
             raise XRDDataError("peak_fit_flat")
     else:
         parameters, single_rss = fitted([int(strongest_first[0])])
@@ -223,13 +249,14 @@ def fit_voigt_region(coordinates: np.ndarray, intensities: np.ndarray,
             single_bic = n * np.log(max(single_rss / n, 1e-24)) + len(parameters) * np.log(n)
             double_bic = n * np.log(max(double_rss / n, 1e-24)) + len(double) * np.log(n)
             if (single_bic - double_bic > 10.0
-                    and min(double[peak_offset::4]) >= max(3.0 * noise, 1e-6 * signal)
+                    and min(double[peak_offset::4]) >= peak_height_floor
                     and abs(double[peak_offset + 1] - double[peak_offset + 5]) >= 2.0 * step):
                 parameters = double
 
     fit_x = np.linspace(float(x[0]), float(x[-1]), 400)
-    baseline_fit = (np.interp(fit_x, x, base) if fixed_background else
-                    parameters[0] + parameters[1] * (fit_x - midpoint))
+    baseline_fit = np.interp(fit_x, x, base)
+    if not fixed_background:
+        baseline_fit += parameters[0] + parameters[1] * (fit_x - midpoint)
     peaks = []
     for offset in range(peak_offset, len(parameters), 4):
         height, center, sigma, gamma = map(float, parameters[offset : offset + 4])

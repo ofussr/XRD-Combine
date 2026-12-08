@@ -21,6 +21,7 @@ from ..version import APP_VERSION
 from ..localization import localised, tr
 from ..indexing.models import IndexingCancelled, IndexingError, IndexingRequest
 from ..indexing.service import METHODS, run_indexing
+from ..services.timings import TimingRecorder, set_operation_status
 from ..indexing.indexing_visser import VisserSettings
 from ..indexing.indexing_boultif_louer import BoultifLouerSettings, CRYSTAL_SYSTEMS
 
@@ -267,16 +268,40 @@ def indexing_report_text(result, measurement_name, selected):
     return "\n".join(text) + "\n"
 
 
+def _run_indexing_worker(request, cancel, progress, timings: TimingRecorder | None):
+    """Measure computation in the worker, separately from Qt display and export."""
+    if timings is None or not timings.enabled:
+        return run_indexing(request, cancel, progress)
+    with timings.operation(f"indexing.{request.method}",
+                           peaks=sum(peak.enabled for peak in request.peaks)) as counts:
+        result = run_indexing(request, cancel, progress)
+        if counts is not None:
+            if cancel.is_set():
+                set_operation_status("cancelled")
+            else:
+                diagnostics = result.diagnostics
+                set_operation_status(diagnostics.get("search_status", "completed"))
+                counts["candidates"] = len(result.candidates)
+                for key, name in (("search_line_count", "search_lines"), ("zones_found", "zones"),
+                                  ("lattices", "lattices")):
+                    if key in diagnostics:
+                        counts[name] = diagnostics[key]
+                if "system_runs" in diagnostics:
+                    counts["domains"] = sum(run["domains"] for run in diagnostics["system_runs"])
+        return result
+
+
 class IndexingDialog(QDialog):
     create_phase_requested = Signal(object, object)
 
     def __init__(self, peaks, *, measurement_name, input_kind, wavelength,
                  source_signature, correction=None, radiation_lines=None,
-                 fit_errors=None, ka2_companions=0, parent=None):
+                 fit_errors=None, ka2_companions=0, timings: TimingRecorder | None = None, parent=None):
         super().__init__(parent)
         self.radiation_lines = list(radiation_lines or [("λ", wavelength, 1.0)])
         self.fit_errors = dict(fit_errors or {})      # peak id -> centre σ (input units)
         self.ka2_companions = int(ka2_companions)
+        self._timings = timings
         self._progress_info = None
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setModal(False)
@@ -770,7 +795,9 @@ class IndexingDialog(QDialog):
         self.status.setText(localised("Indexing…", "Indexation…", "Индексация…"))
         self._cancel = Event()
         self._progress_info = None
-        self._future = self._executor.submit(run_indexing, request, self._cancel, self._report_progress)
+        self._future = self._executor.submit(
+            _run_indexing_worker, request, self._cancel, self._report_progress, self._timings,
+        )
         self._timer.start()
 
     def cancel(self):

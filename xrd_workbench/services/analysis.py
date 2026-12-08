@@ -19,8 +19,8 @@ from ..models.background import BackgroundAnchors, FittedBackground
 from ..models.scan import Scan1D
 from .background_steps import StepCandidate, detect_steps
 from .joint_fit import (
-    ComponentSeed, FitCancelled, FittedComponent, JointFitError, JointFitResult, LevelHint,
-    joint_fit, shape, voigt_fwhm, widths_for_fwhm,
+    ComponentSeed, FitCancelled, FittedComponent, JointFitError, JointFitProgress,
+    JointFitResult, LevelHint, joint_fit, shape, voigt_fwhm, widths_for_fwhm,
 )
 from .peak_fitting import companion_two_theta
 
@@ -36,6 +36,14 @@ class AnalysisFitError(ValueError):
     def __init__(self, code: str, detail: str = "") -> None:
         self.code, self.detail = code, detail
         super().__init__(f"{code}: {detail}" if detail else code)
+
+
+@dataclass(frozen=True)
+class FitProgress:
+    percent: int
+    phase: str = "refine"
+    profile_changes: int = 0
+    struggling: bool = False
 
 
 @dataclass(frozen=True)
@@ -129,7 +137,7 @@ def _hints(peaks) -> tuple[LevelHint, ...]:
                  for p in peaks if p.hint_level is not None)
 
 
-def _run(x, y, seeds, settings, hints, background, cancelled=None):
+def _run(x, y, seeds, settings, hints, background, cancelled=None, progress=None):
     # A step inside an ignored interval has no data on either side.
     settings = replace(settings, steps=tuple(step for step in settings.steps
                                              if not _inside(step[0], settings.ignored)))
@@ -137,7 +145,7 @@ def _run(x, y, seeds, settings, hints, background, cancelled=None):
         result = joint_fit(x, y, seeds, spacing=settings.spacing, hints=hints,
                            excluded=settings.excluded, steps=settings.steps,
                            ignored=settings.ignored, background=background,
-                           cancelled=cancelled)
+                           cancelled=cancelled, progress=progress)
     except FitCancelled as exc:
         raise AnalysisFitError("cancelled") from exc
     except JointFitError as exc:
@@ -195,7 +203,7 @@ def _significant(component: FittedComponent) -> bool:
     return inside and abs(component.asymmetry - 1.0) >= ASYMMETRY_SIGNIFICANCE * error
 
 
-def _refine(x, y, peaks, settings, hints, background, cancelled=None):
+def _refine(x, y, peaks, settings, hints, background, cancelled=None, progress=None):
     """Joint fit with automatic choice of split profiles; returns the result.
 
     Peaks keep their current profile type in the first pass. A split profile
@@ -206,7 +214,32 @@ def _refine(x, y, peaks, settings, hints, background, cancelled=None):
     fixed = {p.number for p in peaks if p.symmetric_only}
     seeds = [_seed(p, asymmetric=p.asymmetry is not None and p.number not in fixed)
              for p in peaks]
-    result = _run(x, y, seeds, settings, hints, background, cancelled)
+    last_progress = None
+
+    def report(update: FitProgress) -> None:
+        nonlocal last_progress
+        if progress is not None and update != last_progress:
+            last_progress = update
+            progress(update)
+
+    def for_round(index: int, changes: int = 0):
+        if progress is None:
+            return None
+
+        def inner(update: JointFitProgress) -> None:
+            # The number of reweighting passes is not known in advance.
+            # Advance more cautiously as a round takes longer. A new
+            # profile round adds work and rescales earlier progress.
+            portion = (0.95 if update.uncertainty else
+                       0.9 * update.passes / (update.passes + 3.))
+            percent = round(95 * (index + portion) / (index + 1))
+            phase = "uncertainty" if update.uncertainty else "refine"
+            report(FitProgress(percent, phase, changes, update.struggling))
+
+        inner(JointFitProgress(0.))
+        return inner
+
+    result = _run(x, y, seeds, settings, hints, background, cancelled, for_round(0))
     if not peaks:
         return result
     # The asymmetry rounds keep the width limits of the first round: each
@@ -215,6 +248,7 @@ def _refine(x, y, peaks, settings, hints, background, cancelled=None):
     limits = {seed.key: seed.widest if seed.widest is not None
               else WIDTH_GROWTH * voigt_fwhm(seed.sigma, seed.gamma) / 3.0 for seed in seeds}
     for _round in range(2):
+        report(FitProgress(95, "profiles"))
         drop = {c.key for c in result.components
                 if c.asymmetry is not None and not _significant(c)}
         add = {c.key for c in result.components
@@ -227,7 +261,8 @@ def _refine(x, y, peaks, settings, hints, background, cancelled=None):
                                widest=limits[c.key])
                        for c in result.components]
         try:
-            trial = _run(x, y, trial_seeds, settings, hints, result.background(x), cancelled)
+            trial = _run(x, y, trial_seeds, settings, hints, result.background(x), cancelled,
+                         for_round(_round + 1, len(add | drop)))
         except AnalysisFitError as exc:
             if exc.code == "cancelled":
                 raise
@@ -336,14 +371,14 @@ def prepare_fit(analysis: MeasurementAnalysis, uid: str, scan: Scan1D, *,
                   _fit_signature(peaks, current))
 
 
-def run_fit(job: FitJob, *, cancelled=None) -> FitOutcome:
+def run_fit(job: FitJob, *, cancelled=None, progress=None) -> FitOutcome:
     """Run a prepared refinement; touches no shared state, safe in a worker.
 
     ``cancelled`` is polled during the fit; AnalysisFitError("cancelled") is
     raised when it returns True.
     """
     result = _refine(job.x, job.y, list(job.peaks), job.settings, _hints(job.peaks),
-                     job.start, cancelled)
+                     job.start, cancelled, progress)
     settings = job.settings
     background = FittedBackground(
         job.axis_name, float(settings.spacing), result.knots, result.coefficients,
@@ -351,6 +386,8 @@ def run_fit(job: FitJob, *, cancelled=None) -> FitOutcome:
         tuple(settings.ignored))
     by_key = {c.key: c for c in result.components}
     peaks = tuple(_stored_peak(p, by_key[p.number], job.x, result) for p in job.peaks)
+    if progress is not None:
+        progress(FitProgress(99, "apply"))
     return FitOutcome(job, result, background, peaks)
 
 

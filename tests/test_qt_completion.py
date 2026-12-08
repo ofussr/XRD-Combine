@@ -288,7 +288,6 @@ class NativeCompletionTests(unittest.TestCase):
         central = self.window.centralWidget()
         expected = QRect(central.geometry())
         expected_menu = QRect(self.window.menuBar().geometry())
-        expected_status = QRect(self.window.statusBar().geometry())
         expected_panel = QRect(self.window.project_panel.geometry())
         expected_sections = QRect(self.window.sections.geometry())
         page_ids = {
@@ -301,7 +300,6 @@ class NativeCompletionTests(unittest.TestCase):
         # same horizontal displacement after maximising on another monitor.
         self.window.menuBar().setGeometry(297, 35, 1044, expected_menu.height())
         central.setGeometry(297, 35, 1044, 786)
-        self.window.statusBar().setGeometry(297, 799, 1044, expected_status.height())
         self.window.project_panel.setGeometry(-248, 0, 300, 786)
         self.window.sections.setGeometry(60, 0, 980, 786)
         self.assertNotEqual(central.geometry(), expected)
@@ -313,7 +311,6 @@ class NativeCompletionTests(unittest.TestCase):
 
         self.assertEqual(central.geometry(), expected)
         self.assertEqual(self.window.menuBar().geometry(), expected_menu)
-        self.assertEqual(self.window.statusBar().geometry(), expected_status)
         self.assertEqual(self.window.project_panel.geometry(), expected_panel)
         self.assertEqual(self.window.sections.geometry(), expected_sections)
         self.assertEqual(
@@ -323,23 +320,20 @@ class NativeCompletionTests(unittest.TestCase):
 
     def test_resize_event_normalises_all_main_window_bands(self):
         from PySide6.QtCore import QRect
+        from PySide6.QtWidgets import QStatusBar
 
         self.window.resize(1320, 820)
         self.application.processEvents()
         menu_height = self.window.menuBar().sizeHint().height()
-        status_height = self.window.statusBar().sizeHint().height()
         self.assertEqual(
             self.window.menuBar().geometry(),
             QRect(0, 0, 1320, menu_height),
         )
         self.assertEqual(
             self.window.centralWidget().geometry(),
-            QRect(0, menu_height, 1320, 820 - menu_height - status_height),
+            QRect(0, menu_height, 1320, 820 - menu_height),
         )
-        self.assertEqual(
-            self.window.statusBar().geometry(),
-            QRect(0, 820 - status_height, 1320, status_height),
-        )
+        self.assertIsNone(self.window.findChild(QStatusBar))
 
     def test_debug_renderer_defaults_to_pyqtgraph_switches_all_plots_and_persists(self):
         from PySide6.QtWidgets import QMenu
@@ -676,7 +670,7 @@ class NativeCompletionTests(unittest.TestCase):
             [4.4358657278, 2.2521480482, 1.1983429494],
             atol=1.0e-9,
         )
-        np.testing.assert_array_equal(displayed_y, [10.0, 10.0, 100.0])
+        np.testing.assert_array_equal(displayed_y, [10.0, 0.0, 100.0])
         self.assertIs(item, viewer.items[scan.uid])
         self.assertEqual(viewer.pyqtgraph_plot._automatic_x_label, 'd, Å')
 

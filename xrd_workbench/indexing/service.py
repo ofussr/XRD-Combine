@@ -9,6 +9,7 @@ from . import indexing_boultif_louer as dichotomy
 from .models import Candidate, IndexingCancelled, IndexingError, IndexingRequest, IndexingResult
 from .lattice import primitive_reciprocal
 from .reduction import cell_from_metric, matrix_tuple, reduce_metric
+from ..services.timings import timed_stage
 
 METHODS = {"visser": visser, "boultif_louer": dichotomy}
 
@@ -85,8 +86,35 @@ def run_indexing(request: IndexingRequest, cancel=None, progress=None) -> Indexi
     # unexpected error during the search must reach the calculation boundary.
     raw = indexer.index(tuple(p for _, p in enabled), input_kind=request.input_kind,
                         wavelength=wavelength)
+    candidates = _prepare_candidates(raw.candidates, enabled, wavelength, check)
+    module = METHODS[request.method]
+    if request.method == "visser":
+        references = (module.VISSER_PUBLICATION, module.DE_WOLFF_PUBLICATION,
+                      module.SMITH_SNYDER_PUBLICATION)
+    else:
+        references = (*module.METHOD_PUBLICATIONS, module.DE_WOLFF_PUBLICATION,
+                      module.SMITH_SNYDER_PUBLICATION)
+        if settings.estimate_zero_shift:
+            references += (module.ZERO_SHIFT_PUBLICATION,)
+    diagnostics = asdict(raw.diagnostics)
+    # The dichotomy search covers its volume range only when every system and
+    # zero hypothesis completed its plan (no early stop after a solution, no
+    # domain limit). Visser's zone method never claims completeness.
+    if request.method == "boultif_louer":
+        status = diagnostics["search_status"]
+    else:
+        status = diagnostics["search_status"] = "zone_search"
+    diagnostics.update(settings=asdict(settings), exhaustive_search=status == "completed",
+                       disabled_peak_ids=[p.peak_id for p in request.peaks if not p.enabled],
+                       delta_convention="observed - calculated")
+    return IndexingResult(raw.method_id, raw.method_name, references, request,
+                          tuple(candidates), diagnostics)
+
+
+@timed_stage("indexing.prepare_candidates")
+def _prepare_candidates(raw_candidates, enabled, wavelength, check):
     candidates = []
-    for candidate in raw.candidates:
+    for candidate in raw_candidates:
         check()
         reciprocal = np.asarray(candidate.reciprocal_metric)
         direct = np.linalg.inv(reciprocal)
@@ -122,25 +150,4 @@ def run_indexing(request: IndexingRequest, cancel=None, progress=None) -> Indexi
     candidates = [replace(c, equivalent_ranks=tuple(other.rank for other in candidates
                   if other.rank != c.rank and np.allclose(c.reduced.direct_metric,
                   other.reduced.direct_metric, rtol=1e-6, atol=1e-5))) for c in candidates]
-    module = METHODS[request.method]
-    if request.method == "visser":
-        references = (module.VISSER_PUBLICATION, module.DE_WOLFF_PUBLICATION,
-                      module.SMITH_SNYDER_PUBLICATION)
-    else:
-        references = (*module.METHOD_PUBLICATIONS, module.DE_WOLFF_PUBLICATION,
-                      module.SMITH_SNYDER_PUBLICATION)
-        if settings.estimate_zero_shift:
-            references += (module.ZERO_SHIFT_PUBLICATION,)
-    diagnostics = asdict(raw.diagnostics)
-    # The dichotomy search covers its volume range only when every system and
-    # zero hypothesis completed its plan (no early stop after a solution, no
-    # domain limit). Visser's zone method never claims completeness.
-    if request.method == "boultif_louer":
-        status = diagnostics["search_status"]
-    else:
-        status = diagnostics["search_status"] = "zone_search"
-    diagnostics.update(settings=asdict(settings), exhaustive_search=status == "completed",
-                       disabled_peak_ids=[p.peak_id for p in request.peaks if not p.enabled],
-                       delta_convention="observed - calculated")
-    return IndexingResult(raw.method_id, raw.method_name, references, request,
-                          tuple(candidates), diagnostics)
+    return candidates

@@ -171,3 +171,5 @@ class IndexingError(ValueError):
 
 class IndexingCancelled(Exception):
     """Raised at a numerical loop boundary on a cancellation request."""
+
+    code = "cancelled"

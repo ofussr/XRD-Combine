@@ -11,16 +11,15 @@ import pyqtgraph as pg
 from PySide6.QtCore import QEvent, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
-    QFileDialog,
     QHBoxLayout,
     QLabel,
-    QMessageBox,
     QVBoxLayout,
     QWidget,
 )
 
 from .pyqtgraph_pole import ColourScale
 from .pyqtgraph_interaction import handle_navigation_drag
+from .plot_export import save_plot_dialog
 
 
 EXPERIMENTAL_COLOUR_STOPS = (
@@ -367,20 +366,4 @@ class PyQtGraphExperimentalPlot(QWidget):
         self.point_clicked.emit(phi, radius)
 
     def save_image(self, default_path: Path) -> str | None:
-        path, _selected = QFileDialog.getSaveFileName(
-            self,
-            "PNG",
-            str(default_path),
-            "PNG (*.png)",
-        )
-        if not path:
-            return None
-        if not Path(path).suffix:
-            path += ".png"
-        try:
-            if not self.grab().save(path, "PNG"):
-                raise OSError(path)
-        except OSError as error:
-            QMessageBox.critical(self, "PNG", str(error))
-            return None
-        return path
+        return save_plot_dialog(self, default_path)

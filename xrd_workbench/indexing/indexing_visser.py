@@ -83,6 +83,7 @@ import numpy as np
 from scipy.stats import binom
 from spglib import SpglibError
 
+from ..services.timings import stage, timed_stage
 from .lattice import (CENTRING_CONDITIONS, CalculatedLines, ObservedLines, ReflectionLimitError, conventional_cell,
                       figures_of_merit,
                       lattice_lines, match_lines, prepare_lines, primitive_reciprocal,
@@ -394,12 +395,13 @@ class VisserIndexer:
         lattices, combinations = self._combine(best)
         self._progress(dict(stage="final", method="visser", lattices=len(lattices)))
         tested = []
-        for lattice in lattices:
-            self._cancel_check()
-            reduced = self._reduce(lattice)
-            if reduced is None:
-                continue
-            tested.extend(self._final_test(reduced, search, lines))
+        with stage("visser.test_lattices"):
+            for lattice in lattices:
+                self._cancel_check()
+                reduced = self._reduce(lattice)
+                if reduced is None:
+                    continue
+                tested.extend(self._final_test(reduced, search, lines))
         distinct = self._distinct(tested)
         distinct.sort(key=lambda x: _rank_key(x, search.count, lines.q0, lines.tol0))
         distinct = _prefer_symmetry(distinct, lines.q0, lines.tol0)
@@ -421,6 +423,7 @@ class VisserIndexer:
 
     # ------------------------------------------------------------ 1–2. zones
 
+    @timed_stage("visser.find_zones")
     def _find_zones(self) -> list[Zone]:
         s = self.settings
         q, tol = self._q, self._tol
@@ -548,6 +551,7 @@ class VisserIndexer:
 
     # ------------------------------------------------------ 3. combinations
 
+    @timed_stage("visser.combine_zones")
     def _combine(self, zones: list[Zone]):
         lattices, combinations = [], 0
         for i, first in enumerate(zones):

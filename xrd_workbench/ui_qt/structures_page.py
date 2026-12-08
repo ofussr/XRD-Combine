@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 import math
 from pathlib import Path
 from typing import Callable
@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -47,6 +48,7 @@ from ..models.radiation import RadiationSettings
 from ..models.structures_state import StructureCalculationState
 from ..services.diffraction import calculate_reflections, gaussian_powder_profile
 from .radiation import RadiationSelector
+from .reference_peaks import ReferencePeaksDialog
 from .structure_viewer import StructureViewerPage
 from .pole_state_binding import state_property
 
@@ -162,12 +164,51 @@ class ReflectionTreeItem(QTreeWidgetItem):
             return str(left) < str(right)
 
 
+class _ReflectionResults:
+    """Share recent powder results between the two pages of one workspace."""
+
+    def __init__(self) -> None:
+        self._structure = None
+        self._factors = None
+        self._results = OrderedDict()
+
+    def clear(self) -> None:
+        self._structure = None
+        self._results.clear()
+
+    def rows(self, structure, radiations, minimum, maximum, threshold):
+        if self._structure is not structure:
+            self.clear()
+            self._structure = structure
+        radiations = tuple(radiations)
+        # The document is normally replaced as a unit. Include its calculation
+        # inputs as well so in-place edits cannot resurrect old rows.
+        key = (tuple(structure.cell), tuple(structure.atoms),
+               tuple(structure.symmetry_operations), structure.cell_only,
+               structure.space_group, radiations, minimum, maximum, threshold)
+        if key not in self._results:
+            if not structure.cell_only and self._factors is None:
+                self._factors = read_scattering_factors(scattering_factor_path())
+            factors = {} if structure.cell_only else self._factors
+            result = calculate_reflections(
+                structure, factors, radiations, minimum, maximum, threshold
+            )
+            self._results[key] = tuple(result)
+            if len(self._results) > 4:
+                self._results.popitem(last=False)
+        else:
+            self._results.move_to_end(key)
+        # ReflectionRow is immutable. Keep the pages' lists independently owned.
+        return list(self._results[key])
+
+
 class CalculationPage(QWidget):
     """Common document and scattering-factor state for Qt calculations."""
 
     rows = state_property("rows")
 
-    def __init__(self, radiations_provider: Callable[[], list[tuple[str, float, float]]], parent=None, *, state=None) -> None:
+    def __init__(self, radiations_provider: Callable[[], list[tuple[str, float, float]]],
+                 parent=None, *, state=None, reflection_results=None) -> None:
         super().__init__(parent)
         self.state = state if state is not None else StructureCalculationState()
         self._restoring_state = True
@@ -175,14 +216,7 @@ class CalculationPage(QWidget):
         self.radiations_provider = radiations_provider
         self.cif_document = None
         self.structure: DiffractionStructure | None = None
-        self._factors = None
-
-    def _scattering_factors(self):
-        if self.structure is not None and self.structure.cell_only:
-            return {}
-        if self._factors is None:
-            self._factors = read_scattering_factors(scattering_factor_path())
-        return self._factors
+        self._reflection_results = reflection_results if reflection_results is not None else _ReflectionResults()
 
     @staticmethod
     def _number(field: QLineEdit) -> float:
@@ -203,8 +237,9 @@ class CalculatedPatternPage(CalculationPage):
         *,
         plot_renderer_controller=None,
         state=None,
+        reflection_results=None,
     ) -> None:
-        super().__init__(radiations_provider, parent, state=state)
+        super().__init__(radiations_provider, parent, state=state, reflection_results=reflection_results)
         self.plot_renderer_controller = plot_renderer_controller
         self.plot_renderer = "matplotlib"
         self.pyqtgraph_plot: PyQtGraphViewerPlot | None = None
@@ -416,13 +451,8 @@ class CalculatedPatternPage(CalculationPage):
             return
         try:
             minimum, maximum, threshold, _fwhm = self._parameters()
-            rows = calculate_reflections(
-                self.structure,
-                self._scattering_factors(),
-                self.radiations_provider(),
-                minimum,
-                maximum,
-                threshold,
+            rows = self._reflection_results.rows(
+                self.structure, self.radiations_provider(), minimum, maximum, threshold
             )
         except Exception as error:
             if show_errors:
@@ -671,8 +701,9 @@ class ReflectionTablePage(CalculationPage):
     _sort_column = state_property("sort_column")
     _sort_descending = state_property("sort_descending")
 
-    def __init__(self, radiations_provider, on_import_paths=None, parent=None, *, state=None) -> None:
-        super().__init__(radiations_provider, parent, state=state)
+    def __init__(self, radiations_provider, on_import_paths=None, parent=None, *,
+                 state=None, reflection_results=None) -> None:
+        super().__init__(radiations_provider, parent, state=state, reflection_results=reflection_results)
         self.on_import_paths = on_import_paths
         self.summary_text = ""
         self._build_ui()
@@ -735,6 +766,8 @@ class ReflectionTablePage(CalculationPage):
         header.sectionResized.connect(self._remember_columns)
         header.sectionClicked.connect(self.sort_table)
         self.table.itemSelectionChanged.connect(self._selection_changed)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._reflection_menu)
         root.addWidget(self.table, 1)
 
         bottom = QHBoxLayout()
@@ -838,13 +871,8 @@ class ReflectionTablePage(CalculationPage):
             return
         try:
             minimum, maximum, threshold = self._parameters()
-            rows = calculate_reflections(
-                self.structure,
-                self._scattering_factors(),
-                self.radiations_provider(),
-                minimum,
-                maximum,
-                threshold,
+            rows = self._reflection_results.rows(
+                self.structure, self.radiations_provider(), minimum, maximum, threshold
             )
         except Exception as error:
             if show_errors:
@@ -880,6 +908,32 @@ class ReflectionTablePage(CalculationPage):
             )
         self._set_summary(summary)
         self._selection_changed()
+
+    def _reflection_menu(self, position) -> None:
+        item = self.table.itemAt(position)
+        if item is None:
+            return
+        index = item.data(0, ROW_INDEX_ROLE)
+        if not isinstance(index, int) or not 0 <= index < len(self.rows) or self.structure is None:
+            return
+        # Use the clicked row, not the current selection or the sorted row number.
+        row = self.rows[index]
+        name = f"{self.structure.name} {row.hkl} ({row.radiation})"
+        menu = QMenu(self.table)
+        add = menu.addAction(localised(
+            "Add to reference peaks…",
+            "Ajouter aux pics de référence…",
+            "Добавить в опорные пики…",
+        ))
+        add.triggered.connect(lambda: self._edit_reference_peak(name, row.two_theta))
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(self.table.viewport().mapToGlobal(position))
+
+    def _edit_reference_peak(self, name: str, two_theta: float) -> None:
+        dialog = ReferencePeaksDialog(self)
+        dialog.prefill_entry(name, two_theta)
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.open()
 
     def _fill_table(self) -> None:
         self.table.blockSignals(True)
@@ -1025,6 +1079,7 @@ class StructuresPage(QWidget):
         self.active_uid: str | None = None
         self.active_payload = None
         self._radiation_signature = tuple(radiation_settings.lines())
+        self._reflection_results = _ReflectionResults()
 
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
@@ -1043,11 +1098,13 @@ class StructuresPage(QWidget):
             radiation_settings.lines,
             plot_renderer_controller=plot_renderer_controller,
             state=store.structures.pattern,
+            reflection_results=self._reflection_results,
         )
         self.reflection_table = ReflectionTablePage(
             radiation_settings.lines,
             on_import_paths=on_import_paths,
             state=store.structures.table,
+            reflection_results=self._reflection_results,
         )
         self.tabs.addTab(self.structure_viewer, "")
         self.tabs.addTab(self.calculated_pattern, "")
@@ -1083,6 +1140,7 @@ class StructuresPage(QWidget):
             if self.active_uid is not None:
                 self.active_uid = None
                 self.active_payload = None
+                self._reflection_results.clear()
                 self.structure_viewer.clear_document()
                 self.calculated_pattern.clear_document()
                 self.reflection_table.clear_document()

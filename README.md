@@ -4,7 +4,7 @@
 
 <h1 align="center">XRD Combine</h1>
 
-Current version: **3.0.3**.
+Current version: **3.0.4**.
 
 XRD Combine is a desktop application for viewing, comparing, correcting, and
 interpreting X-ray diffraction data. It brings measured scans, crystal
@@ -100,6 +100,11 @@ The Viewer is used to inspect and compare measured scans and calculated phase
 patterns. A single loaded measurement is selected automatically; adding
 another measurement preserves the current selection.
 
+Choose **Plot settings → Plot theme → Colours** to make the background,
+joint fit, and shaded peaks easier to distinguish. The choice is saved with the
+Viewer. With several measurements visible, their individual colors are retained.
+The PyQtGraph **Save figure** button exports the visible plot in PNG, SVG, or PDF.
+
 - display several measurements and phases on the same plot;
 - select the coordinate and intensity axes contained in a measurement;
 - overlay compatible phases on a measured angular scan or display them
@@ -109,8 +114,10 @@ another measurement preserves the current selection.
 - change curve visibility, color, order, and vertical arrangement;
 - apply manual coordinate and intensity corrections;
 - align data using selected peaks or stored reference reflections;
-- search a selected interval for up to six distinguishable Voigt peaks,
+- use **Search peaks in selection** to find up to six distinguishable Voigt peaks,
   preview the profiles, and confirm individual components;
+- use **Search whole scan…** to review peak candidates over the full measurement,
+  with checked candidates marked on the plot;
 - use **Draw peak** to add a component by its center, height, and full width
   at half maximum (FWHM) and the background level beneath it — also under an
   existing peak; **Redraw selected…** in the peak table redraws an existing one;
@@ -212,8 +219,9 @@ result is accepted only when the refinement converges; otherwise the previous
 results remain and a message explains why. Repeating Do Fit on unchanged data
 gives the same result within a small fraction of each error.
 
-Refinements run in the background. While one runs, **Refining: …** and
-**Cancel** appear beside the status line, and the controls that change this
+Refinements run in the background. **Do Fit** shows estimated progress and
+**Cancel** beside the status line. The estimate can move back if the fit needs
+another pass to refine peak asymmetry. The controls that change this
 measurement's peaks or background are locked; plotting, zooming and other
 measurements remain available. The result is applied only if the peaks and
 background it was based on are unchanged; fill and hkl edits are kept.
@@ -484,7 +492,8 @@ calculated phase clears its previous calculation and orientation.
 
 ### Comparison
 
-The Comparison window is designed for presenting related scans as a set.
+Open **Send to comparison** in the Viewer's **Loaded datasets** section to
+present related scans as a set.
 
 - assemble measured curves and reference or substrate scans;
 - switch between overlaid and vertically offset presentation;
@@ -525,8 +534,8 @@ a different saved version is imported separately.
 
 Files contain source paths and checksums, workspace settings, accepted peaks
 with their errors, the background model and its steps and regions, spectral
-relationships and hkl assignments. 3.0.3 writes session schema 4 and reads
-schemas 1–3, including 3.0.2 files. For schemas 1 and 2, the saved background
+relationships and hkl assignments. 3.0.4 writes session schema 4 and reads
+schemas 1–4, including files from 3.0.2 and 3.0.3. For schemas 1 and 2, the saved background
 is shown unchanged until Do Fit or Find background recalculates it. Original scan
 and CIF contents are **not embedded**. Manually defined Cell Phases are stored
 as cell parameters and a space-group setting. Applied corrections are recorded
@@ -534,7 +543,8 @@ as ordered operations, including the axis used at each step. Shared source
 recipes are restored once; local Viewer replacements replay their additional
 operations once. A new corrected curve remains linked to its
 parent measurement. PyQtGraph plot formatting also restores line width, custom axis labels, grids,
-legend and tick visibility in Viewer and calculated patterns. Numeric source
+legend and tick visibility in Viewer and calculated patterns, and the plot theme
+in Viewer. Numeric source
 arrays, calculated caches, widgets, unfinished input, active dialogs, pending
 calculations and direct Matplotlib toolbar edits are not serialized. The previous
 in-memory undo/replacement snapshots are not restored.
@@ -680,6 +690,19 @@ under **About > Debug**. XRDML, RAW, XY, and CIF associations can be registered
 or removed without administrator rights. The application does not claim the
 generic XML, TXT, DAT, or CSV extensions.
 
+**Computation timings** in **About > Debug** records the wall time of peak
+search, background step detection, background refinement, Do Fit, and indexing.
+Enable recording and click **OK**, run the operation, then return to Debug
+to view or copy the report. Do Fit shows the result status, input sizes and
+time spent in the nonlinear solver, analytic Voigt derivatives, Jacobian calculations,
+and other major stages. Indexing reports the method, its search status,
+numbers of selected lines and candidates, and stage timings. For Visser,
+these include zone search, combination and lattice testing. For
+Boultif–Louër, they include time by crystal system (summed over zero
+hypotheses), domain subdivision and candidate testing. Nested times overlap. Recording is off initially
+and the 100 most recent entries are kept in memory for the current launch.
+Time spent waiting for confirmation dialogs is excluded.
+
 **3D transparency** in Debug controls Weighted Blended OIT for every structure
 view and pole-figure structure preview. Shift + right-click on the 3D canvas
 opens the same controls directly. Both options are off by default and changes
@@ -699,7 +722,7 @@ images:
 --icon "xrd_workbench\resources\xrd_combine.ico" --add-data "xrd_workbench\resources\xrd_combine.ico:." --add-data "xrd_workbench\resources\xrd_combine.png:."
 ```
 
-**Windows build with the startup image**
+**PyInstaller build with the startup window**
 
 Build from the project directory using the supplied `XRD_Combine.spec`:
 
@@ -714,12 +737,13 @@ The build uses **onedir** with no console window and keeps dependencies beside
 `dist\XRD Combine` folder. The spec includes the application images, reference
 database, runtime resources, required packages, and license notices.
 
-The static image at `xrd_workbench/resources/startup_splash.png` is displayed
-before Qt loads, limited to approximately 650 × 433 pixels, and closed after
-the main window appears. It has no changing text or progress indicator.
-Direct Python launches work without the startup image. Building the splash
-requires a Python installation with Tcl/Tk support; packaged Windows startup
-still requires a native Windows check.
+Source and packaged launches use the same startup window, with the version and
+a small signature drawn over `xrd_workbench/resources/startup_splash.png` at the display's
+pixel density. It opens only for the first instance, before loading the main
+interface, and closes after the first paint of the main window. The window uses
+Win32 on Windows, X11 or Wayland on Linux, and AppKit on macOS, with no separate
+executable. If the startup window is unavailable, the application proceeds as
+usual. Use `--no-splash` to skip it explicitly.
 
 For Nuitka, use:
 
@@ -741,6 +765,7 @@ See `VALIDATION.md` for the validation record supplied with this release.
 ## Documentation
 
 - [CHANGELOG.md](CHANGELOG.md) — consolidated release history;
+- [RELEASE_NOTES_3.0.4.md](RELEASE_NOTES_3.0.4.md) — what is new in 3.0.4 compared with 3.0.3;
 - [RELEASE_NOTES_3.0.3.md](RELEASE_NOTES_3.0.3.md) — what is new in 3.0.3 compared with 3.0.2;
 - [INDEXING.md](INDEXING.md) — indexing workflow, algorithm, search status, deviations and limits;
 - [FITTING_SPEC.md](FITTING_SPEC.md) — specification of the peak and background refinement;
@@ -757,8 +782,7 @@ Copyright (c) 2026 Mikhail Mirushchenko.
 
 ## How to cite
 
-If you use `XRD Combine` in academic work, please cite the Zenodo record:
+If you use `XRD Combine` in academic work, cite the version used. Citation
+metadata for this version is available in [`CITATION.cff`](CITATION.cff).
 
-[![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.22809711-blue.svg)](https://doi.org/10.5281/zenodo.22809711)
-
-You can also use the metadata provided in [`CITATION.cff`](CITATION.cff).
+Earlier archive: [Zenodo record](https://doi.org/10.5281/zenodo.22809711).

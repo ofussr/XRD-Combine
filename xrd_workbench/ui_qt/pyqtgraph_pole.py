@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from pathlib import Path
 from typing import Sequence
 
 import numpy as np
@@ -11,10 +10,8 @@ import pyqtgraph as pg
 from PySide6.QtCore import QEvent, QPointF, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QLinearGradient, QPalette
 from PySide6.QtWidgets import (
-    QFileDialog,
     QHBoxLayout,
     QLabel,
-    QMessageBox,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -22,6 +19,7 @@ from PySide6.QtWidgets import (
 
 from ..localization import tr
 from .pyqtgraph_interaction import handle_navigation_drag
+from .plot_export import save_plot_dialog
 
 
 VIRIDIS_STOPS = (
@@ -204,8 +202,12 @@ class PyQtGraphPolePlot(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.title_label)
-        layout.addLayout(body, 1)
+        self.graphics = QWidget()
+        graphics_layout = QVBoxLayout(self.graphics)
+        graphics_layout.setContentsMargins(0, 0, 0, 0)
+        graphics_layout.addWidget(self.title_label)
+        graphics_layout.addLayout(body, 1)
+        layout.addWidget(self.graphics, 1)
         layout.addLayout(controls)
 
         self.view_box.drag_started.connect(self.drag_started.emit)
@@ -247,21 +249,7 @@ class PyQtGraphPolePlot(QWidget):
         )
 
     def save_image(self) -> None:
-        path, _selected = QFileDialog.getSaveFileName(
-            self,
-            tr("text.save_figure"),
-            "pole_figure.png",
-            "PNG (*.png)",
-        )
-        if not path:
-            return
-        try:
-            if not Path(path).suffix:
-                path += ".png"
-            if not self.grab().save(path, "PNG"):
-                raise OSError(path)
-        except OSError as error:
-            QMessageBox.critical(self, tr("text.save_error"), str(error))
+        save_plot_dialog(self.graphics, "pole_figure.png", parent=self)
 
     def begin_frame(self, *, projection: str, angle_labels: bool, title: str) -> None:
         if self._legend is not None:

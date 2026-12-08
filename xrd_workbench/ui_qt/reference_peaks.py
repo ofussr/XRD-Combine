@@ -1,5 +1,6 @@
 """Native editor for the reference peaks used by the correction workflow."""
 
+import math
 from pathlib import Path
 
 from PySide6.QtCore import QStandardPaths, Qt
@@ -83,6 +84,19 @@ class ReferencePeaksDialog(QDialog):
         fallback = legacy_reference_peak_path() if path is None else None
         for name, value in read_reference_peaks(self.path, fallback_path=fallback).items():
             self._append_row(name, value)
+
+    def prefill_entry(self, name: str, two_theta: float) -> None:
+        """Prepare a reflection for review, or select its existing reference."""
+        for index, (saved_name, saved_value) in enumerate(self._rows()):
+            if (saved_name == name
+                    and math.isclose(float(saved_value), two_theta, rel_tol=0, abs_tol=1e-9)):
+                self.table.setCurrentItem(self.table.topLevelItem(index))
+                self.table.setFocus()
+                return
+        self.name_edit.setText(name)
+        self.value_edit.setText(f"{two_theta:.12g}")
+        self.name_edit.setFocus()
+        self.name_edit.selectAll()
 
     def _append_row(self, name: str, value: float) -> None:
         row = QTreeWidgetItem([name, str(value)])

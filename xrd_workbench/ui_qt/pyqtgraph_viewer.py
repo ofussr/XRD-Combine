@@ -9,13 +9,13 @@ from typing import Sequence
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPalette, QPen, QPixmap
+from PySide6.QtGui import QColor, QCursor, QIcon, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
-    QFileDialog,
     QFormLayout,
     QFrame,
     QGraphicsRectItem,
@@ -32,7 +32,29 @@ from PySide6.QtWidgets import (
 from ..localization import tr
 from ..models.viewer import PlotAppearance
 from ..services.peak_fitting import drawn_voigt_profile
+from .plot_export import save_plot_dialog, write_plot
 from .pyqtgraph_interaction import handle_navigation_drag
+
+
+def _log_view_values(values: np.ndarray, *, clip: bool = True) -> np.ndarray:
+    """Map non-positive line vertices below any finite positive axis limit."""
+
+    finite = np.isfinite(values)
+    positive = finite & (values > 0.0)
+    log_y = np.full(values.shape, np.nan, dtype=float)
+    np.log10(values, out=log_y, where=positive)
+    if clip:
+        # Match the clipping convention of Matplotlib's LogTransform. Let the
+        # ViewBox clip the path at its edge; never put the vertices on the edge.
+        log_y[finite & ~positive] = -1000.0
+    return log_y
+
+
+class _LogScanItem(pg.PlotDataItem):
+    """The data are already in view coordinates; only the axes take log mode."""
+
+    def setLogMode(self, xState: bool, yState: bool) -> None:
+        super().setLogMode(False, False)
 
 
 class ViewerAxisItem(pg.AxisItem):
@@ -220,6 +242,25 @@ def _toolbar_icon(kind: str, colour: QColor) -> QIcon:
     return QIcon(pixmap)
 
 
+def _zoom_cursor() -> QCursor:
+    pixmap = QPixmap(24, 24)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    centre = QPointF(9, 9)
+    # The halo keeps the lens visible over both dark and light plots.
+    for colour, width in ((Qt.GlobalColor.white, 4), (Qt.GlobalColor.black, 2)):
+        pen = QPen(colour, width)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        painter.drawEllipse(centre, 5.5, 5.5)
+        painter.drawLine(QPointF(13, 13), QPointF(20, 20))
+        painter.drawLine(QPointF(7, 9), QPointF(11, 9))
+        painter.drawLine(QPointF(9, 7), QPointF(9, 11))
+    painter.end()
+    return QCursor(pixmap, 9, 9)
+
+
 class ViewerPlotSettingsDialog(QDialog):
     """Small PyQtGraph counterpart of Matplotlib's plot-options dialog."""
 
@@ -249,6 +290,10 @@ class ViewerPlotSettingsDialog(QDialog):
         self.grid_enabled.setChecked(plot.grid_enabled)
         self.legend_enabled = QCheckBox()
         self.legend_enabled.setChecked(plot.legend_enabled)
+        self.plot_theme = QComboBox(self)
+        self.plot_theme.addItem(tr("qt.plot_theme_default"), "default")
+        self.plot_theme.addItem(tr("qt.plot_theme_peak_analysis"), "peak_analysis")
+        self.plot_theme.setCurrentIndex(max(0, self.plot_theme.findData(plot.theme)))
 
         x_ticks = QWidget()
         x_tick_layout = QHBoxLayout(x_ticks)
@@ -292,6 +337,10 @@ class ViewerPlotSettingsDialog(QDialog):
         form.addRow(tr("qt.plot_x_ticks"), x_ticks)
         form.addRow(tr("qt.plot_y_ticks"), y_ticks)
         form.addRow(tr("qt.plot_line_width"), self.line_width)
+        if plot.allow_analysis_theme:
+            form.addRow(tr("qt.plot_theme"), self.plot_theme)
+        else:
+            self.plot_theme.hide()
         form.addRow(tr("qt.plot_legend"), self.legend_enabled)
         form.addRow(tr("qt.plot_grid"), self.grid_enabled)
         form.addRow(tr("qt.plot_grid_opacity"), opacity_row)
@@ -348,6 +397,7 @@ class ViewerPlotSettingsDialog(QDialog):
             x_minor_ticks=self.x_minor_ticks.isChecked(),
             y_major_ticks=self.y_major_ticks.isChecked(),
             y_minor_ticks=self.y_minor_ticks.isChecked(),
+            theme=self.plot_theme.currentData() if self.plot.allow_analysis_theme else None,
         )
         self.accept()
 
@@ -487,6 +537,7 @@ class PyQtGraphViewerPlot(QWidget):
     grid_enabled = _appearance_property('grid_enabled')
     grid_alpha = _appearance_property('grid_alpha')
     legend_enabled = _appearance_property('legend_enabled')
+    theme = _appearance_property('theme')
     x_major_ticks = _appearance_property('x_major_ticks')
     x_minor_ticks = _appearance_property('x_minor_ticks')
     y_major_ticks = _appearance_property('y_major_ticks')
@@ -494,10 +545,11 @@ class PyQtGraphViewerPlot(QWidget):
     custom_x_label = _appearance_property('custom_x_label')
     custom_y_label = _appearance_property('custom_y_label')
 
-    def __init__(self, parent=None, *, appearance=None):
+    def __init__(self, parent=None, *, appearance=None, allow_analysis_theme=False):
         super().__init__(parent)
         self.save_filename = "viewer.png"
         self.appearance = appearance if appearance is not None else PlotAppearance()
+        self.allow_analysis_theme = allow_analysis_theme
         self._automatic_x_label = ""
         self._automatic_y_label = ""
         self.scale_mode = "linear"
@@ -719,7 +771,7 @@ class PyQtGraphViewerPlot(QWidget):
     def _apply_grid(self) -> None:
         alpha = self.grid_alpha if self.grid_enabled else 0.0
         self.scan_plot_item.showGrid(
-            x=self.grid_enabled,
+            x=self.grid_enabled and self.theme != "peak_analysis",
             y=self.grid_enabled,
             alpha=alpha,
         )
@@ -741,6 +793,13 @@ class PyQtGraphViewerPlot(QWidget):
             self.zoom_button.blockSignals(False)
         self.scan_view_box.set_zoom_enabled(enabled)
         self.phase_view_box.set_zoom_enabled(enabled)
+        cursor = _zoom_cursor() if enabled else None
+        for widget in (self.scan_plot_widget, self.phase_plot_widget):
+            viewport = widget.viewport()
+            if cursor is None:
+                viewport.unsetCursor()
+            else:
+                viewport.setCursor(cursor)
 
     def _zoom_region(
         self,
@@ -784,6 +843,7 @@ class PyQtGraphViewerPlot(QWidget):
         x_minor_ticks: bool,
         y_major_ticks: bool,
         y_minor_ticks: bool,
+        theme: str | None = None,
     ) -> None:
         self.line_width = max(0.25, min(8.0, float(line_width)))
         self.grid_enabled = bool(grid_enabled)
@@ -795,6 +855,8 @@ class PyQtGraphViewerPlot(QWidget):
         self.x_minor_ticks = bool(x_minor_ticks)
         self.y_major_ticks = bool(y_major_ticks)
         self.y_minor_ticks = bool(y_minor_ticks)
+        if self.allow_analysis_theme and theme in {"default", "peak_analysis"}:
+            self.theme = theme
         self._apply_ticks()
         self._apply_grid()
         self.settings_changed.emit()
@@ -900,16 +962,20 @@ class PyQtGraphViewerPlot(QWidget):
         marker = ({"symbol": "o", "symbolSize": 5,
                    "symbolBrush": pen_colour, "symbolPen": None}
                   if symbols else {})
-        item = pg.PlotDataItem(
+        values = np.asarray(y_values, dtype=float)
+        item_class = _LogScanItem if self._logarithmic else pg.PlotDataItem
+        if self._logarithmic:
+            values = _log_view_values(values, clip=not symbols)
+        item = item_class(
             np.asarray(x_values, dtype=float),
-            np.asarray(y_values, dtype=float),
+            values,
             pen=None if symbols else pen,
             name=name,
             connect="finite",
             skipFiniteCheck=False,
             **marker,
         )
-        self.scan_plot_item.addItem(item)
+        self.scan_plot_item.addItem(item, ignoreBounds=self._logarithmic)
         return item
 
     def add_scan_marker(self, x_value: float, colour: str) -> object:
@@ -920,7 +986,7 @@ class PyQtGraphViewerPlot(QWidget):
         self.scan_plot_item.addItem(line, ignoreBounds=True)
         return line
 
-    def add_peak_shade(self, x_values, background, top, colour: str) -> None:
+    def add_peak_shade(self, x_values, background, top, colour: str, *, opacity=23) -> None:
         """Draw a saved fitted component faintly above its local background."""
 
         x = np.asarray(x_values, dtype=float)
@@ -929,12 +995,12 @@ class PyQtGraphViewerPlot(QWidget):
         if self._logarithmic:
             # PlotCurveItem does not inherit PlotItem's log transform; unlike
             # PlotDataItem, FillBetweenItem needs view-space y coordinates.
-            bottom = np.log10(np.maximum(bottom, np.finfo(float).tiny))
-            upper = np.log10(np.maximum(upper, np.finfo(float).tiny))
+            bottom = _log_view_values(bottom)
+            upper = _log_view_values(upper)
         bottom_curve = pg.PlotCurveItem(x=x, y=bottom, pen=None)
         top_curve = pg.PlotCurveItem(x=x, y=upper, pen=None)
         brush = QColor(colour)
-        brush.setAlpha(23)
+        brush.setAlpha(opacity)
         fill = pg.FillBetweenItem(bottom_curve, top_curve, brush=pg.mkBrush(brush))
         # The plot's white background covers negative-z graphics in some Qt
         # styles. Keep the translucent fill in front of that background.
@@ -997,6 +1063,16 @@ class PyQtGraphViewerPlot(QWidget):
         self._legend.anchor((1, 0), (1, 0))
         for item, name in entries:
             self._legend.addItem(item, name)
+
+    @staticmethod
+    def shade_legend_sample(colour: str, opacity: int):
+        brush = QColor(colour)
+        brush.setAlpha(opacity)
+        return pg.PlotDataItem(symbol="s", symbolPen=None, symbolBrush=pg.mkBrush(brush), pen=None)
+
+    @staticmethod
+    def line_legend_sample(pen):
+        return pg.PlotDataItem(pen=pen)
 
     @staticmethod
     def _segment_arrays(
@@ -1265,9 +1341,13 @@ class PyQtGraphViewerPlot(QWidget):
         return self._scene_distance(self.overlay_view_box, first, second)
 
     def set_peak_selection_enabled(self, enabled: bool) -> None:
+        if enabled and self.zoom_button.isChecked():
+            self.set_zoom_enabled(False)
         self.scan_view_box.set_selection_enabled(enabled)
 
     def set_manual_peak_enabled(self, enabled: bool) -> None:
+        if enabled and self.zoom_button.isChecked():
+            self.set_zoom_enabled(False)
         self.scan_view_box.set_manual_enabled(enabled)
 
     def show_manual_seed(self, start_x: float, start_y: float,
@@ -1303,6 +1383,29 @@ class PyQtGraphViewerPlot(QWidget):
         self._temporary_scan_items.clear()
         self._manual_seed_item = None
 
+    def show_full_scan_peaks(self, x, y, focus, focus_x) -> None:
+        """Show the checked peak markers without moving the viewport."""
+        if self._logarithmic:
+            y = _log_view_values(np.asarray(y), clip=False)
+        valid = np.isfinite(y)
+        if focus_x is not None:
+            line = pg.InfiniteLine(
+                pos=float(focus_x), angle=90,
+                pen=pg.mkPen((230, 126, 34, 140), width=1.1, style=Qt.PenStyle.DashLine),
+            )
+            line.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            line.setZValue(6)
+            self.scan_plot_item.addItem(line, ignoreBounds=True)
+            self._temporary_scan_items.append(line)
+        markers = pg.ScatterPlotItem(
+            x=x[valid], y=y[valid], size=np.where(focus[valid], 15, 9),
+            symbol="o", pen=pg.mkPen("#e67e22", width=1.6), brush=pg.mkBrush(None),
+        )
+        markers.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        markers.setZValue(8)
+        self.scan_plot_item.addItem(markers, ignoreBounds=True)
+        self._temporary_scan_items.append(markers)
+
     def show_peak_fit(
         self,
         selected_x: Sequence[float],
@@ -1313,6 +1416,10 @@ class PyQtGraphViewerPlot(QWidget):
         centre_y: float,
     ) -> None:
         self.clear_peak_fit()
+        line_class = _LogScanItem if self._logarithmic else pg.PlotDataItem
+        line_y = np.asarray(fit_y, dtype=float)
+        if self._logarithmic:
+            line_y = _log_view_values(line_y)
         items = [
             pg.PlotDataItem(
                 x=np.asarray(selected_x, dtype=float),
@@ -1323,9 +1430,9 @@ class PyQtGraphViewerPlot(QWidget):
                 symbolBrush=pg.mkBrush("#2ca02c"),
                 symbolSize=7,
             ),
-            pg.PlotDataItem(
+            line_class(
                 x=np.asarray(fit_x, dtype=float),
-                y=np.asarray(fit_y, dtype=float),
+                y=line_y,
                 pen=pg.mkPen("#ff9800", width=2.0),
                 connect="finite",
             ),
@@ -1391,19 +1498,11 @@ class PyQtGraphViewerPlot(QWidget):
                 self._temporary_scan_items.append(item)
 
     def save_png(self, path: str | Path) -> bool:
-        return bool(self.graphs.grab().save(str(path), "PNG"))
+        try:
+            write_plot(self.graphs, Path(path).with_suffix(".png"))
+        except OSError:
+            return False
+        return True
 
     def save_image(self) -> None:
-        path, _selected_filter = QFileDialog.getSaveFileName(
-            self,
-            tr("text.save_figure"),
-            self.save_filename,
-            "PNG (*.png)",
-        )
-        if not path:
-            return
-        target = Path(path)
-        if not target.suffix:
-            target = target.with_suffix(".png")
-        if not self.save_png(target):
-            QMessageBox.critical(self, tr("text.save_figure"), str(target))
+        save_plot_dialog(self.graphs, self.save_filename, parent=self)

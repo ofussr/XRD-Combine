@@ -296,9 +296,15 @@ class ProjectPanel(QWidget):
         self.tree.itemCollapsed.connect(self._remember_expansion)
         layout.addWidget(self.tree, 1)
 
+        self.object_count = QLabel()
+        layout.addWidget(self.object_count)
         self.status = QLabel()
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
+        self._status_timer = QTimer(self)
+        self._status_timer.setSingleShot(True)
+        self._status_timer.timeout.connect(self._selection_changed)
         self.remove_button = QPushButton()
         self.remove_button.clicked.connect(self.remove_selected)
         layout.addWidget(self.remove_button)
@@ -451,23 +457,29 @@ class ProjectPanel(QWidget):
             self._schedule_refresh()
 
     def _selection_changed(self) -> None:
+        self.object_count.setText(tr("qt.project_objects_count", count=len(self.store.documents)))
         uid = self.selected_uid()
         document = self.store.documents.get(uid) if uid else None
-        if document is None:
-            self.status.setText(
-                tr("qt.project_objects_count", count=len(self.store.documents))
-            )
-            self.remove_button.setEnabled(False)
+        self.remove_button.setEnabled(document is not None)
+        if self._status_timer.isActive():
             return
-        if document.kind == CELL_PHASE:
+        if document is None:
+            details = ""
+        elif document.kind == CELL_PHASE:
             phase = document.payload
             suffix = f" [{phase.setting.choice}]" if phase.setting.choice else ""
-            self.status.setText(
-                f"{phase.setting.number}: {phase.setting.international_short}{suffix}"
-            )
+            details = f"{phase.setting.number}: {phase.setting.international_short}{suffix}"
         else:
-            self.status.setText(str(document.source))
-        self.remove_button.setEnabled(True)
+            details = str(document.source)
+        self._set_status(details)
+
+    def show_status_message(self, message: str) -> None:
+        self._status_timer.start(8000)
+        self._set_status(message)
+
+    def _set_status(self, message: str) -> None:
+        self.status.setText(message)
+        self.status.setVisible(bool(message))
 
     def _store_event(self, _event, _document, _workspace) -> None:
         if not self._refreshing:

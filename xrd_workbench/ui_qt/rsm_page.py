@@ -27,6 +27,7 @@ from ..services.rsm import (
     q_to_angles, reflection_point,
 )
 from .pyqtgraph_interaction import handle_navigation_drag
+from .plot_export import save_plot_dialog
 from .radiation import RadiationSelector
 from .import_messages import show_import_warnings, import_error_text
 
@@ -99,13 +100,10 @@ def _controls_plot(parent: QWidget):
 
 
 def _export(plot: pg.PlotWidget, parent: QWidget, stem: str):
-    path, _filter = QFileDialog.getSaveFileName(
-        parent, L("Save RSM map", "Enregistrer la carte RSM", "Сохранить карту RSM"),
-        str(Path.cwd() / f"{stem}.png"), "PNG (*.png)",
+    save_plot_dialog(
+        plot, Path.cwd() / f"{stem}.png", parent=parent,
+        title=L("Save RSM map", "Enregistrer la carte RSM", "Сохранить карту RSM"),
     )
-    if path:
-        import pyqtgraph.exporters
-        pyqtgraph.exporters.ImageExporter(plot.getPlotItem()).export(path)
 
 
 def _numbered_files(selected: list[Path]) -> list[Path]:
@@ -299,7 +297,7 @@ class ExperimentalRSM(QWidget):
         self.add_cif_button.setText(L("Add CIF reflections", "Ajouter les réflexions CIF", "Добавить рефлексы CIF"))
         self.remove_cif_button.setText(L("Remove CIF reflections", "Retirer les réflexions CIF", "Убрать рефлексы CIF"))
         self.draw_button.setText(L("Draw map", "Tracer la carte", "Построить карту"))
-        self.save_button.setText(L("Save PNG…", "Enregistrer PNG…", "Сохранить PNG…"))
+        self.save_button.setText(tr("text.save_figure"))
 
     def open_raw(self):
         files, _ = QFileDialog.getOpenFileNames(self, self.open_raw_button.text(),
@@ -791,7 +789,7 @@ class CalculatedRSM(QWidget):
         self.labels.setText(L("Show hkl labels", "Afficher les indices hkl", "Показывать индексы hkl"))
         self.target_marker.setText(L("Show target marker", "Afficher le marqueur cible", "Показывать метку цели"))
         self.draw_button.setText(L("Calculate map", "Calculer la carte", "Рассчитать карту"))
-        self.save_button.setText(L("Save PNG…", "Enregistrer PNG…", "Сохранить PNG…"))
+        self.save_button.setText(tr("text.save_figure"))
         self._target_changed()
 
     def _target_changed(self, *_args):

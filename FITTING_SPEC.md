@@ -106,7 +106,30 @@ are the quantities that matter.
 
 ### 4.2 Search in a region → ✓
 Found peaks become prepared components like drawn ones, but without a level
-hint.
+hint. The search subtracts already accepted profiles. A fresh search can use
+a temporary Sonneveld–Visser background averaged over 30 shifted grids.
+The selected interval supplies the background samples; the surrounding
+margin still constrains peak tails. When a confirmed step crosses the
+selection, the search estimates the background separately on either side
+and uses the measured transition width to join the estimates. Manual
+exclusions and very short segments retain the existing background path.
+If a systematically
+overestimated background hides a prominent maximum, the preview can fit a
+local linear correction alongside the peaks. The correction retains the
+background's existing shape and any steps. It applies only to the preview;
+confirming the peaks leaves the accepted background unchanged until Do Fit
+or an explicit background recalculation.
+
+**Search whole scan…** works independently of the visible plot range. It
+proposes resolved maxima from overlapping local windows with the same
+temporary background estimator, and accounts for already accepted steps.
+There is no six-peak limit. The review table shows position and estimated
+height in source measurement units. While the review is open, checked
+candidates are marked on the measured curve and its current row is
+highlighted if checked. The plot remains available for zoom and pan.
+Add the selected rows as prepared
+components; use Do Fit to refine them. Closing the review leaves accepted
+peaks and the accepted background unchanged.
 
 ### 4.3 Do Fit
 - **All** components of the measurement and the background are refined
@@ -155,6 +178,7 @@ Confirmed steps are used in the initial background estimate (each segment
 between steps is estimated separately) and in the joint fit (free height;
 width from the local fit or a few data steps, at least 0.01°). A step inside
 an ignored interval is not used.
+The same confirmed positions and widths are used by the local peak search.
 
 **Interface.** **Find background** first searches for steps. If new ones are
 found (neither accepted nor rejected before), a window lists them: check box,
@@ -186,7 +210,10 @@ finished but before it is applied; edits of fill and hkl are kept.
 - The outer loop recomputes robust weights, the noise model and the stiff
   zones at components from a reference model; inside, the non-linear
   parameters are optimised (the linear ones — background and heights — are
-  solved exactly). Convergence criterion: the solution of the previous pass is
+  solved exactly). The projected Jacobian for the nonlinear solver uses
+  analytic derivatives of each normalized Voigt profile, including the
+  left-side width ratio for split profiles. These are evaluated through
+  SciPy on the same local windows as the profiles. Convergence criterion: the solution of the previous pass is
   worse than the current one for the objective of the current pass by less
   than Δχ² = 0.01, i.e. no combination of parameters moved by more than ~0.1
   of its uncertainty. At most 25 passes; otherwise `limit`.

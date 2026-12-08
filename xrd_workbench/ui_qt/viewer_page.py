@@ -11,8 +11,8 @@ from threading import Event
 from typing import Callable
 
 import numpy as np
-from PySide6.QtCore import QEvent, QObject, QRunnable, QThreadPool, Qt, Signal
-from PySide6.QtGui import QBrush, QColor
+from PySide6.QtCore import QEvent, QObject, QPoint, QRunnable, QThreadPool, QTimer, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -66,6 +66,7 @@ from ..services.phase_scan import calculate_scan_reflections, scan_profile, shif
 from ..models.project import CELL_PHASE, CIF, SCAN, VIEWER
 from ..models.correction import CorrectionRequest, validate_result_mode
 from ..models.radiation import PRESETS, RadiationSettings
+from ..models.scan import Scan1D
 from ..models.viewer import (
     PlotItem,
     ViewerViewport,
@@ -93,12 +94,15 @@ from ..services.peak_fitting import (
     fit_gaussian_peak, fit_voigt_region,
 )
 from ..models.background import BackgroundAnchors, FittedBackground
-from ..services.background import estimate_background
+from ..services.background import estimate_background, estimate_search_background
 from ..services.analysis import (
-    WIDTH_GROWTH, AnalysisFitError, BackgroundSettings, commit_fit, find_companion_pairs,
-    prepare_background, prepare_fit, prepare_refit, run_fit, settings_for, suggest_steps,
+    WIDTH_GROWTH, AnalysisFitError, BackgroundSettings, FitProgress, commit_fit,
+    find_companion_pairs, prepare_background, prepare_fit, prepare_refit, run_fit,
+    settings_for, suggest_steps,
 )
 from ..services.background_steps import refine_step
+from ..services.full_peak_search import PeakCandidate, search_full_scan
+from ..services.timings import TimingRecorder
 from ..services.joint_fit import BASE_BEND
 from ..services.joint_fit import shape as component_shape
 from ..services.reference_peaks import (
@@ -111,6 +115,8 @@ from ..services.substrate_calibration import (
 )
 from .radiation import RadiationSelector
 from .background_steps_dialog import BackgroundStepsDialog, StepRow
+from .fit_progress import FitProgressBar
+from .full_peak_search_dialog import FullPeakSearchDialog
 from .peak_table import (
     PEAK_COLOURS, UNREFINED_COLOUR, CompanionReviewDialog, PeakTableDialog,
 )
@@ -141,6 +147,16 @@ class PendingPeakFit:
     replace_number: int | None = None
     # Background level marked by a drawn gesture (kept as the user's hint).
     hint_level: float | None = None
+
+
+@dataclass(frozen=True)
+class _FullPeakReview:
+    uid: str
+    scan: Scan1D
+    axis: str
+    candidates: tuple[PeakCandidate, ...]
+    dialog: FullPeakSearchDialog
+    measured_y: np.ndarray
 
 
 class _PhaseReflectionSignals(QObject):
@@ -199,22 +215,35 @@ class _PhaseReflectionTask(QRunnable):
 
 class _AnalysisSignals(QObject):
     finished = Signal(object, object, object)
+    progress = Signal(object, object)
 
 
 class _AnalysisTask(QRunnable):
     """Run one prepared peak/background refinement outside the Qt event loop."""
 
-    def __init__(self, token: int, job, cancel_event: Event) -> None:
+    def __init__(self, token: int, job, cancel_event: Event, timings: TimingRecorder,
+                 operation: str) -> None:
         super().__init__()
         self.token, self.job, self.cancel_event = token, job, cancel_event
+        self.timings, self.operation = timings, operation
         self.signals = _AnalysisSignals()
 
     def run(self) -> None:
         try:
-            outcome, error = run_fit(self.job, cancelled=self.cancel_event.is_set), None
+            with self.timings.operation(self.operation, points=self.job.x.size,
+                                        peaks=len(self.job.peaks), steps=len(self.job.settings.steps)):
+                options = {}
+                if self.operation == "fit.do_fit":
+                    options["progress"] = self._report_progress
+                outcome = run_fit(self.job, cancelled=self.cancel_event.is_set, **options)
+            error = None
         except Exception as exc:  # reported on the GUI thread
             outcome, error = None, exc
         self.signals.finished.emit(self.token, outcome, error)
+
+    def _report_progress(self, progress: FitProgress) -> None:
+        if not self.cancel_event.is_set():
+            self.signals.progress.emit(self.token, progress)
 
 
 @dataclass
@@ -224,6 +253,7 @@ class _RunningAnalysis:
     title: str
     scan: object
     success_text: str
+    progress: FitProgress | None
 
 
 def _reference_peak_path() -> Path:
@@ -703,6 +733,7 @@ class ViewerPage(QWidget):
         self.on_open_poles = on_open_poles
         self.plot_renderer_controller = plot_renderer_controller
         self.debug_features = debug_features
+        self._timings = debug_features.timings if debug_features is not None else TimingRecorder()
         self._indexing_dialogs = {}
         self.plot_renderer = "matplotlib"
         self.pyqtgraph_plot = None
@@ -744,6 +775,7 @@ class ViewerPage(QWidget):
         self._manual_mpl_cids: list[int] = []
         self._manual_mpl_start: tuple[float, float] | None = None
         self._pending_peak_fit: PendingPeakFit | None = None
+        self._full_peak_review: _FullPeakReview | None = None
         self.analysis = self.store.analysis
         self._scan_payloads: dict[str, object] = {}
         self._phase_payloads: dict[str, object] = {}
@@ -808,6 +840,8 @@ class ViewerPage(QWidget):
         if not (uids & (self.items.keys() | self.store.assignments[VIEWER]
                          | self._scan_payloads.keys() | self._phase_payloads.keys())):
             return
+        if self._full_peak_review is not None and self._full_peak_review.uid in uids:
+            self._close_full_peak_review()
         if self._pending_peak_fit is not None and self._pending_peak_fit.uid in uids:
             self._discard_peak_preview()
         documents_changed = (self._scan_payloads.keys() | self._phase_payloads.keys()) != self.items.keys()
@@ -889,6 +923,7 @@ class ViewerPage(QWidget):
         self.up_button = QPushButton()
         self.down_button = QPushButton()
         self.structure_button = QPushButton()
+        self.comparison_button = QPushButton()
         for button in (
             self.visibility_button,
             self.colour_button,
@@ -901,6 +936,7 @@ class ViewerPage(QWidget):
             self.up_button,
             self.down_button,
             self.structure_button,
+            self.comparison_button,
         ):
             _allow_horizontal_shrink(button)
         self.pole_button.clicked.connect(self.open_selected_poles)
@@ -913,6 +949,8 @@ class ViewerPage(QWidget):
         self.clear_button.clicked.connect(self.clear_all)
         if self.on_open_reflection_table is not None:
             self.table_button.clicked.connect(self.open_selected_reflection_table)
+        if self.on_open_comparison is not None:
+            self.comparison_button.clicked.connect(self.on_open_comparison)
         self.up_button.clicked.connect(lambda: self.move_selected(-1))
         self.down_button.clicked.connect(lambda: self.move_selected(1))
         data_buttons.addWidget(self.visibility_button, 0, 0)
@@ -926,10 +964,13 @@ class ViewerPage(QWidget):
         data_buttons.addWidget(self.up_button, 4, 0, 1, 2)
         data_buttons.addWidget(self.down_button, 4, 2, 1, 2)
         data_buttons.addWidget(self.structure_button, 5, 0, 1, 4)
+        data_buttons.addWidget(self.comparison_button, 6, 0, 1, 4)
         self.data_section.content_layout.addLayout(data_buttons)
 
         self.peak_section = CollapsibleSection("")
         self.controls_layout.addWidget(self.peak_section)
+        self.full_peak_search_button = QPushButton()
+        self.full_peak_search_button.clicked.connect(self.search_peaks_full_scan)
         self.peak_search_button = QPushButton()
         self.peak_search_button.clicked.connect(self.activate_peak_search)
         self.peak_draw_button = QPushButton()
@@ -938,6 +979,7 @@ class ViewerPage(QWidget):
         self.peak_do_fit_button.clicked.connect(self._do_selected_peak_fit)
         self.peak_table_button = QPushButton()
         self.peak_table_button.clicked.connect(self.open_peak_table)
+        self.peak_section.content_layout.addWidget(self.full_peak_search_button)
         self.peak_section.content_layout.addWidget(self.peak_search_button)
         self.peak_section.content_layout.addWidget(self.peak_draw_button)
         self.peak_section.content_layout.addWidget(self.peak_do_fit_button)
@@ -1350,30 +1392,29 @@ class ViewerPage(QWidget):
         self.cursor_position.setWordWrap(False)
         self.cursor_position.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.analysis_busy_label = QLabel()
+        self.analysis_busy_label.setWordWrap(True)
+        self.analysis_busy_label.setTextFormat(Qt.TextFormat.PlainText)
         self.analysis_cancel_button = QPushButton()
         self.analysis_cancel_button.clicked.connect(lambda: self.cancel_analysis())
+        self.analysis_progress_bar = FitProgressBar()
+        self._fit_done_timer = QTimer(self)
+        self._fit_done_timer.setSingleShot(True)
+        self._fit_done_timer.timeout.connect(self._refresh_analysis_status)
         self.analysis_busy_label.hide()
         self.analysis_cancel_button.hide()
+        self.analysis_progress_bar.hide()
         status_row = QHBoxLayout()
         status_row.addWidget(self.status,1)
         status_row.addWidget(self.analysis_busy_label)
         status_row.addWidget(self.analysis_cancel_button)
         status_row.addWidget(self.cursor_position)
         plot_layout.addLayout(status_row, 4, 0, 1, 2)
+        plot_layout.addWidget(self.analysis_progress_bar, 5, 0, 1, 2)
         plot_layout.setRowStretch(0, 1)
         splitter.addWidget(plot_widget)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         splitter.setSizes((315, 900))
-
-        comparison_bar = QHBoxLayout()
-        comparison_bar.setContentsMargins(8, 4, 8, 8)
-        comparison_bar.addStretch(1)
-        self.comparison_button = QPushButton()
-        if self.on_open_comparison is not None:
-            self.comparison_button.clicked.connect(self.on_open_comparison)
-        comparison_bar.addWidget(self.comparison_button)
-        root.addLayout(comparison_bar)
 
     def _connect_plot_events(self) -> None:
         self.canvas.mpl_connect("button_press_event", self._plot_clicked)
@@ -1447,7 +1488,8 @@ class ViewerPage(QWidget):
             if self.pyqtgraph_plot is None:
                 from .pyqtgraph_viewer import PyQtGraphViewerPlot
 
-                self.pyqtgraph_plot = PyQtGraphViewerPlot(self, appearance=self.viewer_state.plot.appearance)
+                self.pyqtgraph_plot = PyQtGraphViewerPlot(
+                    self, appearance=self.viewer_state.plot.appearance, allow_analysis_theme=True)
                 self.pyqtgraph_plot.plot_clicked.connect(
                     self._pyqtgraph_plot_clicked
                 )
@@ -1544,8 +1586,20 @@ class ViewerPage(QWidget):
     def retranslate(self) -> None:
         self.data_section.set_title(tr("text.loaded_datasets"))
         self.peak_section.set_title(localised("Peak search", "Recherche de pics", "Поиск пиков"))
+        self.full_peak_search_button.setText(localised(
+            "Search whole scan…", "Rechercher sur tout le balayage…", "Найти пики по всему диапазону…",
+        ))
+        self.full_peak_search_button.setToolTip(localised(
+            "Search the whole measurement, regardless of zoom. Confirm background steps "
+            "via Find background first if the scan has steps.",
+            "Rechercher sur tout le balayage, quel que soit le zoom. Si le fond présente des sauts, "
+            "validez-les d’abord avec Estimer le fond.",
+            "Поиск по всему измерению независимо от масштаба. Если на фоне есть ступеньки, "
+            "сначала подтвердите их командой «Найти фон».",
+        ))
         self.peak_search_button.setText(localised(
-            "Select and fit peaks…", "Sélectionner et ajuster des pics…", "Выделить и найти пики…"
+            "Search peaks in selection", "Rechercher les pics dans la sélection",
+            "Найти пики в выделенной области"
         ))
         self.peak_draw_button.setText(localised(
             "Draw peak…", "Dessiner un pic…", "Нарисовать пик…"
@@ -1601,6 +1655,9 @@ class ViewerPage(QWidget):
         self.background_steps_button.setText(localised(
             "Background steps…", "Marches du fond…", "Ступеньки фона…"))
         self.analysis_cancel_button.setText(localised("Cancel", "Annuler", "Отменить"))
+        self.analysis_progress_bar.setAccessibleName(localised(
+            "Estimated refinement progress", "Progression estimée de l’ajustement",
+            "Оценка выполнения подгонки"))
         self.background_reset_button.setText(localised(
             "Remove background", "Supprimer le fond", "Убрать фон"))
         self.peak_preview_confirm.setToolTip(localised(
@@ -1893,6 +1950,9 @@ class ViewerPage(QWidget):
             and self.on_open_reflection_table is not None
         )
         idle = item is None or item.uid not in self._analysis_jobs
+        self.full_peak_search_button.setEnabled(
+            bool(item is not None and item.scan is not None and item.visible and idle)
+        )
         self.peak_search_button.setEnabled(item is not None and item.scan is not None and idle)
         self.peak_draw_button.setEnabled(item is not None and item.scan is not None and idle)
         self.peak_do_fit_button.setEnabled(bool(item is not None and item.scan is not None
@@ -2030,6 +2090,8 @@ class ViewerPage(QWidget):
         axis_name = self.axis_combo.currentData()
         if item is None or item.scan is None or not axis_name:
             return
+        if str(axis_name) != item.scan.axis_name:
+            self._close_full_peak_review()
         item.scan.use_axis(str(axis_name))
         if (
             self.viewer_state.plot.x_display_mode == "d"
@@ -2383,6 +2445,7 @@ class ViewerPage(QWidget):
         self.status.setText(tr("qt.correction_saved", name=path.name))
 
     def _cancel_peak_fit(self) -> None:
+        self._close_full_peak_review()
         self._discard_peak_preview()
         for connection in self._manual_mpl_cids:
             self.canvas.mpl_disconnect(connection)
@@ -2589,6 +2652,146 @@ class ViewerPage(QWidget):
                 "Выделите по горизонтали область с пиками на основном графике.",
             ))
 
+    def search_peaks_full_scan(self) -> None:
+        """Review initial peak components over the selected scan's entire axis."""
+        item = self._selected_item()
+        if (item is None or item.scan is None or not item.visible
+                or self._refuse_while_fitting(item.uid)):
+            return
+        if self._full_peak_review is not None and self._full_peak_review.uid == item.uid:
+            dialog = self._full_peak_review.dialog
+            dialog.raise_()
+            dialog.activateWindow()
+            return
+        self._cancel_peak_fit()
+        scan = item.scan
+        axis = scan.axis_name
+        title = localised("Peak search", "Recherche de pics", "Поиск пиков")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            with self._timings.operation("peaks.whole_scan", points=scan.x.size) as counts:
+                existing = self.analysis.peaks_for(item.uid, axis)
+                candidates = search_full_scan(
+                    scan.x, scan.y, axis_name=axis, settings=self._background_settings(item),
+                    existing_profiles=self._accepted_peak_profiles(item, scan.x) if existing else None,
+                    existing_centers=tuple(peak.source_center for peak in existing),
+                )
+                if counts is not None:
+                    counts["candidates"] = len(candidates)
+        except XRDDataError as exc:
+            candidates = ()
+            error = (localised(
+                "The scan needs at least twelve measured points.",
+                "Le balayage doit comporter au moins douze points de mesure.",
+                "В измерении должно быть не менее двенадцати точек.",
+            ) if exc.code == "peak_find_points" else self._peak_fit_error(exc))
+        else:
+            error = None
+        finally:
+            QApplication.restoreOverrideCursor()
+        if error is not None:
+            QMessageBox.warning(self, title, error)
+            return
+        if not candidates:
+            self.status.setText(localised(
+                "No new peaks found across the full scan.",
+                "Aucun nouveau pic sur l’ensemble du balayage.",
+                "Новых пиков по всему диапазону не найдено.",
+            ))
+            return
+        dialog = FullPeakSearchDialog(
+            scan.name, axis, [c.center for c in candidates], [c.height for c in candidates], self,
+        )
+        valid = np.isfinite(scan.x) & np.isfinite(scan.y)
+        order = np.argsort(scan.x[valid], kind="stable")
+        measured_y = np.interp([c.center for c in candidates], scan.x[valid][order],
+                               scan.y[valid][order])
+        self._full_peak_review = _FullPeakReview(item.uid, scan, axis, candidates, dialog, measured_y)
+        dialog.preview_changed.connect(self._show_full_peak_preview)
+        dialog.finished.connect(self._finish_full_peak_review)
+        dialog.move(self.mapToGlobal(QPoint(12, 42)))
+        dialog.show()
+        self._show_full_peak_preview()
+
+    def hideEvent(self, event) -> None:
+        self._close_full_peak_review()
+        super().hideEvent(event)
+
+    def _close_full_peak_review(self) -> None:
+        if self._full_peak_review is not None:
+            self._full_peak_review.dialog.reject()
+
+    def _full_peak_review_item(self, review: _FullPeakReview) -> PlotItem | None:
+        item = self.items.get(review.uid)
+        if (item is None or not item.visible or item.scan is not review.scan
+                or item.scan.axis_name != review.axis):
+            return None
+        return item
+
+    def _show_full_peak_preview(self) -> None:
+        review = self._full_peak_review
+        if review is None:
+            return
+        item = self._full_peak_review_item(review)
+        if item is None:
+            self._close_full_peak_review()
+            return
+        self._clear_peak_fit_artifacts()
+        rows = review.dialog.selected_rows()
+        if not rows:
+            return
+        centers = np.asarray([review.candidates[row].center for row in rows])
+        x = self._display_x_values(item, centers * item.x_scale + item.x_shift)
+        curve_index = next(i for i, scan in enumerate(self.viewer_state.visible_scans())
+                           if scan.uid == item.uid)
+        scale = self.viewer_state.plot.intensity_scale
+        y = transformed_intensity(review.measured_y[rows] * item.y_factor + item.y_shift, scale)
+        y += curve_index * self.viewer_state.plot.vertical_offset
+        valid = np.isfinite(x) & np.isfinite(y)
+        focus = np.asarray(rows) == review.dialog.table.currentRow()
+        focus_x = next(iter(x[valid & focus]), None)
+        if self.plot_renderer == "pyqtgraph" and self.pyqtgraph_plot is not None:
+            self.pyqtgraph_plot.show_full_scan_peaks(x[valid], y[valid], focus[valid], focus_x)
+        else:
+            if focus_x is not None:
+                self._fit_artists.append(self.scan_axis.axvline(
+                    focus_x, color="#e67e22", alpha=.55, linestyle="--", linewidth=1.1, zorder=6,
+                ))
+            self._fit_artists.append(self.scan_axis.scatter(
+                x[valid], y[valid], s=np.where(focus[valid], 110, 39),
+                facecolors="none", edgecolors="#e67e22", linewidths=1.5, zorder=8,
+            ))
+            self.canvas.draw_idle()
+
+    def _finish_full_peak_review(self, result: int) -> None:
+        review = self._full_peak_review
+        if review is None:
+            return
+        self._full_peak_review = None
+        self._clear_peak_fit_artifacts()
+        dialog = review.dialog
+        rows = dialog.selected_rows() if result == QDialog.DialogCode.Accepted else []
+        dialog.deleteLater()
+        item = self._full_peak_review_item(review)
+        if not rows or item is None or self._refuse_while_fitting(review.uid):
+            return
+        with self.analysis.batch():
+            for row in rows:
+                peak = review.candidates[row]
+                self.analysis.accept_peak(
+                    review.uid, review.axis, center_tolerance=peak.spacing / 2.0,
+                    source_center=peak.center, source_x=peak.x,
+                    source_background=peak.background, source_profile=peak.profile,
+                    source_height=peak.height, source_area=peak.area,
+                    source_fwhm=peak.fwhm, source_sigma=peak.sigma, source_gamma=peak.gamma,
+                    refined=False, max_fwhm=WIDTH_GROWTH * peak.fwhm,
+                )
+        self.status.setText(localised(
+            "Peaks added; press Do Fit to refine them with the background.",
+            "Pics ajoutés ; cliquez sur Do Fit pour les ajuster avec le fond.",
+            "Пики добавлены. Нажмите Do Fit, чтобы уточнить их вместе с фоном.",
+        ))
+
     def activate_drawn_peak(self) -> None:
         """Draw a peak's top, baseline and half-width on the selected scan."""
         item = self._selected_item()
@@ -2741,7 +2944,7 @@ class ViewerPage(QWidget):
                                 wavelength=radiation[0][1], source_signature=self._indexing_signature(uid),
                                 correction=(correction_text, correction_pending),
                                 radiation_lines=radiation, fit_errors=fit_errors,
-                                ka2_companions=ka2_companions, parent=self)
+                                ka2_companions=ka2_companions, timings=self._timings, parent=self)
         dialog.create_phase_requested.connect(
             lambda candidate, result, scan_uid=uid: self._create_indexed_phase(scan_uid, candidate, result))
         dialog.finished.connect(lambda _result, scan_uid=uid: self._indexing_dialogs.pop(scan_uid, None))
@@ -2925,7 +3128,8 @@ class ViewerPage(QWidget):
             return True
         return False
 
-    def _start_analysis(self, item: PlotItem, title: str, prepare, success_text: str) -> bool:
+    def _start_analysis(self, item: PlotItem, title: str, prepare, success_text: str, *,
+                        operation: str) -> bool:
         """Snapshot the inputs here, refine in a worker, commit on completion."""
         if item is None or item.scan is None or self._refuse_while_fitting(item.uid):
             return False
@@ -2937,14 +3141,27 @@ class ViewerPage(QWidget):
         except (ValueError, XRDDataError) as exc:
             QMessageBox.warning(self, title, self._peak_fit_error(exc))
             return False
+        if self._full_peak_review is not None and self._full_peak_review.uid == item.uid:
+            self._close_full_peak_review()
         self._analysis_token += 1
-        running = _RunningAnalysis(self._analysis_token, Event(), title, item.scan, success_text)
+        initial = FitProgress(0, "prepare") if operation == "fit.do_fit" else None
+        self._fit_done_timer.stop()
+        running = _RunningAnalysis(self._analysis_token, Event(), title, item.scan, success_text,
+                                   initial)
         self._analysis_jobs[item.uid] = running
-        task = _AnalysisTask(running.token, job, running.cancel_event)
+        task = _AnalysisTask(running.token, job, running.cancel_event, self._timings, operation)
+        task.signals.progress.connect(self._analysis_progress)
         task.signals.finished.connect(self._analysis_finished)
         self._analysis_thread_pool.start(task)
         self._analysis_state_changed()
         return True
+
+    def _analysis_progress(self, token: int, progress: FitProgress) -> None:
+        for running in self._analysis_jobs.values():
+            if running.token == token and not running.cancel_event.is_set():
+                running.progress = progress
+                self._refresh_analysis_status()
+                return
 
     def _analysis_finished(self, token, outcome, error) -> None:
         uid = next((key for key, job in self._analysis_jobs.items() if job.token == token), None)
@@ -2977,6 +3194,9 @@ class ViewerPage(QWidget):
             QMessageBox.warning(self, running.title, self._analysis_error(exc))
             return
         self.status.setText(running.success_text)
+        if running.progress is not None and not self._analysis_jobs:
+            self._fit_done_timer.start(1100)
+            self._refresh_analysis_status()
 
     def _report_stale(self) -> None:
         self.status.setText(localised(
@@ -2989,6 +3209,8 @@ class ViewerPage(QWidget):
         for key, running in tuple(self._analysis_jobs.items()):
             if uid is None or key == uid:
                 running.cancel_event.set()
+        if self._analysis_jobs:
+            self._refresh_analysis_status()
 
     def close_analysis(self) -> None:
         """Stop refinements when the page is retired; results are dropped."""
@@ -2996,6 +3218,8 @@ class ViewerPage(QWidget):
             running.cancel_event.set()
         self._analysis_jobs.clear()
         self._analysis_thread_pool.clear()
+        self._fit_done_timer.stop()
+        self._refresh_analysis_status()
 
     def wait_for_analysis(self, timeout: float = 120.0) -> bool:
         """Process events until running refinements finish (tests, scripting)."""
@@ -3007,18 +3231,58 @@ class ViewerPage(QWidget):
         return not self._analysis_jobs
 
     def _analysis_state_changed(self) -> None:
-        names = [self.items[uid].name for uid in self._analysis_jobs if uid in self.items]
-        busy = bool(self._analysis_jobs)
-        if busy:
-            self.analysis_busy_label.setText(localised(
-                f"Refining: {', '.join(names)}…", f"Ajustement : {', '.join(names)}…",
-                f"Идёт подгонка: {', '.join(names)}…"))
-        self.analysis_busy_label.setVisible(busy)
-        self.analysis_cancel_button.setVisible(busy)
+        self._refresh_analysis_status()
         self._update_buttons()
         self._update_background_controls()
         for uid, dialog in self._peak_table_dialogs.items():
             dialog.set_busy(uid in self._analysis_jobs)
+
+    def _refresh_analysis_status(self) -> None:
+        names = [self.items[uid].name for uid in self._analysis_jobs if uid in self.items]
+        busy = bool(self._analysis_jobs)
+        completed = not busy and self._fit_done_timer.isActive()
+        uid, running = next(iter(self._analysis_jobs.items()), (None, None))
+        progress = running.progress if running is not None else None
+        if completed:
+            self.analysis_busy_label.setText("100 %")
+            self.analysis_progress_bar.set_progress(100)
+        elif progress is not None:
+            item = self.items.get(uid)
+            name = f"{item.name} · " if item is not None else ""
+            if running.cancel_event.is_set():
+                phase = localised("Cancelling…", "Annulation…", "Отмена…")
+            elif progress.struggling:
+                phase = localised("Convergence is slow…", "Convergence lente…",
+                                  "Подгонка сходится медленно…")
+            elif progress.phase == "prepare":
+                phase = localised("Preparing refinement…", "Préparation de l’ajustement…",
+                                  "Подготовка к подгонке…")
+            elif progress.phase == "profiles":
+                phase = localised("Checking peak shapes…", "Vérification des profils…",
+                                  "Проверка формы пиков…")
+            elif progress.phase == "uncertainty":
+                phase = localised("Estimating uncertainties…", "Estimation des incertitudes…",
+                                  "Оценка погрешностей…")
+            elif progress.phase == "apply":
+                phase = localised("Applying the result…", "Application du résultat…",
+                                  "Применение результата…")
+            elif progress.profile_changes:
+                n = progress.profile_changes
+                phase = localised(f"Refining asymmetry (peaks: {n})…",
+                                  f"Ajustement de l’asymétrie (pics : {n})…",
+                                  f"Уточнение асимметрии (пиков: {n})…")
+            else:
+                phase = localised("Refining…", "Ajustement…", "Идёт подгонка…")
+            self.analysis_busy_label.setText(f"{name}{phase} · ~{progress.percent} %")
+            self.analysis_progress_bar.set_progress(
+                progress.percent, progress.struggling and not running.cancel_event.is_set())
+        elif busy:
+            self.analysis_busy_label.setText(localised(
+                f"Refining: {', '.join(names)}…", f"Ajustement : {', '.join(names)}…",
+                f"Идёт подгонка: {', '.join(names)}…"))
+        self.analysis_busy_label.setVisible(busy or completed)
+        self.analysis_progress_bar.setVisible(progress is not None or completed)
+        self.analysis_cancel_button.setVisible(busy)
 
     def _refit_session_peaks(self, uid: str, *, show_error: bool = False) -> bool:
         item = self.items.get(uid)
@@ -3030,7 +3294,7 @@ class ViewerPage(QWidget):
                                   spacing=self.viewer_state.background_spacing),
             localised("Peaks and background refined together.",
                       "Pics et fond ajustés ensemble.",
-                      "Пики и фон уточнены совместно."))
+                      "Пики и фон уточнены совместно."), operation="fit.do_fit")
 
     def _set_symmetric_only(self, uid: str, number: int, symmetric: bool) -> None:
         if self._refuse_while_fitting(uid):
@@ -3091,9 +3355,11 @@ class ViewerPage(QWidget):
         done = localised("Background updated.", "Fond mis à jour.", "Фон обновлён.")
         if restart:
             return self._start_analysis(item, title, lambda: prepare_background(
-                self.analysis, item.uid, item.scan, settings.spacing, settings=settings), done)
+                self.analysis, item.uid, item.scan, settings.spacing, settings=settings),
+                done, operation="background.refit")
         return self._start_analysis(item, title, lambda: prepare_fit(
-            self.analysis, item.uid, item.scan, settings=settings), done)
+            self.analysis, item.uid, item.scan, settings=settings),
+            done, operation="background.refit")
 
     def _step_rows(self, item: PlotItem, settings: BackgroundSettings,
                    candidates) -> list[StepRow]:
@@ -3140,13 +3406,20 @@ class ViewerPage(QWidget):
         self._step_preview = (uid, tuple(float(p) for p in positions))
         self._draw(preserve_view=True)
 
+    def _find_background_steps(self, item: PlotItem, settings: BackgroundSettings):
+        with self._timings.operation("background.find_steps", points=item.scan.x.size) as counts:
+            candidates = suggest_steps(item.scan, settings, wavelength=self._primary_wavelength())
+            if counts is not None:
+                counts["candidates"] = len(candidates)
+            return candidates
+
     def calculate_background(self) -> None:
         """Estimate the background afresh, offering any newly found steps first."""
         item = self._selected_item()
         if item is None or item.scan is None or self._refuse_while_fitting(item.uid):
             return
         settings = self._background_settings(item)
-        candidates = suggest_steps(item.scan, settings, wavelength=self._primary_wavelength())
+        candidates = self._find_background_steps(item, settings)
         settings = self._review_steps(item, settings, candidates, always=False)
         if settings is not None:
             self._refit_background(item, settings)
@@ -3156,7 +3429,7 @@ class ViewerPage(QWidget):
         if item is None or item.scan is None or self._refuse_while_fitting(item.uid):
             return
         settings = self._background_settings(item)
-        candidates = suggest_steps(item.scan, settings, wavelength=self._primary_wavelength())
+        candidates = self._find_background_steps(item, settings)
         updated = self._review_steps(item, settings, candidates, always=True)
         if updated is not None and (updated != settings or self._background_for(item) is None
                                     or candidates):
@@ -3268,7 +3541,7 @@ class ViewerPage(QWidget):
             return
         self.analysis.clear_peaks(scan_uid)
 
-    def _peak_shades(self, item: PlotItem, curve_index: int):
+    def _peak_shades(self, item: PlotItem, curve_index: int, *, primary_colours=()):
         """Return shading arrays transformed with the current scan and plot settings."""
 
         if item.scan is None:
@@ -3276,44 +3549,57 @@ class ViewerPage(QWidget):
         mode = self.viewer_state.plot.intensity_scale
         offset = curve_index * self.viewer_state.plot.vertical_offset
         current_background = self._background_for(item)
+        primary_index = 0
         for peak in self.analysis.peaks:
-            if (peak.scan_uid != item.uid or peak.axis_name != item.scan.axis_name
-                    or not (peak.filled or not peak.refined)):
+            if peak.scan_uid != item.uid or peak.axis_name != item.scan.axis_name:
                 continue
-            x = self._display_x_values(item, peak.source_x * item.x_scale + item.x_shift)
-            baseline_source = (current_background.values(peak.source_x)
+            colour = PEAK_COLOURS[peak.kind] if peak.refined else UNREFINED_COLOUR
+            if peak.kind == "primary":
+                if primary_colours and peak.refined:
+                    colour = primary_colours[primary_index % len(primary_colours)]
+                primary_index += 1
+            if not (peak.filled or not peak.refined):
+                continue
+            # A stored window is for the preview and persistence. A refined
+            # analytic profile can still have visible tails outside it.
+            if current_background is not None and peak.source_sigma > 0 and peak.source_gamma > 0:
+                source_x = np.asarray(item.scan.x, dtype=float)
+                profile = self._peak_profile_at(peak, source_x)
+            else:
+                source_x, profile = peak.source_x, peak.source_profile
+            x = self._display_x_values(item, source_x * item.x_scale + item.x_shift)
+            baseline_source = (current_background.values(source_x)
                                if current_background is not None else peak.source_background)
             baseline = baseline_source * item.y_factor + item.y_shift
-            top = (baseline_source + peak.source_profile) * item.y_factor + item.y_shift
+            top = (baseline_source + profile) * item.y_factor + item.y_shift
             low = transformed_intensity(baseline, mode) + offset
             high = transformed_intensity(top, mode) + offset
             valid = (np.isfinite(x) & np.isfinite(low) & np.isfinite(high)
-                     & (peak.source_profile > .001 * peak.source_height))
+                     & (profile > .001 * peak.source_height))
             if np.count_nonzero(valid) >= 3:
-                colour = PEAK_COLOURS[peak.kind] if peak.refined else UNREFINED_COLOUR
                 yield x[valid], low[valid], high[valid], colour, peak.refined
+
+    @staticmethod
+    def _peak_profile_at(peak, source_x: np.ndarray) -> np.ndarray:
+        if peak.source_sigma > 0 and peak.source_gamma > 0:
+            return peak.source_height * component_shape(
+                source_x, peak.source_center, peak.source_sigma,
+                peak.source_gamma, peak.asymmetry or 1.0)
+        order = np.argsort(peak.source_x)
+        return np.interp(source_x, peak.source_x[order], peak.source_profile[order],
+                         left=0.0, right=0.0)
 
     def _accepted_peak_profiles(self, item: PlotItem, source_x: np.ndarray, *,
                                 omit_number: int | None = None) -> np.ndarray:
-        """Evaluate existing components when a newly drawn peak is fitted."""
-        from scipy.special import voigt_profile
-
+        """Evaluate existing components on the requested coordinates."""
+        source_x = np.asarray(source_x, dtype=float)
         total = np.zeros_like(source_x, dtype=float)
         for peak in self.analysis.peaks:
             if (item.scan is None or peak.scan_uid != item.uid
                     or peak.axis_name != item.scan.axis_name
                     or peak.number == omit_number):
                 continue
-            if peak.source_sigma > 0 and peak.source_gamma > 0:
-                total += peak.source_height * component_shape(
-                    np.asarray(source_x, dtype=float), peak.source_center,
-                    peak.source_sigma, peak.source_gamma, peak.asymmetry or 1.0)
-            else:
-                order = np.argsort(peak.source_x)
-                support_x = np.asarray(peak.source_x)[order]
-                inside = (source_x >= support_x[0]) & (source_x <= support_x[-1])
-                total[inside] += np.interp(
-                    source_x[inside], support_x, np.asarray(peak.source_profile)[order])
+            total += self._peak_profile_at(peak, source_x)
         return total
 
     def _peak_sum_curve(self, item: PlotItem, curve_index: int):
@@ -3326,35 +3612,31 @@ class ViewerPage(QWidget):
             return None
         source_x = np.asarray(item.scan.x, dtype=float)
         valid = np.isfinite(source_x)
-        support = np.zeros(source_x.shape, dtype=bool)
-        profile_sum = np.zeros(source_x.shape, dtype=float)
-        local_background = np.zeros(source_x.shape, dtype=float)
-        background_count = np.zeros(source_x.shape, dtype=int)
+        profile_sum = self._accepted_peak_profiles(item, source_x)
         common = self._background_for(item)
-        for peak in peaks:
-            order = np.argsort(peak.source_x)
-            fit_x = np.asarray(peak.source_x, dtype=float)[order]
-            inside = valid & (source_x >= fit_x[0]) & (source_x <= fit_x[-1])
-            if not np.any(inside):
-                continue
-            support |= inside
-            profile_sum[inside] += np.interp(
-                source_x[inside], fit_x, peak.source_profile[order]
-            )
-            if common is None:
+        if common is not None:
+            support = valid
+            baseline = common.values(source_x)
+        else:
+            support = np.zeros(source_x.shape, dtype=bool)
+            local_background = np.zeros(source_x.shape, dtype=float)
+            background_count = np.zeros(source_x.shape, dtype=int)
+            for peak in peaks:
+                order = np.argsort(peak.source_x)
+                fit_x = np.asarray(peak.source_x, dtype=float)[order]
+                inside = valid & (source_x >= fit_x[0]) & (source_x <= fit_x[-1])
+                if not np.any(inside):
+                    continue
+                support |= inside
                 local_background[inside] += np.interp(
                     source_x[inside], fit_x, peak.source_background[order]
                 )
                 background_count[inside] += 1
+            baseline = np.divide(local_background, background_count,
+                                 out=np.zeros_like(local_background),
+                                 where=background_count > 0)
         if not np.any(support):
             return None
-        if common is not None:
-            # A shared background is defined everywhere: show the model over the scan.
-            support = valid.copy()
-        baseline = (common.values(source_x) if common is not None else
-                    np.divide(local_background, background_count,
-                              out=np.zeros_like(local_background),
-                              where=background_count > 0))
         intensity = (baseline + profile_sum) * item.y_factor + item.y_shift
         y = transformed_intensity(intensity, self.viewer_state.plot.intensity_scale)
         y += curve_index * self.viewer_state.plot.vertical_offset
@@ -3387,15 +3669,69 @@ class ViewerPage(QWidget):
         mask = (np.isfinite(values_x) & (values_x >= x_low - margin)
                 & (values_x <= x_high + margin))
         try:
-            background = self._background_for(item)
-            fitted_background = None
-            source_x = (values_x[mask] - item.x_shift) / item.x_scale
-            accepted = self._accepted_peak_profiles(item, source_x) * item.y_factor
-            if background is not None:
-                fitted_background = background.values(source_x) * item.y_factor + item.y_shift
-            result = fit_voigt_region(values_x[mask], values_y[mask] - accepted,
-                                      background=fitted_background,
-                                      search_bounds=(x_low, x_high))
+            with self._timings.operation(
+                "peaks.selected_region", points=int(np.count_nonzero(mask)),
+            ) as timing_counts:
+                background = self._background_for(item)
+                fitted_background = None
+                source_x = (values_x[mask] - item.x_shift) / item.x_scale
+                accepted = self._accepted_peak_profiles(item, source_x) * item.y_factor
+                if background is not None:
+                    fitted_background = background.values(source_x) * item.y_factor + item.y_shift
+                fit_y = values_y[mask] - accepted
+                inside = selection[mask] & np.isfinite(fit_y)
+                steps = ()
+                if (isinstance(background, FittedBackground)
+                        and not (background.excluded or background.ignored) and np.any(inside)):
+                    a, b = source_x[inside][[0, -1]]
+                    steps = tuple((p, w) for p, w, _h in background.steps
+                                  if a < p < b)
+                local = None
+                fresh = background is None and not np.any(accepted)
+                raw_selected = item.scan.y[mask][inside]
+                counts = np.all((raw_selected >= 0) & (raw_selected == np.rint(raw_selected)))
+                if (fresh or steps) and item.y_factor > 0:
+                    # The selected interval supplies the background anchors.
+                    # Surrounding points still constrain the tails of the peaks.
+                    local = estimate_search_background(source_x[inside], fit_y[inside], steps=steps)
+                fit_x = values_x[mask]
+                def fit_with_previous_background():
+                    return fit_voigt_region(fit_x, fit_y, background=fitted_background,
+                                            search_bounds=(x_low, x_high),
+                                            allow_local_background=True)
+
+                if local is not None:
+                    if fitted_background is None:
+                        preview_bg = np.interp(source_x, source_x[inside], local)
+                    else:
+                        correction = local - fitted_background[inside]
+                        preview_bg = fitted_background + np.interp(source_x, source_x[inside], correction)
+                    try:
+                        result = fit_voigt_region(fit_x, fit_y, background=preview_bg,
+                                                  search_bounds=(x_low, x_high))
+                    except XRDDataError as exc:
+                        if exc.code not in {"peak_fit_flat", "peak_fit_many"}:
+                            raise
+                        local = None
+                if local is None:
+                    result = fit_with_previous_background()
+                elif fresh and not counts:
+                    # Calculated, noise-free curves can already have an exact
+                    # straight baseline. Keep the 30-grid estimate on counts.
+                    try:
+                        straight = fit_with_previous_background()
+                    except XRDDataError as exc:
+                        if exc.code not in {"peak_fit_flat", "peak_fit_many"}:
+                            raise
+                    else:
+                        if len(straight.peaks) == len(result.peaks):
+                            def error_on_selection(fit):
+                                residual = np.interp(fit_x[inside], fit.x, fit.fitted) - fit_y[inside]
+                                return np.dot(residual, residual)
+                            if error_on_selection(straight) < error_on_selection(result):
+                                result = straight
+                if timing_counts is not None:
+                    timing_counts["candidates"] = len(result.peaks)
         except Exception as exc:
             if (isinstance(exc, XRDDataError) and exc.code == "peak_fit_flat"
                     and any(peak.scan_uid == item.uid
@@ -4839,38 +5175,71 @@ class ViewerPage(QWidget):
                 phase_x_label=self._phase_axis_label(),
             )
             legend_entries = []
+            analysis_theme = plot.theme == "peak_analysis"
+            dark = plot.palette().color(QPalette.ColorRole.Base).lightness() < 128
+            data_colour, bg_colour, fit_colour = (
+                ("#a9b5c3", "#5ed7ad", "#84baff") if dark else
+                ("#6f8399", "#087c61", "#245eaa")
+            ) if analysis_theme else (None, "#c05a28", "#8e44ad")
+            primary_colours = ("#dd823f", "#9d71c1", "#25a494", "#bf9a2e", "#cc577a") if analysis_theme else ()
+            shade_sample = fit_sample = background_sample = step_sample = None
+            line_style = Qt.PenStyle.SolidLine if analysis_theme else Qt.PenStyle.DashLine
             for curve_index, (item, x_values, plotted_y) in enumerate(arrays):
                 curve = plot.add_scan_curve(
                     x_values,
                     plotted_y,
-                    item.colour,
+                    data_colour if data_colour is not None and len(arrays) == 1 else item.colour,
                     item.name,
                 )
                 legend_entries.append((curve, item.name))
+                if analysis_theme:
+                    curve.setZValue(1.)
                 for shade_x, shade_low, shade_high, colour, refined in self._peak_shades(
-                        item, curve_index):
-                    plot.add_peak_shade(shade_x, shade_low, shade_high, colour)
+                        item, curve_index, primary_colours=primary_colours):
+                    plot.add_peak_shade(shade_x, shade_low, shade_high, colour,
+                                        opacity=67 if analysis_theme else 23)
+                    if analysis_theme and shade_sample is None:
+                        shade_sample = plot.shade_legend_sample(colour, 67)
                     if not refined:
                         plot.add_scan_curve(shade_x, shade_high, colour, "",
                                             line_width=1.3, line_style=Qt.PenStyle.DashLine)
                 peak_sum = self._peak_sum_curve(item, curve_index)
                 if peak_sum is not None:
-                    plot.add_scan_curve(
-                        *peak_sum, "#8e44ad",
+                    fit_sample = plot.add_scan_curve(
+                        *peak_sum, fit_colour,
                         localised("Fit + background", "Ajustement + fond",
                                   "Подгонка + фон"),
-                        line_width=1.8, line_style=Qt.PenStyle.DashLine,
+                        line_width=1.8,
+                        line_style=line_style,
                     )
+                    if analysis_theme:
+                        fit_sample.setZValue(2.)
                 background_curve = self._background_curve(item, curve_index)
                 if background_curve is not None:
-                    plot.add_scan_curve(*background_curve, "#c05a28", "Background",
-                                        line_width=1.4,
-                                        line_style=Qt.PenStyle.DashLine, alpha=0.85)
-                    plot.add_scan_curve(*self._background_curve(item, curve_index,
-                                                                 anchors=True),
-                                        "#c05a28", "Background anchors", symbols=True)
+                    background_sample = plot.add_scan_curve(
+                        *background_curve, bg_colour, "Background",
+                        line_width=1.8 if analysis_theme else 1.4,
+                        line_style=line_style,
+                        alpha=1.0 if analysis_theme else .85)
+                    if analysis_theme:
+                        background_sample.setZValue(2.)
+                    else:
+                        plot.add_scan_curve(*self._background_curve(item, curve_index, anchors=True),
+                                            "#c05a28", "Background anchors", symbols=True)
                 for position, preview in self._step_markers(item):
-                    plot.add_scan_marker(position, "#7570b3" if preview else "#c05a28")
+                    marker_colour = "#7f93a5" if analysis_theme else "#c05a28"
+                    line = plot.add_scan_marker(position, "#7570b3" if preview else marker_colour)
+                    if analysis_theme and step_sample is None:
+                        step_sample = plot.line_legend_sample(line.pen)
+            if analysis_theme:
+                legend_entries.extend(
+                    (sample, label) for sample, label in (
+                        (background_sample, localised("Background", "Fond", "Фон")),
+                        (fit_sample, localised("Fit + background", "Ajustement + fond", "Подгонка + фон")),
+                        (shade_sample, localised("Peak contributions", "Contributions des pics", "Вклады пиков")),
+                        (step_sample, localised("Background step", "Saut de fond", "Ступенька фона")),
+                    ) if sample is not None
+                )
             if arrays:
                 self.viewer_state.plot.navigation_x_bounds = self._finite_x_limits(
                     [x_values for _item, x_values, _y in arrays]
@@ -4955,6 +5324,8 @@ class ViewerPage(QWidget):
             self._drawing = False
             if self._pending_peak_fit is not None:
                 self._show_pending_peak_fit()
+            elif self._full_peak_review is not None:
+                self._show_full_peak_preview()
 
     def _status_text(self, scan_count: int, phase_count: int) -> str:
         if any(self._desired_row_keys.get(uid) == key and not self._pending_row_events[(uid, key)].is_set()
@@ -5017,11 +5388,16 @@ class ViewerPage(QWidget):
             self.phase_layout_combo.blockSignals(False)
         separate = bool(phases) and self.viewer_state.plot.phase_layout == "separate"
         try:
+            # Remove live preview artists before clearing their parent axes.
+            self._clear_peak_fit_artifacts()
             self.scan_axis.clear()
             self.phase_axis.clear()
             self.split_axis.clear()
             self._prepare_phase_axes(separate)
-            self.scan_axis.set_yscale("log" if mode == "log" else "linear")
+            if mode == "log":
+                self.scan_axis.set_yscale("log", nonpositive="clip")
+            else:
+                self.scan_axis.set_yscale("linear")
             for curve_index, (item, x_values, plotted_y) in enumerate(arrays):
                 self.scan_axis.plot(
                     x_values,
@@ -5155,6 +5531,8 @@ class ViewerPage(QWidget):
             self._drawing = False
             if self._pending_peak_fit is not None:
                 self._show_pending_peak_fit()
+            elif self._full_peak_review is not None:
+                self._show_full_peak_preview()
             self._refresh_peak_table()
 
     def _set_limits(
@@ -5397,7 +5775,8 @@ class ViewerPage(QWidget):
                 finite_x[np.argmin(np.abs(x_values[finite_x] - event.xdata))]
             )
             for index in range(max(0, insertion - 2), min(len(x_values), insertion + 3)):
-                if not np.isfinite(plotted_y[index]):
+                if (not np.isfinite(plotted_y[index])
+                        or (mode == "log" and plotted_y[index] <= 0.0)):
                     continue
                 px, py = self.scan_axis.transData.transform(
                     (x_values[index], plotted_y[index])

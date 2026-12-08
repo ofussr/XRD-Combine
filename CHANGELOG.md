@@ -1,5 +1,26 @@
 # Changelog
 
+## 3.0.4
+
+Changes since 3.0.3:
+
+- Search the entire measurement, review peak candidates in a table, and see
+  their markers update on the plot before adding them. Peak search uses
+  better local background estimates and accounts for accepted background steps.
+- **Do Fit** uses analytic Voigt derivatives and shows progress during joint
+  refinement. **About > Debug** can record timings for peak search, background
+  operations, fitting, and both indexing methods.
+- Choose the **Colours** plot theme and export PyQtGraph plots as PNG, SVG
+  or PDF. The zoom button shows a magnifier cursor, and non-positive
+  intensities extend to the lower edge of logarithmic plots.
+- Add reflections to the reference-peak editor from the calculated reflection
+  table. Open comparison from **Loaded datasets**. Project messages and the
+  object count are now shown in the project panel to free space for the plot.
+- Use the same native startup splash in source and packaged launches.
+  Windows and Linux desktop archives can be built with GitHub Actions.
+
+See [the 3.0.4 release notes](RELEASE_NOTES_3.0.4.md) for details.
+
 ## 3.0.3
 
 Changes since 3.0.2:

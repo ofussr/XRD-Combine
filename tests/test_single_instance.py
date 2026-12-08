@@ -63,11 +63,12 @@ import importlib.abc, sys
 from xrd_workbench.ui_qt import single_instance
 real = single_instance.SingleInstance
 single_instance.SingleInstance = lambda: real(name=sys.argv[1], lock_directory=sys.argv[2])
-class NoMainWindow(importlib.abc.MetaPathFinder):
+class NoSecondaryUI(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname == 'xrd_workbench.ui_qt.main_window':
-            raise ImportError('A secondary process must never import MainWindow')
-sys.meta_path.insert(0, NoMainWindow())
+        if fullname in {'xrd_workbench.ui_qt.main_window', 'xrd_workbench.startup_splash',
+                        'PySide6.QtWidgets', 'unit_cell_gui'}:
+            raise AssertionError(f'A secondary process must never import {fullname}')
+sys.meta_path.insert(0, NoSecondaryUI())
 from xrd_workbench.ui_qt.app import main
 raise SystemExit(main(sys.argv[3:]))
 """
@@ -79,6 +80,28 @@ raise SystemExit(main(sys.argv[3:]))
     received = []
     instance.attach(received.append)
     assert received == [[str(path)]]
+
+
+def test_primary_elects_owner_before_creating_qt_application(tmp_path):
+    code = """
+import sys
+from PySide6.QtCore import QCoreApplication
+from xrd_workbench.ui_qt.single_instance import SingleInstance
+
+instance = SingleInstance(name='early-owner', lock_directory=sys.argv[1])
+assert QCoreApplication.instance() is None
+assert instance.start_or_forward([], defer_mailbox=True)
+assert instance.thread is None
+assert (instance.directory / 'owner.json').is_file()
+app = QCoreApplication([])
+instance.start_mailbox()
+assert instance.thread.isRunning()
+instance.close()
+assert not (instance.directory / 'owner.json').exists()
+"""
+    result = subprocess.run([sys.executable, "-c", code, str(tmp_path)],
+                            cwd=ROOT, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
 
 
 def test_simultaneous_cold_launches_elect_exactly_one_owner(tmp_path):

@@ -40,6 +40,57 @@ def assert_recovered(result, scenario, *, sigmas=4.0, slack=0.02):
                 f"{scenario.name}: {name} {value:.4g} vs {true:.4g} ± {errors[name]:.2g}")
 
 
+@pytest.mark.parametrize("ratio,asymmetric", [(1., False), (.28, True), (1., True), (2.9, True)])
+def test_analytic_voigt_derivatives_agree_with_scipy_profiles(ratio, asymmetric):
+    # Include the wings and both sides of the splice in the split profile.
+    c, sigma, gamma = 31.7, .023, .009
+    x = c + np.array([-11., -1.3, -.54, -.11, -.057, -.014, .009, .032, .15, .55, 1.9, 7.])
+    terms = jf._shape_derivatives(x, c, sigma, gamma, ratio, asymmetric=asymmetric)
+    parameters = np.asarray([c, sigma, gamma, np.log(ratio)])
+    def profile(p):
+        return jf.shape(x, p[0], p[1], p[2], np.exp(p[3]))
+    for k, (term, step) in enumerate(zip(terms, (8e-7, 5e-7, 5e-7, 1e-5))):
+        delta = np.zeros_like(parameters)
+        delta[k] = step
+        numeric = (-profile(parameters + 2*delta) + 8*profile(parameters + delta)
+                   - 8*profile(parameters - delta) + profile(parameters - 2*delta)) / (12*step)
+        np.testing.assert_allclose(term, numeric, rtol=2e-6, atol=3e-8)
+    at_center = jf._shape_derivatives(np.array([c]), c, sigma, gamma, ratio,
+                                      asymmetric=asymmetric)
+    np.testing.assert_allclose(at_center, 0., rtol=0., atol=1e-12)
+
+
+def test_voigt_tail_derivatives_agree_with_independent_convolution():
+    # A very broad Lorentzian and narrow Gaussian make the usual w' identity
+    # ill-conditioned, especially for the derivative of the Gaussian width.
+    c, sigma, gamma, ratio = 30., .001, 150., 1.7
+    x = c + gamma * np.array([-14., -2., -.5, .15, .7, 2., 23.])
+    nodes, weights = np.polynomial.hermite.hermgauss(40)
+    delta = np.sqrt(2.) * nodes
+    dx = x - c
+    scale = np.where(dx < 0., 1. / ratio, 1.)
+    reduced = dx * scale
+
+    def convolution(displacement):
+        d = displacement[:, None] - sigma * delta
+        denominator = d*d + gamma*gamma
+        profile = (gamma / denominator) @ weights
+        slope_d = (-2.*gamma*d / denominator**2)
+        slope_sigma = (-delta * slope_d) @ weights
+        slope_gamma = ((d*d - gamma*gamma) / denominator**2) @ weights
+        return profile, slope_d @ weights, slope_sigma, slope_gamma
+
+    result, d_dx, d_sigma, d_gamma = convolution(reduced)
+    norm, _, norm_sigma, norm_gamma = convolution(np.array([0.]))
+    expected = (-d_dx * scale / norm,
+                (d_sigma - result/norm * norm_sigma) / norm,
+                (d_gamma - result/norm * norm_gamma) / norm,
+                np.where(dx < 0., -reduced * d_dx / norm, 0.))
+    actual = jf._shape_derivatives(x, c, sigma, gamma, ratio, asymmetric=True)
+    for term, ref in zip(actual, expected, strict=True):
+        np.testing.assert_allclose(term, ref, rtol=3e-4, atol=3e-14)
+
+
 @pytest.mark.parametrize("seed", [0, 1, 2])
 def test_narrow_peaks_on_a_slope_are_recovered(seed):
     scenario = narrow_on_slope(seed)
@@ -307,6 +358,44 @@ def test_symmetric_seed_stays_symmetric():
     result = fit(scenario)
     assert all(c.asymmetry is None and "asymmetry" not in c.errors for c in result.components)
     assert all(c.seed().asymmetry is None for c in result.components)
+
+
+def test_do_fit_progress_rescales_for_an_asymmetric_peak_without_solver_callback(monkeypatch):
+    from fit_scenarios import asymmetric_peak
+    from xrd_workbench.models.analysis import SessionPeak
+    from xrd_workbench.services.analysis import BackgroundSettings, FitJob, run_fit
+
+    solver = jf.least_squares
+
+    def legacy_solver(fun, x0, *, jac, bounds, method, x_scale, max_nfev):
+        # A callable Jacobian predates the solver's callback option. Exercise
+        # the real minimizer through an interface that rejects that keyword.
+        return solver(fun, x0, jac=jac, bounds=bounds, method=method,
+                      x_scale=x_scale, max_nfev=max_nfev)
+
+    monkeypatch.setattr(jf, "least_squares", legacy_solver)
+    scenario = asymmetric_peak(0)
+    seed, = scenario.seeds
+    profile = seed.height * jf.shape(scenario.x, seed.center, seed.sigma, seed.gamma)
+    peak = SessionPeak(1, "scan", "2Theta", seed.center, scenario.x, scenario.background,
+                       profile, seed.height, jf.voigt_area(seed.height, seed.sigma, seed.gamma),
+                       jf.voigt_fwhm(seed.sigma, seed.gamma), source_sigma=seed.sigma,
+                       source_gamma=seed.gamma, refined=False)
+    job = FitJob("scan", "2Theta", scenario.x, scenario.y, (peak,),
+                 BackgroundSettings(scenario.spacing), None, ())
+    updates = []
+    outcome = run_fit(job, progress=updates.append)
+    baseline = run_fit(job)
+    fitted, = outcome.peaks
+    assert fitted.asymmetry is not None
+    assert abs(fitted.asymmetry - .35) < .1
+    assert any(step.phase == "refine" and 0 < step.percent < 21 for step in updates)
+    first_asymmetric = next(i for i, step in enumerate(updates) if step.profile_changes)
+    assert updates[first_asymmetric].percent < updates[first_asymmetric - 1].percent
+    assert all(0 <= step.percent < 100 for step in updates)
+    assert updates[-1].phase == "apply"
+    np.testing.assert_array_equal(outcome.result.coefficients, baseline.result.coefficients)
+    assert outcome.result.components == baseline.result.components
 
 
 def test_starting_background_on_the_full_axis_works_with_ignored_intervals():

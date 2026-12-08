@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
-from scipy.special import voigt_profile
+from scipy.special import ndtr, voigt_profile
 
 from xrd_workbench.models.data_errors import XRDDataError
 from xrd_workbench.models.project import ProjectStore, VIEWER
@@ -27,6 +27,16 @@ def sample_peaks(count=2):
     if count == 2:
         y += component(21.42, 60.0)
     return x, y
+
+
+def sample_overestimated_background():
+    x = np.linspace(27.5, 30.5, 1201)
+    background = 800 + 40 * (x - 29) ** 2 + 90 * ndtr((x - 28.5) / .012)
+    saved = background + 150 + 30 * (x - 29)
+    y = background + np.random.default_rng(42).normal(0, 5, x.size)
+    for center, height in ((28.9, 65), (29.2, 55), (29.6, 2500)):
+        y += height * voigt_profile(x - center, .018, .012) / voigt_profile(0, .018, .012)
+    return x, y, background, saved
 
 
 class VoigtSearchTests(unittest.TestCase):
@@ -116,6 +126,26 @@ class VoigtSearchTests(unittest.TestCase):
         np.testing.assert_allclose([peak.center for peak in result.peaks],
                                    [26.1, 26.9], atol=.003)
 
+    def test_local_background_recovers_weak_peaks_and_retains_step(self):
+        x, y, background, saved = sample_overestimated_background()
+        original = fit_voigt_region(x, y, background=saved)
+        self.assertEqual(len(original.peaks), 1)
+        result = fit_voigt_region(x, y, background=saved, allow_local_background=True)
+        np.testing.assert_allclose([p.center for p in result.peaks],
+                                   [28.9, 29.2, 29.6], atol=.003)
+        np.testing.assert_allclose([p.area for p in result.peaks],
+                                   np.array([65, 55, 2500]) / voigt_profile(0, .018, .012),
+                                   rtol=.10)
+        np.testing.assert_allclose(result.background, np.interp(result.x, x, background),
+                                   atol=1.5)
+
+    def test_high_background_and_step_alone_do_not_create_a_peak(self):
+        x, _, background, saved = sample_overestimated_background()
+        y = background + np.random.default_rng(43).normal(0, 5, x.size)
+        with self.assertRaises(XRDDataError) as caught:
+            fit_voigt_region(x, y, background=saved, allow_local_background=True)
+        self.assertEqual(caught.exception.code, "peak_fit_flat")
+
 
 try:
     from PySide6.QtCore import Qt
@@ -186,6 +216,28 @@ class ViewerPeakTableTests(unittest.TestCase):
         self.viewer._remove_session_peak(self.store.analysis.peaks[0].number)
         self.assertEqual(self.viewer._peak_table_dialog.table.rowCount(), 0)
 
+    def test_preview_background_correction_is_not_committed(self):
+        x, y, _, saved = sample_overestimated_background()
+        scan = Scan1D("Weak peaks", x, y, Path("weak-peaks.xy"))
+        uid = self.store.add_scan(scan).uid
+        self.store.assign(uid, VIEWER, True)
+        self.viewer.refresh_documents()
+        self.viewer.select_uid(uid)
+        background = BackgroundAnchors(scan.axis_name, .25, x, saved)
+        self.store.analysis.set_background(uid, background)
+        self.viewer.activate_peak_search()
+        with patch("xrd_workbench.ui_qt.viewer_page.QMessageBox.warning") as warning:
+            self.viewer._fit_peak_bounds(28.6, 0, 29.8, 4000)
+        self.assertFalse(warning.called, warning.call_args)
+        self.assertIsNotNone(self.viewer._pending_peak_fit)
+        self.assertIs(self.store.analysis.background_for(uid, scan.axis_name), background)
+        self.viewer._confirm_peak_preview()
+        peaks = self.store.analysis.peaks_for(uid, scan.axis_name)
+        np.testing.assert_allclose([p.source_center for p in peaks],
+                                   [28.9, 29.2, 29.6], atol=.003)
+        self.assertTrue(all(not p.refined for p in peaks))
+        self.assertIs(self.store.analysis.background_for(uid, scan.axis_name), background)
+
     def test_single_peak_confirm_highlight_and_d_spacing_selection(self):
         item = self.viewer.items[self.document.uid]
         self.viewer.activate_peak_search()
@@ -245,6 +297,83 @@ class ViewerPeakTableTests(unittest.TestCase):
         self.viewer.set_plot_renderer("matplotlib")
         self.assertTrue(any(line.get_color() == "#8e44ad"
                             for line in self.viewer.scan_axis.lines))
+
+    def test_confirmed_peak_tails_continue_across_saved_window_over_step_background(self):
+        x = self.document.payload.x
+        edge, center, height = 21.3, 21.5, 800.
+        background = FittedBackground("2Theta", .75, np.repeat([x[0], x[-1]], 4),
+                                      np.full(4, 30.), ((edge, .015, 95.),))
+        profile = height * voigt_profile(x - center, .06, .17) / voigt_profile(0., .06, .17)
+        stored = (x >= 21.15) & (x <= 21.85)
+        uid = self.document.uid
+        self.store.analysis.set_background(uid, background)
+        self.store.analysis.put_peak(SessionPeak(
+            1, uid, "2Theta", center, x[stored], background.values(x[stored]), profile[stored],
+            height, 500., .39, source_sigma=.06, source_gamma=.17, refined=True))
+        item = self.viewer.items[uid]
+        self.viewer.viewer_state.plot.intensity_scale = "linear"
+        sum_x, intensity = self.viewer._peak_sum_curve(item, 0)
+        np.testing.assert_array_equal(sum_x, x)
+        np.testing.assert_allclose(intensity - background.values(x), profile)
+        self.assertGreater(profile[~stored].max(), 100.)
+        (fill_x, low, high, _, _), = self.viewer._peak_shades(item, 0)
+        self.assertLess(fill_x[0], x[stored][0])
+        self.assertGreater(fill_x[-1], x[stored][-1])
+        np.testing.assert_allclose(high - low, np.interp(fill_x, x, profile))
+        self.viewer.viewer_state.plot.intensity_scale = "log"
+        _, intensity = self.viewer._peak_sum_curve(item, 0)
+        # The renderer applies the logarithmic mapping after it gets the sum.
+        np.testing.assert_allclose(intensity, background.values(x) + profile)
+
+    def test_peak_analysis_theme_saves_a_zoomed_plot_with_its_layers(self):
+        from tempfile import TemporaryDirectory
+        from xml.etree import ElementTree
+
+        from PySide6.QtGui import QImage
+
+        from xrd_workbench.io.session_codec import decode, encode
+        from xrd_workbench.localization import localised
+        from xrd_workbench.models.viewer import PlotAppearance
+        from xrd_workbench.ui_qt.plot_export import write_plot
+        from xrd_workbench.ui_qt.pyqtgraph_viewer import ViewerPlotSettingsDialog
+
+        uid = self.document.uid
+        x = self.document.payload.x
+        bg = FittedBackground("2Theta", .75, np.repeat([x[0], x[-1]], 4),
+                              np.full(4, 5.), ((21.30, .015, 2.),))
+        self.store.analysis.set_background(uid, bg)
+        self._insert_peak(uid, 21.0, 1)
+        self.viewer.resize(1000, 700)
+        self.viewer.show()
+        self.app.processEvents()
+        plot = self.viewer.pyqtgraph_plot
+        plot.set_scan_range((20.8, 21.7), (0., 155.))
+        limits = plot.physical_scan_limits()
+        dialog = ViewerPlotSettingsDialog(plot)
+        dialog.plot_theme.setCurrentIndex(dialog.plot_theme.findData("peak_analysis"))
+        dialog.apply_and_accept()
+        self.app.processEvents()
+        self.assertEqual(plot.theme, "peak_analysis")
+        self.assertEqual(decode(encode(plot.appearance)).theme, "peak_analysis")
+        default = encode(PlotAppearance())
+        self.assertNotIn("theme", default["fields"])
+        self.assertEqual(decode(default).theme, "default")
+        np.testing.assert_allclose(plot.physical_scan_limits(), limits)
+        self.assertIs(self.store.analysis.background_for(uid, "2Theta"), bg)
+        with TemporaryDirectory() as output:
+            root = Path(output)
+            for suffix in ("png", "svg", "pdf"):
+                write_plot(plot.graphs, root / f"analysis.{suffix}")
+            self.assertEqual(QImage(str(root / "analysis.png")).size(), plot.graphs.size() * 2)
+            pdf = (root / "analysis.pdf").read_bytes()
+            self.assertTrue(pdf.startswith(b"%PDF-") and pdf.rstrip().endswith(b"%%EOF"))
+            svg = ElementTree.parse(root / "analysis.svg")
+            self.assertTrue(svg.findall(".//{*}clipPath"))
+            self.assertFalse(svg.findall(".//{*}image"))
+            svg_text = " ".join((node.text or "").strip() for node in svg.findall(".//{*}text"))
+            self.assertIn(localised("Background", "Fond", "Фон"), svg_text)
+            self.assertIn(localised("Fit + background", "Ajustement + fond", "Подгонка + фон"), svg_text)
+            self.assertIn(localised("Peak contributions", "Contributions des pics", "Вклады пиков"), svg_text)
 
     def test_acceptance_then_do_fit_updates_same_peaks_and_shared_sum(self):
         uid = self.document.uid
@@ -823,6 +952,51 @@ class ViewerPeakTableTests(unittest.TestCase):
         self.assertIsNone(self.viewer._background_for(item))
         self.assertIsNone(self.viewer._step_preview)
 
+    def test_detected_step_does_not_become_a_peak_in_the_local_preview(self):
+        from scipy.special import ndtr
+        from xrd_workbench.services.analysis import suggest_steps
+        from xrd_workbench.ui_qt.background_steps_dialog import BackgroundStepsDialog
+
+        x = np.linspace(12.3, 16.4, 1510)
+        edge = 13.827
+        baseline = 850 + 35 * (x - x[0]) + 660 * ndtr((x - edge) / .016)
+        y = np.random.default_rng(42).poisson(baseline + 1050 * np.exp(-.5 * ((x - 15) / .46)**2))
+        scan = Scan1D("Step beside a broad peak", x, y, Path("step.xy"))
+        uid = self.store.add_scan(scan).uid
+        self.store.assign(uid, VIEWER, True)
+        self.viewer.refresh_documents()
+        self.viewer.select_uid(uid)
+        shown = []
+
+        def confirm(dialog):
+            shown.extend(dialog.checked_positions())
+            return 1
+
+        with patch("xrd_workbench.ui_qt.viewer_page.suggest_steps", wraps=suggest_steps), \
+                patch.object(BackgroundStepsDialog, "exec", confirm):
+            self.viewer.calculate_background()
+            self.assertTrue(self.viewer.wait_for_analysis())
+
+        np.testing.assert_allclose(shown, [edge], atol=.005)
+        item = self.viewer.items[uid]
+        saved = self.viewer._background_for(item)
+        self.assertEqual(len(saved.steps), 1)
+        self.viewer.activate_peak_search()
+        self.viewer._fit_peak_bounds(12.3, 0, 16.4, 3000)
+        preview = self.viewer._pending_peak_fit.result
+        self.assertEqual(len(preview.peaks), 1)
+        self.assertAlmostEqual(preview.peaks[0].center, 15., delta=.03)
+        left, right = np.interp([13.76, 13.89], preview.x, preview.background)
+        self.assertGreater(right - left, 550)
+        self.viewer._confirm_peak_preview()
+        self.assertIs(self.viewer._background_for(item), saved)
+        self.viewer._do_peak_fit(uid)
+        self.assertTrue(self.viewer.wait_for_analysis())
+        peak, = self.store.analysis.peaks_for(uid)
+        self.assertTrue(peak.refined)
+        self.assertAlmostEqual(peak.source_center, 15., delta=.03)
+        self.assertAlmostEqual(self.viewer._background_for(item).steps[0][2], 660., delta=45)
+
     def test_failed_do_fit_keeps_results_and_reports(self):
         from xrd_workbench.services.analysis import AnalysisFitError
         uid = self.document.uid
@@ -834,6 +1008,37 @@ class ViewerPeakTableTests(unittest.TestCase):
             self.viewer.wait_for_analysis()
         warning.assert_called_once()
         self.assertIs(self.store.analysis.peak(peak.number), peak)
+        self.assertTrue(self.viewer.analysis_progress_bar.isHidden())
+        self.assertLess(self.viewer.analysis_progress_bar.value(), 100)
+
+    def test_do_fit_progress_recedes_recovers_and_finishes_after_commit(self):
+        from xrd_workbench.services.analysis import FitProgress, run_fit
+
+        uid = self.document.uid
+        self._insert_peak(uid, 21.0, 3)
+        bar = self.viewer.analysis_progress_bar
+        states = []
+        set_progress = bar.set_progress
+
+        def capture(percent, struggling=False):
+            set_progress(percent, struggling)
+            states.append((percent, struggling, bool(self.store.analysis.peak(3).errors)))
+
+        def trial(job, *, cancelled, progress):
+            progress(FitProgress(92, "profiles"))
+            progress(FitProgress(47, profile_changes=1))
+            progress(FitProgress(68, profile_changes=1, struggling=True))
+            progress(FitProgress(73, profile_changes=1))
+            return run_fit(job, cancelled=cancelled)
+
+        with patch("xrd_workbench.ui_qt.viewer_page.run_fit", side_effect=trial), \
+                patch.object(bar, "set_progress", side_effect=capture):
+            self.viewer._do_peak_fit(uid)
+            self.assertTrue(self.viewer.wait_for_analysis())
+
+        self.assertEqual(states, [(0, False, False), (92, False, False), (47, False, False),
+                                  (68, True, False), (73, False, False), (100, False, True)])
+        self.assertTrue(bar.isVisibleTo(self.viewer))
 
     def test_do_fit_runs_in_the_background_and_can_be_cancelled(self):
         import threading
@@ -843,15 +1048,16 @@ class ViewerPeakTableTests(unittest.TestCase):
         from xrd_workbench.services import analysis as analysis_service
         real_run = analysis_service.run_fit
 
-        def slow(job, cancelled=None):
+        def slow(job, cancelled=None, progress=None):
             release.wait(10)
-            return real_run(job, cancelled=cancelled)
+            return real_run(job, cancelled=cancelled, progress=progress)
 
         with patch("xrd_workbench.ui_qt.viewer_page.run_fit", side_effect=slow):
             self.viewer._do_peak_fit(uid)
             # The GUI thread returns at once; editing this measurement is locked.
             self.assertTrue(self.viewer.analysis_running(uid))
             self.assertTrue(self.viewer.analysis_cancel_button.isVisibleTo(self.viewer))
+            self.assertTrue(self.viewer.analysis_progress_bar.isVisibleTo(self.viewer))
             self.assertFalse(self.viewer.peak_do_fit_button.isEnabled())
             self.assertFalse(self.viewer.background_auto_button.isEnabled())
             self.viewer.cancel_analysis(uid)
@@ -862,6 +1068,8 @@ class ViewerPeakTableTests(unittest.TestCase):
         self.assertTrue(any(word in text for word in ("cancel", "annul", "отмен")), text)
         self.assertFalse(self.store.analysis.peak(3).errors)
         self.assertTrue(self.viewer.background_auto_button.isEnabled())
+        self.assertTrue(self.viewer.analysis_progress_bar.isHidden())
+        self.assertLess(self.viewer.analysis_progress_bar.value(), 100)
 
     def test_cancel_after_the_worker_finished_still_discards_the_result(self):
         uid = self.document.uid
@@ -883,9 +1091,9 @@ class ViewerPeakTableTests(unittest.TestCase):
         from xrd_workbench.services import analysis as analysis_service
         real_run = analysis_service.run_fit
 
-        def slow(job, cancelled=None):
+        def slow(job, cancelled=None, progress=None):
             release.wait(10)
-            return real_run(job, cancelled=cancelled)
+            return real_run(job, cancelled=cancelled, progress=progress)
 
         with patch("xrd_workbench.ui_qt.viewer_page.run_fit", side_effect=slow):
             self.viewer._do_peak_fit(uid)

@@ -23,6 +23,7 @@ import numpy as np
 from scipy.ndimage import median_filter
 from scipy.optimize import least_squares
 from scipy.signal import find_peaks
+from .timings import timed_stage
 from scipy.special import erf
 
 # Kα1 wavelength of the anode -> K edge of its usual β filter, in Å.
@@ -186,6 +187,7 @@ def _is_step(candidate: StepCandidate | None, *, sharpness: float, significance:
 
 # --------------------------------------------------------------- detection
 
+@timed_stage("background.detect_steps")
 def detect_steps(x: np.ndarray, y: np.ndarray, *, wavelength: float | None = 1.54056,
                  reflections: list[float] | None = None,
                  ignored=(), data_significance: float = 10.0,

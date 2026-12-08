@@ -63,7 +63,8 @@ def encode(value):
             raise SessionFormatError(f'Unsupported saved model: {cls.__name__}')
         return {'model': cls.__name__, 'fields': {f.name: encode((value.d_range[0], None)
             if cls is CalculatedPoleState and f.name == 'd_range' and value.d_range[1] == math.inf else getattr(value, f.name))
-            for f in fields(value) if f.name in _FIELDS[cls]}}
+            for f in fields(value) if f.name in _FIELDS[cls]
+            and not (cls is PlotAppearance and f.name == 'theme' and value.theme == 'default')}}
     if isinstance(value, np.ndarray):
         if not np.all(np.isfinite(value)):
             raise SessionFormatError('Saved arrays must be finite')
@@ -232,7 +233,8 @@ def _validate(value):
         for low, high in (value.manual_limits[:2], value.manual_limits[2:]):
             if low is not None and high is not None and low >= high:
                 raise SessionFormatError('Invalid manual plot limits')
-    if isinstance(value, PlotAppearance) and (not .25 <= value.line_width <= 8 or not 0 <= value.grid_alpha <= .4):
+    if isinstance(value, PlotAppearance) and (not .25 <= value.line_width <= 8
+            or not 0 <= value.grid_alpha <= .4 or value.theme not in {'default', 'peak_analysis'}):
         raise SessionFormatError('Invalid plot formatting')
     if isinstance(value, (StructuresState, PolesState, RSMState)) and not 0 <= value.active_tab <= (2 if isinstance(value, StructuresState) else 1):
         raise SessionFormatError('Invalid active workspace tab')

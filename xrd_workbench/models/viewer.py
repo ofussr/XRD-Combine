@@ -122,6 +122,7 @@ class PlotAppearance:
     y_minor_ticks: bool = False
     custom_x_label: str = ''
     custom_y_label: str = ''
+    theme: str = 'default'
 
 
 @dataclass
@@ -284,17 +285,9 @@ def transformed_intensity(values: np.ndarray, mode: str) -> np.ndarray:
 
     array = np.asarray(values, dtype=float)
     if mode == "log":
-        # A logarithmic axis cannot represent zero or negative intensities.
-        # Keep genuine missing samples as NaN, but clip finite non-positive
-        # values to the smallest positive value already present in this curve.
-        # This matches the visual meaning of a log floor without introducing
-        # artificial gaps or changing the source measurement.
-        result = array.copy()
-        finite = np.isfinite(result)
-        positive = result[finite & (result > 0.0)]
-        floor = float(np.min(positive)) if positive.size else 1.0
-        result[finite & (result <= 0.0)] = floor
-        return result
+        # Leave the signed values to the renderer. A finite sample below the
+        # range is distinct from a missing sample, which breaks the path.
+        return np.where(np.isfinite(array), array, np.nan)
     if mode == "sqrt":
         return np.sqrt(np.clip(array, 0, None))
     if mode == "square":

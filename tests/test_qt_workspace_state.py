@@ -246,6 +246,35 @@ def test_pending_structure_result_uses_current_project_settings(ui, monkeypatch)
             dispose(ui, fresh)
 
 
+def test_rsm_export_keeps_mesh_cells_and_uses_the_selected_format(ui, monkeypatch):
+    from xml.etree import ElementTree
+
+    import pyqtgraph as pg
+    from PySide6.QtWidgets import QFileDialog
+
+    from xrd_workbench.ui_qt.rsm_page import _export, _plot_surface
+
+    plot = _plot_surface()
+    try:
+        plot.resize(480, 320)
+        plot.setLabel("bottom", "Test RSM axis")
+        plot.addItem(pg.PColorMeshItem(np.arange(9).reshape(3, 3)))
+        plot.plot([.7, 1.4], [1.1, 1.9], pen=None, symbol="o", symbolBrush="#a31b35")
+        plot.show()
+        ui.app.processEvents()
+        target = ui.root / "map"
+        monkeypatch.setattr(QFileDialog, "getSaveFileName",
+                            lambda *_args: (str(target), "SVG (*.svg)"))
+        _export(plot, plot, "rsm")
+        svg = ElementTree.parse(target.with_suffix(".svg"))
+        assert len(svg.findall(".//{*}polygon")) >= 9
+        assert not svg.findall(".//{*}image")
+        assert any(node.get("fill") == "#a31b35" for node in svg.iter())
+        assert any("Test RSM axis" in (node.text or "") for node in svg.findall(".//{*}text"))
+    finally:
+        dispose(ui, plot)
+
+
 def test_rsm_recreation_restores_accepted_maps_and_rejects_invalid_drafts(ui):
     from xrd_workbench.ui_qt.rsm_page import RSMPage
     doc = add_cif(ui)
