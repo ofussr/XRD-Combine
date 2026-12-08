@@ -36,12 +36,20 @@ Changes since **XRD Combine 3.0.3**.
 - Right-click a calculated reflection to prefill the reference-peak editor
   with its position. The entry can be reviewed and saved there.
 
+## Structure drawings
+
+- Use **Save PNG…** or **Save SVG…** beneath the 3D structure view. PNG
+  captures the displayed frame. Editable SVG follows the camera, styles and
+  visibility in colour and engraving modes.
+- The view uses unit-cell-gui 0.3.2, including improved hatch continuity and
+  depth clipping at oblique viewing angles.
+
 ## Startup and compatibility
 
 - Source and packaged launches share the native startup splash, which draws
   the running version at the display's pixel density. The startup splash
   is optional; use `--no-splash` to skip it.
-- The GitHub Actions workflow can build Windows and Linux x64 desktop
-  packages from a selected source revision.
+- The GitHub Actions workflow builds six desktop packages from a selected
+  source revision: Windows, Linux and macOS on x64 and ARM64.
 - The release reads projects and tab files from 3.0.3, retaining
   the existing session schema.

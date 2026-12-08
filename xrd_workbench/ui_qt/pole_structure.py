@@ -28,7 +28,7 @@ class PoleStructureView(StructureViewerPage):
     def __init__(self, parent=None, *, on_orientation_changed, on_rotation_finished,
                  scene_preparer=None, state=None):
         self._requested_orientation = np.eye(3)
-        super().__init__(parent, scene_preparer=scene_preparer, state=state)
+        super().__init__(parent, scene_preparer=scene_preparer, state=state, export_images=False)
         # The pole page supplies the document and orientation controls. Its
         # Display section hosts this viewer's existing atom/polyhedron controls.
         self.controls_scroll.hide()

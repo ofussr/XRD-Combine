@@ -75,6 +75,8 @@ STRINGS: dict[str, str] = {
     "qt.atom_colours_imported": "Imported colours: {count}.",
     "qt.no_custom_atom_colours": "No custom atom colours are defined.",
     "qt.structure_title": "Structure {formula}",
+    "qt.save_structure_image": "Save {format}…",
+    "qt.structure_image_unavailable": "Could not capture or save the structure image.",
     "text.no_atom_positions_are_available": "No atom positions are available",
     "text.no_structure_is_loaded": "No structure is loaded",
     "text.move_up": "Move up",

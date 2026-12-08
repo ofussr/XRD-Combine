@@ -322,7 +322,8 @@ calculations.
 - apply engraving and face hatching to polyhedra;
 - orient the structure along direct or reciprocal lattice directions, or an
   `hkl` plane normal;
-- rotate, pan, and zoom the model interactively.
+- rotate, pan, and zoom the model interactively;
+- save the current 3D view as PNG or editable SVG with the buttons below it.
 
 Structure scenes are prepared in the background as soon as a CIF is added to
 the project, including files opened in Viewer. A small nonmodal **Loading

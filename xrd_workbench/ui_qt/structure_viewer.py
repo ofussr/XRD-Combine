@@ -7,9 +7,10 @@ import math
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QIODevice, QSaveFile, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QColorDialog,
     QComboBox,
@@ -75,7 +76,8 @@ class StructureViewerPage(QWidget):
     polyhedron_site_colours = state_property("polyhedron_site_colours")
     polyhedron_opaque_sites = state_property("polyhedron_opaque_sites")
 
-    def __init__(self, parent=None, *, on_import_paths=None, scene_preparer=None, state=None) -> None:
+    def __init__(self, parent=None, *, on_import_paths=None, scene_preparer=None, state=None,
+                 export_images=True) -> None:
         super().__init__(parent)
         self.state = state if state is not None else StructureViewState()
         self._restoring_state = True
@@ -95,7 +97,7 @@ class StructureViewerPage(QWidget):
         self.atom_element_rows: dict[str, tuple] = {}
         self.polyhedron_site_rows: dict[str, tuple] = {}
         self.polyhedron_group_rows: dict[str, tuple] = {}
-        self._build_ui()
+        self._build_ui(export_images)
         self.retranslate()
         self._restore_controls()
         self._restoring_state = False
@@ -104,7 +106,7 @@ class StructureViewerPage(QWidget):
         else:
             self.load_document(self.state.payload)
 
-    def _build_ui(self) -> None:
+    def _build_ui(self, export_images: bool) -> None:
         root = QHBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -263,7 +265,25 @@ class StructureViewerPage(QWidget):
         self.canvas = StatefulCrystalCanvas(self.state)
         self.canvas.orientation_changed.connect(self.orientation_from_canvas)
         self.canvas.interaction_finished.connect(self.finish_mouse_rotation)
-        splitter.addWidget(self.canvas)
+        self.image_export_buttons = {}
+        if export_images:
+            preview = QWidget()
+            preview_layout = QVBoxLayout(preview)
+            preview_layout.setContentsMargins(0, 0, 0, 0)
+            preview_layout.addWidget(self.canvas, 1)
+            export_row = QHBoxLayout()
+            export_row.addStretch()
+            for format_name in ("png", "svg"):
+                button = QPushButton()
+                button.clicked.connect(
+                    lambda _checked=False, fmt=format_name: self._save_structure_image(fmt)
+                )
+                export_row.addWidget(button)
+                self.image_export_buttons[format_name] = button
+            preview_layout.addLayout(export_row)
+            splitter.addWidget(preview)
+        else:
+            splitter.addWidget(self.canvas)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([340, 900])
@@ -313,6 +333,8 @@ class StructureViewerPage(QWidget):
         return group, fields, button
 
     def retranslate(self) -> None:
+        for format_name, button in self.image_export_buttons.items():
+            button.setText(tr("qt.save_structure_image", format=format_name.upper()))
         self.file_section.set_title(tr("text.cif_structure_2"))
         self.open_button.setText(tr("text.open_cif"))
         self.orientation_section.set_title(tr("text.orientation_and_rotation"))
@@ -370,6 +392,45 @@ class StructureViewerPage(QWidget):
         )
         if path and self.on_import_paths is not None:
             self.on_import_paths([path])
+
+    def _save_structure_image(self, format_name: str) -> None:
+        scene = self.canvas.scene
+        if scene is None or self.document is None:
+            return
+        label = format_name.upper()
+        dialog = QFileDialog(self, tr("qt.save_structure_image", format=label))
+        dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+        dialog.setNameFilter(f"{label} (*.{format_name})")
+        dialog.setDefaultSuffix(format_name)
+        dialog.selectFile(f"{Path(self.document.source).stem}.{format_name}")
+        target = dialog.selectedFiles()[0] if dialog.exec() else ""
+        dialog.deleteLater()
+        if not target or self.canvas.scene is not scene:
+            return
+        try:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                if format_name == "svg":
+                    self.canvas.save_svg(target)
+                else:
+                    self._write_structure_png(target)
+            finally:
+                QApplication.restoreOverrideCursor()
+        except (OSError, RuntimeError, ValueError) as error:
+            QMessageBox.critical(self, tr("text.save_error"), str(error))
+
+    def _write_structure_png(self, target: str) -> None:
+        image = self.canvas.grabFramebuffer() if self.canvas.isValid() else None
+        if image is None or image.isNull():
+            raise OSError(tr("qt.structure_image_unavailable"))
+        output = QSaveFile(target)
+        if not output.open(QIODevice.OpenModeFlag.WriteOnly):
+            raise OSError(output.errorString())
+        if not image.save(output, "PNG"):
+            output.cancelWriting()
+            raise OSError(tr("qt.structure_image_unavailable"))
+        if not output.commit():
+            raise OSError(output.errorString())
 
     def load_document(self, document) -> bool:
         if self.document is document and self.scene is not None:
@@ -473,6 +534,8 @@ class StructureViewerPage(QWidget):
         self._set_structure_controls_enabled(False)
 
     def _set_structure_controls_enabled(self, enabled: bool) -> None:
+        for button in self.image_export_buttons.values():
+            button.setEnabled(enabled)
         self.orientation_section.content.setEnabled(enabled)
         self.display_section.content.setEnabled(enabled)
         self.atoms_section.content.setEnabled(enabled)

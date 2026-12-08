@@ -16,8 +16,11 @@ Changes since 3.0.3:
 - Add reflections to the reference-peak editor from the calculated reflection
   table. Open comparison from **Loaded datasets**. Project messages and the
   object count are now shown in the project panel to free space for the plot.
+- Save the current 3D structure view as a PNG or an editable SVG, in colour
+  or engraving mode. The view uses the updated hatching in unit-cell-gui 0.3.2.
 - Use the same native startup splash in source and packaged launches.
-  Windows and Linux desktop archives can be built with GitHub Actions.
+  GitHub Actions has six desktop build targets: Windows, Linux and macOS
+  on x64 and ARM64.
 
 See [the 3.0.4 release notes](RELEASE_NOTES_3.0.4.md) for details.
 
