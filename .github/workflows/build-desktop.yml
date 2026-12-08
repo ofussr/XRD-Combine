@@ -263,8 +263,8 @@ jobs:
           extension=$(find "$app/Contents/Frameworks" -type f -name '_ucg_native*.so' -print -quit)
           test -n "$extension"
           test -n "$(find "$app/Contents/Frameworks" -type f -name 'libqcocoa.dylib' -print -quit)"
-          lipo -verify_arch "$package_arch" "$exe"
-          lipo -verify_arch "$package_arch" "$extension"
+          lipo "$exe" -verify_arch "$package_arch"
+          lipo "$extension" -verify_arch "$package_arch"
           codesign --verify --deep --strict "$app"
           test "$("$exe" --version)" = "$version"
           source_sha=$(git -C source rev-parse HEAD)
