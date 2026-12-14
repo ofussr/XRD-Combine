@@ -58,11 +58,90 @@ class SessionPeak:
     # broad, redraw it. None (older files): set from the current width at the
     # next Do Fit.
     max_fwhm: float | None = None
+    # A Kα2 line fitted as part of its parent's doublet: centre, widths and
+    # area follow the parent (LineSettings), Do Fit recomputes it.
+    linked: bool = False
+    # Refined against the smoothed curve (SmoothingSettings.fit): the
+    # points are no longer independent and the errors are understated.
+    smoothed: bool = False
 
     def __post_init__(self) -> None:
+        if self.linked and (self.kind != "ka2" or self.parent_number is None):
+            raise ValueError("Only a Kα2 line with a parent can be linked")
         for name in ("source_x", "source_background", "source_profile"):
             object.__setattr__(self, name, readonly_array(getattr(self, name)))
         object.__setattr__(self, "errors", dict(self.errors))
+
+
+@dataclass(frozen=True)
+class LineSettings:
+    """Spectral lines of one measurement axis that peak search and Do Fit model.
+
+    ``alpha2``: every peak is a Kα1 + Kα2 doublet whose Kα2 area is
+    ``alpha2_ratio`` times the Kα1 area. ``beta``: peak search marks peaks at
+    Kβ positions; they stay free components (the Kβ intensity depends on the
+    filter or monochromator). Both are off by default.
+    """
+    alpha2: bool = False
+    alpha2_ratio: float = 0.5
+    beta: bool = False
+
+    def __post_init__(self) -> None:
+        ratio = float(self.alpha2_ratio)
+        if not (np.isfinite(ratio) and 0.0 < ratio <= 2.0):
+            raise ValueError("The Kα2/Kα1 ratio must be between 0 and 2")
+        object.__setattr__(self, "alpha2_ratio", ratio)
+        object.__setattr__(self, "alpha2", bool(self.alpha2))
+        object.__setattr__(self, "beta", bool(self.beta))
+
+
+SMOOTHING_METHODS = ("whittaker", "savgol", "fourier")
+
+
+@dataclass(frozen=True)
+class SmoothingSettings:
+    """Smoothing of one measurement axis; the measured points are not changed.
+
+    ``whittaker``: penalised second differences, λ = 10**``strength``.
+    ``savgol``: Savitzky–Golay, ``window`` points, polynomial ``order``.
+    ``fourier``: the frequency ``band`` (fractions of the Nyquist frequency)
+    is kept, ``cuts`` are removed; the mean is always kept.
+    ``search``: peak search finds maxima on the smoothed curve (default).
+    ``fit``: Do Fit refines against the smoothed curve (off by default).
+    """
+    method: str = "whittaker"
+    strength: float = 0.0
+    window: int = 7
+    order: int = 2
+    band: tuple[float, float] = (0.0, 1.0)
+    cuts: tuple[tuple[float, float], ...] = ()
+    search: bool = True
+    fit: bool = False
+
+    def __post_init__(self) -> None:
+        if self.method not in SMOOTHING_METHODS:
+            raise ValueError("Unknown smoothing method")
+        strength = float(self.strength)
+        if not (np.isfinite(strength) and -6.0 <= strength <= 14.0):
+            raise ValueError("The smoothing strength is out of range")
+        window, order = int(self.window), int(self.order)
+        if window != self.window or order != self.order or window < 3 or window % 2 == 0 \
+                or not 0 <= order < window or order > 6:
+            raise ValueError("The Savitzky–Golay window must be odd and longer than the order")
+        band = tuple(float(v) for v in self.band)
+        cuts = tuple(tuple(float(v) for v in cut) for cut in self.cuts)
+        for low, high in (band, *cuts):
+            if not (0.0 <= low < high <= 1.0):
+                raise ValueError("Frequency bands lie between 0 and 1, low below high")
+        if any(len(cut) != 2 for cut in cuts):
+            raise ValueError("A cut is a frequency band")
+        object.__setattr__(self, "strength", strength)
+        object.__setattr__(self, "window", window)
+        object.__setattr__(self, "order", order)
+        object.__setattr__(self, "band", band)
+        object.__setattr__(self, "cuts", cuts)
+        object.__setattr__(self, "search", bool(self.search))
+        object.__setattr__(self, "fit", bool(self.fit))
 
 
 @dataclass(frozen=True)
@@ -89,6 +168,8 @@ class MeasurementAnalysis:
     def __init__(self) -> None:
         self._peaks: dict[int, SessionPeak] = {}
         self._backgrounds: dict[tuple[str, str], Background] = {}
+        self._line_settings: dict[tuple[str, str], LineSettings] = {}
+        self._smoothing: dict[tuple[str, str], SmoothingSettings] = {}
         self._next_peak_number = 1
         self._listeners: list[AnalysisListener] = []
         self._batch_depth = 0
@@ -196,21 +277,90 @@ class MeasurementAnalysis:
         return self.add_peak(scan_uid, axis_name, **values)
 
     def commit_fit(self, peaks: Iterable[SessionPeak], *, scan_uid: str,
-                   axis_name: str, background: Background | None) -> None:
-        """Commit a completed joint fit once, preserving unrelated measurements."""
-        peaks = tuple(peaks)
+                   axis_name: str, background: Background | None,
+                   added: Iterable[dict] = (), removed: Iterable[int] = ()) -> None:
+        """Commit a completed joint fit once, preserving unrelated measurements.
+
+        ``added`` are the field values of new linked Kα2 lines (numbered
+        here); ``removed`` the numbers of linked lines no longer modelled.
+        """
+        peaks, added, removed = tuple(peaks), tuple(added), tuple(removed)
         for peak in peaks:
             previous = self.peak(peak.number, scan_uid)
             if (previous is None or previous.axis_name != axis_name
                     or (peak.scan_uid, peak.axis_name) != (scan_uid, axis_name)):
                 raise ValueError("Fit results no longer match the accepted peaks")
+        for number in removed:
+            previous = self.peak(number, scan_uid)
+            if previous is None or previous.axis_name != axis_name or not previous.linked:
+                raise ValueError("Only linked lines of this axis can be removed by a fit")
         if background is not None and background.axis_name != axis_name:
             raise ValueError("Fit background does not match the measurement axis")
         with self.batch():
+            for number in removed:
+                del self._peaks[number]
+                self._changed(scan_uid)
             for peak in peaks:
                 self.put_peak(peak)
+            for values in added:
+                self.add_peak(scan_uid, axis_name, **values)
             if background is not None:
                 self.set_background(scan_uid, background)
+
+    def line_settings_for(self, scan_uid: str, axis_name: str) -> LineSettings:
+        return self._line_settings.get((scan_uid, axis_name), LineSettings())
+
+    @property
+    def line_settings(self) -> tuple[tuple[str, str, LineSettings], ...]:
+        return tuple((uid, axis, value) for (uid, axis), value in self._line_settings.items())
+
+    def set_line_settings(self, scan_uid: str, axis_name: str, settings: LineSettings) -> None:
+        key = (scan_uid, axis_name)
+        if settings == LineSettings():
+            changed = self._line_settings.pop(key, None) is not None
+        else:
+            changed = self._line_settings.get(key) != settings
+            self._line_settings[key] = settings
+        if changed:
+            self._changed(scan_uid)
+
+    def smoothing_for(self, scan_uid: str, axis_name: str) -> SmoothingSettings | None:
+        return self._smoothing.get((scan_uid, axis_name))
+
+    @property
+    def smoothings(self) -> tuple[tuple[str, str, SmoothingSettings], ...]:
+        return tuple((uid, axis, value) for (uid, axis), value in self._smoothing.items())
+
+    def set_smoothing(self, scan_uid: str, axis_name: str,
+                      settings: SmoothingSettings | None) -> None:
+        key = (scan_uid, axis_name)
+        if settings is None:
+            changed = self._smoothing.pop(key, None) is not None
+        else:
+            changed = self._smoothing.get(key) != settings
+            self._smoothing[key] = settings
+        if changed:
+            self._changed(scan_uid)
+
+    def rename_axis(self, scan_uid: str, old: str, new: str) -> None:
+        """Move results to another name of the same coordinates (XY axis assignment)."""
+        if old == new:
+            return
+        if self.peaks_for(scan_uid, new) or (scan_uid, new) in self._backgrounds:
+            raise ValueError("The measurement already has results on that axis")
+        with self.batch():
+            for peak in self.peaks_for(scan_uid, old):
+                self._peaks[peak.number] = replace(peak, axis_name=new)
+            background = self._backgrounds.pop((scan_uid, old), None)
+            if background is not None:
+                self._backgrounds[(scan_uid, new)] = replace(background, axis_name=new)
+            settings = self._line_settings.pop((scan_uid, old), None)
+            if settings is not None:
+                self._line_settings[(scan_uid, new)] = settings
+            smoothing = self._smoothing.pop((scan_uid, old), None)
+            if smoothing is not None:
+                self._smoothing[(scan_uid, new)] = smoothing
+            self._changed(scan_uid)
 
     def remove_peak(self, number: int, scan_uid: str | None = None) -> None:
         peak = self.peak(number, scan_uid)
@@ -220,7 +370,12 @@ class MeasurementAnalysis:
             del self._peaks[number]
             self._changed(peak.scan_uid)
             for companion in self.peaks_for(peak.scan_uid, peak.axis_name):
-                if companion.parent_number == number:
+                if companion.parent_number != number:
+                    continue
+                if companion.linked:
+                    # A linked Kα2 is part of its parent's doublet.
+                    del self._peaks[companion.number]
+                else:
                     self.update_peak(companion.number, kind="primary", parent_number=None)
 
     def clear_peaks(self, scan_uid: str | None = None, axis_name: str | None = None) -> None:
@@ -288,6 +443,13 @@ class MeasurementAnalysis:
             for uid, axis_name in tuple(self._backgrounds):
                 if uid == scan_uid:
                     self.clear_background(uid, axis_name)
+            for uid, axis_name in tuple(self._line_settings):
+                if uid == scan_uid:
+                    del self._line_settings[(uid, axis_name)]
+            for uid, axis_name in tuple(self._smoothing):
+                if uid == scan_uid:
+                    del self._smoothing[(uid, axis_name)]
+                    self._changed(uid)
 
     def invalidate_document(self, uid: str) -> None:
         with self.batch():

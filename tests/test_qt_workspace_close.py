@@ -49,7 +49,7 @@ def test_close_active_chooses_right_then_left_and_ignores_stale_import(window, t
     window.sections.tabBar().moveTab(window.sections.indexOf(window.pages[uid]), window.sections.count()-1)
     left = list(window.project.instances)[-2]
     source = tmp_path/'late.xy'
-    source.write_text('10 20\n11 30\n12 25\n')
+    source.write_text('10 20\n11 30\n12 25\n', encoding="utf-8")
     window.open_external_files([str(source)], activate=False)
     window._external_import_timer.stop()
     assert window.close_workspace(uid)
@@ -127,20 +127,20 @@ def test_local_replace_requires_confirmation_and_does_not_change_source(window, 
 
 def test_close_running_worker_is_nonblocking(window, monkeypatch):
     from PySide6.QtTest import QTest
-    from xrd_workbench.ui_qt import viewer_page
+    from xrd_workbench.ui_qt.viewer import workers
     ready(window)
     uid = window.create_workspace(VIEWER, duplicate=True)
     old = window.pages[uid]
     old._phase_thread_pool.waitForDone(5000)
     QApplication.instance().processEvents()
     started, release = Event(), Event()
-    calculate = viewer_page.calculate_reflections
+    calculate = workers.calculate_reflections
     def delayed(*args, **kwargs):
         if not started.is_set():
             started.set()
             assert release.wait(8)
         return calculate(*args, **kwargs)
-    monkeypatch.setattr(viewer_page, 'calculate_reflections', delayed)
+    monkeypatch.setattr(workers, 'calculate_reflections', delayed)
     window._confirm_close_workspace = lambda target: True
     try:
         old._row_cache.clear()

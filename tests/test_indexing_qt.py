@@ -119,7 +119,7 @@ class IndexingQtTests(unittest.TestCase):
         self.assertTrue(dialog.isVisible())
         self.assertTrue(dialog.run_button.isEnabled())
         # The Debug dialog no longer has an indexing switch; other settings stay.
-        debug = DebugDialog(self.window.plot_renderer_controller, self.window)
+        debug = DebugDialog(self.window)
         self.assertFalse(hasattr(debug, 'indexation_check'))
         self.assertTrue(hasattr(debug, 'oit_rotate_check'))
         debug.close()

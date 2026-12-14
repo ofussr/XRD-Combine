@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 from ..cell_phase import create_cell_phase_document
 from ..localization import localised, tr
 from ..models.cell_phase import CellPhaseDocument
-from ..models.project import CELL_PHASE, CIF, POLE_DATA, RSM_DATA, SCAN, ProjectDocument
+from ..models.project import RIETVELD, CELL_PHASE, CIF, POLE_DATA, RSM_DATA, SCAN, ProjectDocument
 from ..space_groups import (BY_HALL_NUMBER, CRYSTAL_SYSTEMS, SETTINGS,
                             cell_parameter_rules, default_indexed_setting,
                             setting_from_user_text)
@@ -62,7 +62,7 @@ class CellPhaseDialog(QDialog):
 
     def __init__(self, parent=None, initial: CellPhaseDocument | None = None, *,
                  initial_cell=None, initial_name: str = "", initial_system: str | None = None,
-                 initial_centring: str = "P") -> None:
+                 initial_centring: str = "P", initial_setting=None) -> None:
         super().__init__(parent)
         self.result_document: CellPhaseDocument | None = None
         self.setWindowTitle(tr("text.cell_parameter_phase"))
@@ -77,6 +77,9 @@ class CellPhaseDialog(QDialog):
         indexed_system = initial_system if initial is None and initial_system in CRYSTAL_SYSTEMS else None
         if initial is not None:
             setting = initial.setting
+        elif initial_setting is not None:
+            setting = initial_setting
+            indexed_system = setting.crystal_system
         elif indexed_system is not None:
             setting = default_indexed_setting(indexed_system, defaults, centring=initial_centring)
             if setting is not None:
@@ -296,6 +299,10 @@ class ProjectPanel(QWidget):
         self.tree.itemCollapsed.connect(self._remember_expansion)
         layout.addWidget(self.tree, 1)
 
+        self.pdcif_button = QPushButton()
+        self.pdcif_button.clicked.connect(self.show_powder_profile)
+        self.pdcif_button.hide()
+        layout.addWidget(self.pdcif_button)
         self.object_count = QLabel()
         layout.addWidget(self.object_count)
         self.status = QLabel()
@@ -315,6 +322,8 @@ class ProjectPanel(QWidget):
         self.retranslate()
 
     def retranslate(self) -> None:
+        self.pdcif_button.setText(localised("View pdCIF profile…", "Voir le profil pdCIF…",
+                                            "Посмотреть профиль pdCIF…"))
         self.heading.setText(tr("text.project_data"))
         self.open_files_button.setText(tr("text.open_files"))
         self.open_folder_button.setText(tr("text.open_folder"))
@@ -361,7 +370,9 @@ class ProjectPanel(QWidget):
         if not compatible:
             error = self.store.assignment_error(document.uid, workspace)
             if hasattr(error, 'code'):
-                item.setToolTip(1, tr('scan.' + error.code, **error.context))
+                from ..localization import data_error_text
+                item.setToolTip(1, data_error_text(error) if error.code.startswith("pdcif_")
+                                else tr('scan.' + error.code, **error.context))
         flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
         if compatible:
             flags |= Qt.ItemFlag.ItemIsUserCheckable
@@ -451,7 +462,8 @@ class ProjectPanel(QWidget):
             return
         enabled = item.checkState(1) == Qt.CheckState.Checked
         try:
-            self.store.assign(uid, self.current_workspace(), enabled)
+            self.store.assign(uid, self.current_workspace(), enabled,
+                              additive=self.store.instance(self.current_workspace()).kind == RIETVELD)
         except ValueError as exc:
             QMessageBox.warning(self, tr("text.project_data"), str(exc))
             self._schedule_refresh()
@@ -460,7 +472,10 @@ class ProjectPanel(QWidget):
         self.object_count.setText(tr("qt.project_objects_count", count=len(self.store.documents)))
         uid = self.selected_uid()
         document = self.store.documents.get(uid) if uid else None
-        self.remove_button.setEnabled(document is not None)
+        self.pdcif_button.setVisible(bool(document and getattr(document.payload, "metadata", {}).get("pdcif")))
+        protected = document is not None and self.store.referenced_by_saved_data(uid)
+        self.remove_button.setEnabled(document is not None and not protected)
+        self.remove_button.setToolTip(tr('session.protected') if protected else '')
         if self._status_timer.isActive():
             return
         if document is None:
@@ -499,13 +514,21 @@ class ProjectPanel(QWidget):
         if not self._refresh_timer.isActive():
             self._refresh_timer.start(0)
 
+    def show_powder_profile(self):
+        doc = self.store.documents.get(self.selected_uid())
+        if doc and getattr(doc.payload, "metadata", {}).get("pdcif"):
+            from .pdcif_dialog import PowderProfileDialog
+            dialog = PowderProfileDialog(self, doc)
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            dialog.show()
+
     def open_files(self) -> None:
         supported = " ".join(f"*{suffix}" for suffix in sorted(SUPPORTED_SUFFIXES))
         paths, _filter = QFileDialog.getOpenFileNames(
             self,
             tr("text.open_files"),
             "",
-            f"{tr('text.supported_files')} ({supported});;CIF (*.cif);;{tr('qt.all_files')} (*)",
+            f"{tr('text.supported_files')} ({supported});;CIF (*.cif *.pdcif);;{tr('qt.all_files')} (*)",
         )
         if paths:
             self.paths_requested.emit(paths)
@@ -515,7 +538,7 @@ class ProjectPanel(QWidget):
             self,
             tr("text.add_cif_2"),
             "",
-            f"CIF (*.cif);;{tr('qt.all_files')} (*)",
+            f"CIF (*.cif *.pdcif);;{tr('qt.all_files')} (*)",
         )
         if path:
             self.paths_requested.emit([path])
@@ -545,13 +568,18 @@ class ProjectPanel(QWidget):
         if dialog.result_document is None:
             return
         document = self.store.add_cell_phase(dialog.result_document)
-        self.store.assign(document.uid, self.current_workspace(), True)
+        if self.store.can_assign(document.uid, self.current_workspace()):
+            self.store.assign(document.uid, self.current_workspace(), True,
+                              additive=self.store.instance(self.current_workspace()).kind == RIETVELD)
         self.refresh()
 
     def remove_selected(self) -> None:
         uid = self.selected_uid()
         document = self.store.documents.get(uid) if uid else None
         if document is None:
+            return
+        if self.store.referenced_by_saved_data(uid):
+            QMessageBox.warning(self, tr("text.project_data"), tr("session.protected"))
             return
         answer = QMessageBox.question(
             self,

@@ -6,13 +6,13 @@ from PySide6.QtCore import Qt, QTimer, QSignalBlocker
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox,
-    QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
+    QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
     QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QSlider,
     QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from ..localization import tr, translate_text
-from .viewer_page import CollapsibleSection
+from ..localization import data_error_text, tr, translate_text
+from .collapsible import CollapsibleSection
 
 
 class Value:
@@ -226,8 +226,14 @@ class PoleUi:
                 field.setItemText(index, tr(title))
 
 
+def _message_text(message):
+    if getattr(message, 'code', None) is not None:
+        return data_error_text(message)
+    return translate_text(str(message))
+
+
 def show_error(title, message, parent=None):
-    QMessageBox.critical(parent, translate_text(str(title)), translate_text(str(message)))
+    QMessageBox.critical(parent, translate_text(str(title)), _message_text(message))
 
 
 def show_info(title, message, parent=None):
@@ -237,18 +243,3 @@ def show_info(title, message, parent=None):
 def choose_colour(parent, current, title):
     colour = QColorDialog.getColor(QColor(current), parent, translate_text(title))
     return colour.name() if colour.isValid() else None
-
-
-def save_plot(parent, figure, default_name):
-    path, _ = QFileDialog.getSaveFileName(
-        parent, tr("text.save_figure"), str(default_name),
-        "PNG (*.png);;PDF (*.pdf);;SVG (*.svg);;TIFF (*.tif *.tiff)",
-    )
-    if not path:
-        return None
-    try:
-        figure.savefig(path, dpi=300, bbox_inches="tight")
-    except (OSError, ValueError) as error:
-        show_error(tr("text.save_figure"), error, parent)
-        return None
-    return path

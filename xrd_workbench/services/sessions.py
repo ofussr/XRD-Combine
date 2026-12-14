@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import math
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 import hashlib
@@ -14,34 +15,43 @@ from collections import OrderedDict
 
 import numpy as np
 
+from ..application_resources import legacy_refinement_example, relocated_example_input
 from ..cell_phase import create_cell_phase_document
 from ..io.session_codec import encode, decode, expect, SessionFormatError
 from ..io.source_snapshot import source_snapshot
-from ..models.analysis import SessionPeak
+from ..io.session_records import TAB_KEYS, native_document, validate_envelopes
+from ..models.session_data import dependencies, extras
+from ..models.analysis import LineSettings, SessionPeak, SmoothingSettings
 from ..models.correction import CorrectionRequest
 from ..models.data_errors import XRDDataError
 from ..models.project import (ProjectDocument, ProjectStore, WorkspaceInstance, copy_instance,
-    VIEWER, STRUCTURES, POLES, RSM, SCAN, CIF, CELL_PHASE, POLE_DATA, RSM_DATA, WORKSPACES)
+    VIEWER, STRUCTURES, POLES, RSM, RIETVELD, SCAN, CIF, CELL_PHASE, POLE_DATA, RSM_DATA, WORKSPACES)
 from ..models.radiation import RadiationSettings
 from ..models.scan import assign_text_axis, clone_scan
 from ..models.viewer import ViewerState
 from ..models.pole_state import PolesState
 from ..models.structures_state import StructuresState
 from ..models.rsm_state import RSMState
+from ..models.rietveld_state import RietveldState
 from ..space_groups import BY_HALL_NUMBER
 from .correction import apply_correction
 from .experimental_pole import ExperimentalPoleMeasurement, find_exported_xy_files, load_experimental_pole, load_xy_series
 from .pole_figure import available_reflections
 
 FORMAT = 'xrd-combine-session'
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 8
 # Schema 3 (3.0.3a3) adds the refined background model and peak uncertainties;
-# schema 4 (3.0.3a5) adds each peak's width limit. The manifest layout is that
-# of schema 2; all three are read.
-READABLE_SCHEMAS = (2, 3, 4)
+# schema 4 (3.0.3a5) adds each peak's width limit; schema 5 (3.0.5a4) adds the
+# spectral-line settings of each measurement axis and linked Kα2 rows;
+# schema 6 adds each axis's smoothing and the "fitted on smoothed" mark. The
+# manifest layout is that of schema 2; all are read (older: lines off, no
+# smoothing).
+# Schema 7 adds the experimental pole colour below the lower limit.
+# Schema 8 adds versioned records and lossless optional extensions.
+READABLE_SCHEMAS = (2, 3, 4, 5, 6, 7, 8)
 PROJECT_EXTENSION = '.xrdproject'
 TAB_EXTENSION = '.xrdtab'
-_OWNERS = {VIEWER: ViewerState, STRUCTURES: StructuresState, POLES: PolesState, RSM: RSMState}
+_OWNERS = {VIEWER: ViewerState, STRUCTURES: StructuresState, POLES: PolesState, RSM: RSMState, RIETVELD: RietveldState}
 _ITEM_FIELDS = ('visible', 'colour', 'x_shift', 'x_scale', 'y_shift', 'y_factor', 'shift_omega', 'show_peak_sum')
 
 
@@ -87,6 +97,8 @@ def _recipe(document):
     scan = document.payload
     if document.kind == CELL_PHASE:
         return {'hall_number': scan.setting.hall_number, 'cell': list(scan.cell), 'name': scan.name}
+    if document.kind == CIF and getattr(scan, "block_id", ""):
+        return {"index": scan.block_index, "block_id": scan.block_id}
     if document.kind != SCAN:
         return {}
     metadata = scan.metadata
@@ -94,14 +106,25 @@ def _recipe(document):
     if metadata.get('processing') and not steps:
         raise SessionFormatError('This processed scan has no replayable operation history; export it and reopen the exported file first.')
     return {'index': int(metadata.get('scan_index', metadata.get('range_index', 0)) or 0),
-        'axis_name': scan.axis_name, 'text_axis': scan.axis_name if metadata.get('format') == 'XY' else None,
+        **({"profile_id": metadata["pdcif"]["profile_id"]} if "pdcif" in metadata else {}),
+        'axis_name': scan.axis_name,
+        'text_axis': metadata.get('text_column_axis', scan.axis_name) if metadata.get('format') == 'XY' else None,
+        'd_wavelength': metadata.get('d_wavelength'),
         'axis_assumed': bool(metadata.get('axis_assumed', False)), 'steps': copy.deepcopy(steps)}
+
+
+def _source_format(doc):
+    if doc.kind != CELL_PHASE:
+        return getattr(doc.payload, 'metadata', {}).get('format') or doc.source.suffix.lstrip('.')
+    return None
 
 
 def _document_record(doc, destination, source_keys):
     record = {'uid': doc.uid, 'kind': doc.kind, 'name': doc.name, 'parent_uid': doc.parent_uid,
         'source': _source(doc.source, destination, doc.source_digest) if doc.kind != CELL_PHASE else None,
         'recipe': _recipe(doc), 'derived': doc.kind == SCAN and doc.uid not in source_keys}
+    if "block_id" in record["recipe"] or "profile_id" in record["recipe"]:
+        record["required_features"] = ["pdcif.v1"]
     if doc.kind == POLE_DATA and isinstance(doc.payload, ExperimentalPoleMeasurement) and doc.payload.raw is None:
         record['pole_xy'] = [_source(path, destination) for path in
             (doc.payload.source_files or find_exported_xy_files(doc.source))]
@@ -139,6 +162,8 @@ def _snapshot_v1(store, radiation, destination, *, scope='project', application=
         'states': encode(state), 'viewer_items': items, 'radiation': encode(radiation),
         'analysis': encode({'peaks': list(store.analysis.peaks) if VIEWER in workspaces else [],
             'backgrounds': list(store.analysis.backgrounds) if VIEWER in workspaces else [],
+            'line_settings': list(store.analysis.line_settings) if VIEWER in workspaces else [],
+            'smoothing': list(store.analysis.smoothings) if VIEWER in workspaces else [],
             'next_peak_number': store.analysis.next_peak_number}),
         'application': application or {}}
 
@@ -154,6 +179,10 @@ def write_session(path, store, radiation, *, scope='project', application=None):
     for doc in store.documents.values():
         if isinstance(doc.payload, ExperimentalPoleMeasurement):
             sources.update(Path(source).resolve() for source in doc.payload.source_files)
+    for retained in store.session.retained.values():
+        reference = retained.get('source')
+        if reference:
+            sources.add(Path(reference['absolute']).resolve())
     if destination.resolve() in sources:
         raise SessionFormatError('A session file cannot overwrite an original source file.')
     data = snapshot(store, radiation, destination, scope=scope, application=application)
@@ -186,12 +215,19 @@ def _unique_object(pairs):
     return result
 
 
+def _finite_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise SessionFormatError('Non-finite JSON number')
+    return number
+
+
 def read_manifest(path):
     source = Path(path)
     if source.stat().st_size > 64 * 1024 * 1024:
         raise SessionFormatError('Session file exceeds 64 MiB')
     try:
-        value = json.loads(source.read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_object,
+        value = json.loads(source.read_text(encoding='utf-8-sig'), object_pairs_hook=_unique_object, parse_float=_finite_float,
             parse_constant=lambda item: (_ for _ in ()).throw(SessionFormatError(f'Invalid JSON number: {item}')))
         _checked(value)
         return value
@@ -226,6 +262,12 @@ def _validate_v1(data):
             raise SessionFormatError('Invalid or duplicate document identity')
         if record.get('kind') not in {SCAN, CIF, CELL_PHASE, POLE_DATA, RSM_DATA} or not isinstance(record.get('name'), str) or not record['name'].strip():
             raise SessionFormatError('Invalid document kind or name')
+        recipe = record.get('recipe')
+        if isinstance(recipe, dict) and ('profile_id' in recipe or 'block_id' in recipe):
+            key = 'profile_id' if record['kind'] == SCAN else 'block_id'
+            if (record['kind'] not in (CIF, SCAN) or type(recipe.get('index')) is not int
+                    or recipe['index'] < 0 or not isinstance(recipe.get(key), str) or not recipe[key]):
+                raise SessionFormatError('Invalid powder block identity')
         if type(record.get('derived')) is not bool or not isinstance(record.get('recipe'), dict):
             raise SessionFormatError('Invalid document recipe')
         if record['kind'] == CELL_PHASE:
@@ -241,6 +283,9 @@ def _validate_v1(data):
                 raise SessionFormatError('Invalid scan recipe')
             if recipe.get('text_axis') is not None and not isinstance(recipe['text_axis'], str):
                 raise SessionFormatError('Invalid text scan axis')
+            wavelength = recipe.get('d_wavelength')
+            if wavelength is not None and not (type(wavelength) in (int, float) and math.isfinite(wavelength) and wavelength > 0):
+                raise SessionFormatError('Invalid d-axis wavelength')
             for step in recipe['steps']:
                 if not isinstance(step, dict) or set(step) != {'axis_name', 'x_shift', 'x_scale', 'y_shift', 'y_factor', 'shift_omega_half'} or not isinstance(step['axis_name'], str) or type(step['shift_omega_half']) is not bool or any(type(step[key]) not in (int, float) for key in ('x_shift', 'x_scale', 'y_shift', 'y_factor')):
                     raise SessionFormatError('Invalid correction recipe')
@@ -258,13 +303,15 @@ def _validate_v1(data):
             parents.add(uid)
             uid = known[uid]['parent_uid']
     assignments = data.get('assignments')
+    if scope == 'project' and isinstance(assignments, dict) and RIETVELD not in assignments:
+        workspaces.discard(RIETVELD)  # legacy four-workspace project
     if not isinstance(assignments, dict) or set(assignments) != workspaces:
         raise SessionFormatError('Invalid workspace assignments')
     for ws, ids in assignments.items():
         if not isinstance(ids, list) or len(ids) != len(set(ids)) or any(uid not in known or not ProjectStore.compatible(known[uid]['kind'], ws) for uid in ids):
             raise SessionFormatError('Invalid workspace source')
         structural = sum(known[uid]['kind'] in {CIF, CELL_PHASE} for uid in ids)
-        if ws != VIEWER and structural > (2 if ws == POLES else 1):
+        if ws not in (VIEWER, RIETVELD) and structural > (2 if ws == POLES else 1):
             raise SessionFormatError('Too many phases in workspace')
         if ws == POLES and sum(known[uid]['kind'] == POLE_DATA for uid in ids) > 1:
             raise SessionFormatError('Too many experimental pole sources')
@@ -276,8 +323,23 @@ def _validate_v1(data):
         _validate_ownership(ws, states[ws], assignments[ws], known)
     expect(decode(data.get('radiation')), RadiationSettings)
     analysis = decode(data.get('analysis'))
-    if not isinstance(analysis, dict) or set(analysis) != {'peaks', 'backgrounds', 'next_peak_number'} or type(analysis['next_peak_number']) is not int or analysis['next_peak_number'] < 1:
+    if not isinstance(analysis, dict) or set(analysis) - {'line_settings', 'smoothing'} != {'peaks', 'backgrounds', 'next_peak_number'} or type(analysis['next_peak_number']) is not int or analysis['next_peak_number'] < 1:
         raise SessionFormatError('Invalid analysis section')
+    lines = set()
+    for entry in analysis.get('line_settings', []):
+        if (not isinstance(entry, tuple) or len(entry) != 3 or type(entry[2]) is not LineSettings
+                or not isinstance(entry[1], str) or entry[0] not in assignments.get(VIEWER, [])
+                or known[entry[0]]['kind'] != SCAN or entry[:2] in lines):
+            raise SessionFormatError('Invalid spectral line settings')
+        lines.add(entry[:2])
+    smoothing = set()
+    for entry in analysis.get('smoothing', []):
+        if (not isinstance(entry, tuple) or len(entry) != 3
+                or type(entry[2]) is not SmoothingSettings
+                or not isinstance(entry[1], str) or entry[0] not in assignments.get(VIEWER, [])
+                or known[entry[0]]['kind'] != SCAN or entry[:2] in smoothing):
+            raise SessionFormatError('Invalid smoothing settings')
+        smoothing.add(entry[:2])
     numbers = set()
     for peak in analysis['peaks']:
         expect(peak, SessionPeak)
@@ -325,6 +387,13 @@ def _validate_ownership(ws, state, assigned, known):
             owned(uid, {CIF, CELL_PHASE})
         for uid, _axis in state.phase_scan.angles:
             owned(uid, {SCAN})
+    elif ws == RIETVELD:
+        for uid in state.scans:
+            owned(uid, {SCAN})
+        for uid in state.phase_uids:
+            owned(uid, {CIF, CELL_PHASE})
+        if set(assigned) != set(state.phase_uids) | set(state.scans):
+            raise SessionFormatError('Mismatched refinement inputs')
     elif ws == STRUCTURES:
         owned(state.uid, {CIF, CELL_PHASE})
         if state.viewer.uid != state.uid:
@@ -396,6 +465,11 @@ class _Sources:
         if issue is None and key in self.cache:
             return self.cache[key]
         candidates = ([self.base / reference['relative']] if reference['relative'] else []) + [Path(reference['absolute'])]
+        # Only relocate absent built-in inputs, still requiring the original digest.
+        if reference['sha256']:
+            relocated = relocated_example_input(candidates[-1])
+            if relocated is not None:
+                candidates.append(relocated)
         chosen = next((path for path in candidates if path.is_file() and self.digest(path) == reference['sha256']), None) if reference['sha256'] else next((path for path in candidates if path.is_file()), None)
         if issue is None and chosen is not None:
             self.cache[key] = (chosen.resolve(), False)
@@ -473,7 +547,7 @@ def _load_v1(path, file_service, *, resolver=None, data=None):
                     sources.warnings.append(f'{loaded.documents[uid].name} ({ws}): {error}')
                     ids.remove(uid)
                     continue
-                loaded.assign(uid, ws, additive=ws == POLES)
+                loaded.assign(uid, ws, additive=ws in (POLES, RIETVELD))
     states = decode(data['states'])
     for ws, state in states.items():
         setattr(loaded, ws, state)
@@ -491,7 +565,15 @@ def _load_v1(path, file_service, *, resolver=None, data=None):
 
 def _restore_source(record, sources, file_service, reading, groups):
     recipe, kind = record['recipe'], record['kind']
-    source, modified = sources.resolve(record['source'])
+    ref = record['source']
+    if kind == SCAN and recipe['index'] == 1 and not (ref['relative'] and (sources.base / ref['relative']).exists()):
+        replacement = legacy_refinement_example(Path(ref['absolute']), ref['sha256'])
+        if replacement and sources.digest(replacement) == '97dc9924fcbf355789a180fcc4a93f66bdc9cdf7394f8f2cfe4667561bbc42f6':
+            # Verified equal arrays, same axis and spectrum. Keep the saved fit history.
+            ref.update(absolute=str(replacement), relative=None, sha256=sources.digest(replacement))
+            record['source_format'] = 'pdCIF'
+            recipe['index'] = 0
+    source, modified = sources.resolve(ref)
     while source is not None:
         try:
             if kind in {POLE_DATA, RSM_DATA}:
@@ -501,8 +583,14 @@ def _restore_source(record, sources, file_service, reading, groups):
             else:
                 if source not in groups:
                     groups[source] = file_service.load_path(reading, source)
-                matches = [doc for doc in groups[source] if doc.kind == kind and
-                    (kind != SCAN or int(doc.payload.metadata.get('scan_index', doc.payload.metadata.get('range_index', 0)) or 0) == recipe['index'])]
+                matches = [doc for doc in groups[source] if doc.kind == kind]
+                key = 'profile_id' if kind == SCAN else 'block_id'
+                if key in recipe:
+                    matches = [doc for doc in matches if _recipe(doc).get(key) == recipe[key]]
+                    if len(matches) == 1:
+                        recipe['index'] = _recipe(matches[0])['index']
+                elif kind == SCAN:
+                    matches = [doc for doc in matches if _recipe(doc)['index'] == recipe['index']]
                 if len(matches) != 1:
                     raise SessionFormatError('The saved range is unavailable.')
                 payload = copy.deepcopy(matches[0].payload) if kind == SCAN else matches[0].payload
@@ -516,7 +604,8 @@ def _restore_source(record, sources, file_service, reading, groups):
                     if warning not in sources.warnings:
                         sources.warnings.append(warning)
                 if recipe.get('text_axis'):
-                    assign_text_axis(payload, recipe['text_axis'], assumed=recipe.get('axis_assumed', False))
+                    assign_text_axis(payload, recipe['text_axis'], assumed=recipe.get('axis_assumed', False),
+                                     wavelength=recipe.get('d_wavelength'))
                 for step in recipe.get('steps', []):
                     payload.use_axis(step['axis_name'])
                     payload = apply_correction(payload, CorrectionRequest(**{k: v for k, v in step.items() if k != 'axis_name'}))
@@ -534,6 +623,15 @@ def _restore_source(record, sources, file_service, reading, groups):
 
 def _attach(store, data, changed):
     docs = store.documents
+    if RIETVELD in data['assignments']:
+        state = store.rietveld
+        for uid in [*state.scans, *state.phase_uids]:
+            if uid is None:
+                continue
+            if uid not in data['assignments'][RIETVELD] or uid not in docs:
+                state.remove(uid, assigned=store.assignments[RIETVELD])
+            elif uid in changed:
+                state.sync_document(docs[uid])
     if 'viewer' in data['assignments']:
         viewer = store.viewer
         phase_scan, colour_index = viewer.phase_scan, viewer._colour_index
@@ -593,7 +691,7 @@ def _attach(store, data, changed):
                 from ..models.pole_figure import CalculatedPoleLayer
                 old = calc.overlay_layer
                 calc.overlay_layer = CalculatedPoleLayer(old.document, old.colour, old.opacity_percent, old.size_percent)
-                calc.matplotlib_view = calc.pyqtgraph_view = None
+                calc.pyqtgraph_view = None
         elif calc.overlay_uid is not None:
             calc.remove_overlay()
         if calc.primary_uid not in docs and calc.primary_uid is not None:
@@ -648,6 +746,8 @@ def _attach(store, data, changed):
             if peak.axis_name not in docs[peak.scan_uid].payload.available_axes:
                 raise SessionFormatError('A peak references an unavailable scan axis')
             if peak.parent_number not in numbers:
+                if peak.linked:
+                    continue        # derived from its parent, which is gone
                 peak = replace(peak, parent_number=None, kind='primary')
             peak = replace(peak, hkl_assignments=tuple(item for item in peak.hkl_assignments if item[0] in docs and item[0] not in changed))
             store.analysis.put_peak(peak)
@@ -656,6 +756,12 @@ def _attach(store, data, changed):
                 if background.axis_name not in docs[uid].payload.available_axes:
                     raise SessionFormatError('A background references an unavailable scan axis')
                 store.analysis.set_background(uid, background)
+        for uid, axis_name, settings in analysis.get('line_settings', []):
+            if uid in valid and axis_name in docs[uid].payload.available_axes:
+                store.analysis.set_line_settings(uid, axis_name, settings)
+        for uid, axis_name, settings in analysis.get('smoothing', []):
+            if uid in valid and axis_name in docs[uid].payload.available_axes:
+                store.analysis.set_smoothing(uid, axis_name, settings)
         store.analysis.reserve_peak_numbers(analysis['next_peak_number'])
 
 
@@ -681,6 +787,7 @@ def _rsm_key(store, radiation):
 
 def clone_store(original):
     result = ProjectStore()
+    result.session = copy.deepcopy(original.session)
     result.documents = original.documents.copy()
     result._source_keys = original._source_keys.copy()
     result.instances = OrderedDict((uid, copy_instance(item, original.documents))
@@ -690,27 +797,50 @@ def clone_store(original):
 
 
 def merge_tab(current, session, *, target=None):
-    if session.scope not in WORKSPACES:
+    if session.scope == 'project':
         raise SessionFormatError('Expected a single-tab file')
     scope, incoming = session.scope, session.store
     result = clone_store(current)
-    target = result.instance(target or scope).uid
-    if result.instance(target).kind != scope:
-        raise SessionFormatError('Tab type does not match its destination')
+    item = incoming.instance(incoming.active_instance)
+    if item.opaque is None:
+        target = result.instance(target or scope).uid
+        if result.instance(target).kind != scope:
+            raise SessionFormatError('Tab type does not match its destination')
+    else:
+        if len(result.instances) >= 256 or item.uid in result.instances:
+            raise SessionFormatError('Cannot import a saved tab with a conflicting identity')
+        target = item.uid
+    protected = set(incoming.session.dependencies(incoming.instances.values()))
+    for uid, record in incoming.session.retained.items():
+        if uid in result.documents or result.session.retained.get(uid, record) != record:
+            raise SessionFormatError('Conflicting identity of a preserved source')
+        result.session.retained[uid] = copy.deepcopy(record)
     mapping = {}
     for uid, doc in incoming.documents.items():
         candidate = result.documents.get(uid)
-        if candidate is None and doc.kind != CELL_PHASE:
+        if uid in result.session.retained:
+            raise SessionFormatError("Conflicting identity of a preserved source")
+        if candidate is None and doc.kind != CELL_PHASE and uid not in protected:
             candidate = result.source_document(doc.kind, doc.source, _recipe(doc).get('index', 0))
         try:
             equal = (candidate is not None and candidate.kind == doc.kind and candidate.source.resolve() == doc.source.resolve()
                 and candidate.source_digest == doc.source_digest and _recipe(candidate) == _recipe(doc))
         except SessionFormatError:
             equal = False
+        metadata = incoming.session.document_fields.get(uid, {})
+        if equal:
+            original = result.session.document_fields.get(candidate.uid, {})
+            equal = (extras(original) == extras(metadata) and
+                     original.get('source_format', _source_format(candidate)) ==
+                     metadata.get('source_format', _source_format(doc)))
         if equal:
             mapping[uid] = candidate.uid
         else:
+            if uid in protected and uid in result.documents:
+                raise SessionFormatError('Cannot redirect a preserved reference to another document')
             new_uid = uuid.uuid4().hex if uid in result.documents else uid
+            if metadata:
+                result.session.document_fields[new_uid] = copy.deepcopy(metadata)
             mapping[uid] = new_uid
             imported = replace(doc, uid=new_uid, history=[])
             result.restore_document(imported, source_index=_recipe(doc).get('index', 0) if doc.kind != CELL_PHASE and doc.uid in incoming._source_keys.values() else None)
@@ -727,9 +857,20 @@ def merge_tab(current, session, *, target=None):
         return value
     manifest = snapshot(incoming, session.radiation, Path.cwd()/'unused.xrdtab',
                         scope=incoming.active_instance)
-    record = rewrite(manifest['tabs'][0])
-    record['id'] = target
+    if not result.session.order:
+        result.session.order.extend(current.documents)
+    for uid in incoming.session.order:
+        new_uid = mapping.get(uid, uid)
+        if new_uid not in result.session.order:
+            result.session.order.append(new_uid)
+    record = manifest['tabs'][0]
+    if item.opaque is None:
+        # Only rewrite the typed payload. A matching string inside a future
+        # extension can be an unrelated literal, including a dictionary key.
+        record = {key: rewrite(value) if key in TAB_KEYS else value for key, value in record.items()}
+        record['id'] = target
     _install_record(result, record, set())
+    result.instances[target].file_fields = copy.deepcopy(item.file_fields)
     result.active_instance = target
     return LoadedSession(result, result.instance(target).radiation, scope, {}, session.warnings)
 
@@ -762,22 +903,64 @@ def _tab_record(store, instance, destination):
 
 
 def snapshot(store, radiation, destination, *, scope='project', application=None):
-    """Version 2: source documents once, ordered independently owned tabs."""
-    instances = list(store.instances.values()) if scope == 'project' else [store.instance(scope)]
-    tabs, selected = [], set(store.documents) if scope == 'project' else set()
+    """Write schema 8 while preserving the original typed workspace payload."""
+    project = scope == 'project'
+    instances = list(store.instances.values()) if project else [store.instance(scope)]
+    session = store.session
+    root = session.fields if project else instances[0].file_fields
+    selected = set(store.documents) | set(session.retained) if project else set(dependencies(root))
+    tabs = []
     for instance in instances:
-        record, documents = _tab_record(store, instance, destination)
+        if instance.opaque is not None:
+            record = copy.deepcopy(instance.opaque)
+        else:
+            record, documents = _tab_record(store, instance, destination)
+            record.update(version=1, **copy.deepcopy(instance.session_fields))
+            if instance.kind == RIETVELD:
+                record['data'] = {}  # lossless opaque tab for schema-8 readers predating Rietveld
+            selected.update(doc['uid'] for doc in documents)
+        if project and instance.file_fields:
+            record['tab_file'] = copy.deepcopy(instance.file_fields)
         tabs.append(record)
-        for document in documents:
-            selected.add(document['uid'])
+        selected.update(dependencies(record))
+    # A single tab may refer to a CIF used only by an unfamiliar result.
+    pending = list(selected)
+    while pending:
+        uid = pending.pop()
+        if uid in store.documents:
+            parent = store.documents[uid].parent_uid
+            more = [parent] if parent else []
+            more.extend(dependencies(session.document_fields.get(uid, {})))
+        elif uid in session.retained:
+            more = list(dependencies(session.retained[uid]))
+        else:
+            raise SessionFormatError('Missing source referenced by saved data')
+        for child in more:
+            if child not in selected:
+                pending.append(child)
+                selected.add(child)
     source_keys = set(store._source_keys.values())
-    documents = [_document_record(source, destination, source_keys)
-                 for uid, source in store.documents.items() if uid in selected]
-    active = store.active_instance if scope == 'project' else instances[0].uid
+    documents = []
+    for uid in dict.fromkeys([*session.order, *store.documents, *session.retained]):
+        if uid not in selected:
+            continue
+        if uid in session.retained:
+            documents.append(copy.deepcopy(session.retained[uid]))
+            continue
+        doc = store.documents[uid]
+        record = _document_record(doc, destination, source_keys)
+        record.update(version=1, **copy.deepcopy(session.document_fields.get(uid, {})))
+        if 'source_format' not in record and doc.kind != CELL_PHASE:
+            source_format = _source_format(doc)
+            if source_format:
+                record['source_format'] = str(source_format)
+        documents.append(record)
     return {'format': FORMAT, 'schema_version': SCHEMA_VERSION, 'application_version': _version(),
-        'scope': 'project' if scope == 'project' else instances[0].kind,
-        'documents': documents, 'tabs': tabs, 'active_tab': active,
-        'application': application or {}}
+        'scope': 'project' if project else instances[0].kind,
+        'documents': documents, 'tabs': tabs,
+        'active_tab': store.active_instance if project else instances[0].uid,
+        'application': {k: v for k, v in (application or {}).items() if k != 'renderer'},
+        **copy.deepcopy(root)}
 
 
 def _validate(data):
@@ -785,25 +968,34 @@ def _validate(data):
         return _validate_v1(data)
     if not isinstance(data, dict) or data.get('format') != FORMAT or type(data.get('schema_version')) is not int or data['schema_version'] not in READABLE_SCHEMAS:
         raise SessionFormatError('Unsupported session format or schema version')
-    if data.get('scope') not in {'project', *WORKSPACES}:
+    modern = data['schema_version'] == 8
+    if not isinstance(data.get('scope'), str) or not data['scope'] or (
+            not modern and data['scope'] not in {'project', *WORKSPACES}):
         raise SessionFormatError('Unknown session scope')
     tabs = data.get('tabs')
     if not isinstance(tabs, list) or not 1 <= len(tabs) <= 256:
         raise SessionFormatError('Invalid workspace instance list')
+    if modern:
+        validate_envelopes(data, _validate_source)
+    documents = [doc for doc in data['documents'] if not modern or native_document(doc)]
     identities, kinds = set(), set()
     for record in tabs:
-        if not isinstance(record, dict) or set(record) != {'id', 'kind', 'assignments', 'state', 'viewer_items', 'analysis', 'radiation', 'working_scans'}:
+        if not modern and (not isinstance(record, dict) or set(record) != TAB_KEYS):
             raise SessionFormatError('Invalid workspace instance')
         uid, kind = record['id'], record['kind']
         if (not isinstance(uid, str) or not uid or len(uid) > 128 or uid in identities
-                or kind not in WORKSPACES or (uid in WORKSPACES and uid != kind)):
+                or uid == 'project' or kind == 'project' or (not modern and kind not in WORKSPACES)
+                or (uid in WORKSPACES and uid != kind)):
             raise SessionFormatError('Invalid or duplicate workspace identity')
-        identities.add(uid); kinds.add(kind)
-        _validate_v1(_record_manifest(record, data.get('documents')))
+        identities.add(uid)
+        if kind not in WORKSPACES:
+            continue
+        kinds.add(kind)
+        _validate_v1(_record_manifest(record, documents))
         working = record['working_scans']
-        if not isinstance(working, list) or (working and kind != VIEWER):
+        if not isinstance(working, list) or (working and kind not in (VIEWER, RIETVELD)):
             raise SessionFormatError('Invalid working measurements')
-        known = {doc['uid']: doc for doc in data['documents']}
+        known = {doc['uid']: doc for doc in documents}
         seen = set()
         for scan in working:
             if (not isinstance(scan, dict) or set(scan) != {'uid', 'name', 'axis_name', 'steps'}
@@ -817,12 +1009,17 @@ def _validate(data):
             document = copy.deepcopy(known[scan['uid']])
             document['recipe']['steps'].extend(scan['steps'])
             document['recipe']['axis_name'] = scan['axis_name']
-            temporary = _record_manifest(record, [document if doc['uid'] == scan['uid'] else doc for doc in data['documents']])
+            temporary = _record_manifest(record, [document if doc['uid'] == scan['uid'] else doc for doc in documents])
             _validate_v1(temporary)
+    if not kinds:
+        # An unknown single-tab file still needs full validation of its known sources.
+        empty = _snapshot_v1(ProjectStore(), RadiationSettings(), Path('.'))
+        empty['documents'] = documents
+        _validate_v1(empty)
     if data.get('active_tab') not in identities:
         raise SessionFormatError('Unknown active workspace instance')
     if data['scope'] == 'project':
-        if kinds != set(WORKSPACES):
+        if kinds not in (set(WORKSPACES), set(WORKSPACES)-{RIETVELD}):
             raise SessionFormatError('A project must contain every workspace type')
     elif len(tabs) != 1 or tabs[0]['kind'] != data['scope']:
         raise SessionFormatError('A tab file must contain one matching instance')
@@ -831,8 +1028,14 @@ def _validate(data):
 
 def _install_record(store, record, changed, *, warnings=None):
     kind, uid = record['kind'], record['id']
+    if kind not in WORKSPACES:
+        raw = copy.deepcopy(record)
+        file_fields = raw.pop('tab_file', {})
+        store.instances[uid] = WorkspaceInstance(uid, kind, None, opaque=raw, file_fields=file_fields)
+        return
     instance = WorkspaceInstance(uid, kind, decode(record['state']),
-        radiation=decode(record['radiation']))
+        radiation=decode(record['radiation']), session_fields=extras(record),
+        file_fields=copy.deepcopy(record.get('tab_file', {})))
     store.instances[uid] = instance
     for source in record['assignments']:
         if source in store.documents:
@@ -869,13 +1072,44 @@ def load_session(path, file_service, *, resolver=None):
         return _load_v1(path, file_service, resolver=resolver, data=data)
     # Verify and reconstruct each common source once before attaching tab states.
     base = _snapshot_v1(ProjectStore(), RadiationSettings(), path)
-    base['documents'] = data['documents']
+    base['documents'] = [doc for doc in data['documents'] if data['schema_version'] < 8 or native_document(doc)]
     loaded = _load_v1(path, file_service, resolver=resolver, data=base)
     store = loaded.store
     changed = store._changed_sources
     store.instances = OrderedDict()
     for record in data['tabs']:
         _install_record(store, record, changed, warnings=loaded.warnings)
+    if data['scope'] == 'project' and not any(i.kind == RIETVELD for i in store.instances.values()):
+        store.instances[RIETVELD] = WorkspaceInstance(RIETVELD, RIETVELD, RietveldState())
     store.active_instance = data['active_tab']
+    if data['schema_version'] == 8:
+        session = store.session
+        if data['scope'] == 'project':
+            session.fields = extras(data)
+        else:
+            store.instance(store.active_instance).file_fields = extras(data)
+        for doc in data['documents']:
+            uid = doc['uid']
+            session.order.append(uid)
+            if not native_document(doc):
+                session.retained[uid] = doc
+            elif uid in store.documents:
+                fields = extras(doc)
+                if 'source_format' in doc:
+                    fields['source_format'] = doc['source_format']
+                if fields:
+                    session.document_fields[uid] = fields
+        protected = set(session.dependencies(store.instances.values()))
+        if changed & protected:
+            raise SessionFormatError('Cannot replace a source referenced by preserved data')
+        # A skipped source must remain available by reference to future readers.
+        known = {doc['uid']: doc for doc in base['documents']}
+        pending = list(protected - store.documents.keys() - session.retained.keys())
+        while pending:
+            uid = pending.pop()
+            if uid in session.retained or uid in store.documents:
+                continue
+            session.retained[uid] = known[uid]
+            pending.extend(dependencies(known[uid]))
     return LoadedSession(store, store.instance(store.active_instance).radiation,
         data['scope'], data.get('application', {}), loaded.warnings)

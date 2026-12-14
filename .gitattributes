@@ -1,0 +1,2 @@
+# Preserve the SHA-256 digests stored in the built-in projects on every platform.
+/xrd_workbench/resources/examples/** -text

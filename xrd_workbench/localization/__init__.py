@@ -14,6 +14,7 @@ from .catalog import (
     tr,
     translate_text,
 )
+from .data_errors import data_error_text, has_data_error_text
 
 __all__ = [
     "CATALOGS",
@@ -21,7 +22,9 @@ __all__ = [
     "LANGUAGES",
     "catalogue_keys",
     "choice_code",
+    "data_error_text",
     "get_language",
+    "has_data_error_text",
     "key_for_text",
     "load_language",
     "localised",

@@ -367,7 +367,7 @@ def place_label_boxes(
 ) -> list[tuple[float, float] | None]:
     """Place screen-space labels without overlapping earlier labels.
 
-    The function knows nothing about Matplotlib or a GUI toolkit.  Anchors,
+    The function knows nothing about the GUI toolkit.  Anchors,
     label sizes and bounds use the same arbitrary screen unit (normally
     pixels).  Results are lower-left label corners in input order; callers
     should put important labels first and may mark labels that must remain
@@ -510,6 +510,8 @@ def calculated_intensity_by_spacing(
     diffraction_structure: DiffractionStructure,
     radiations: list[tuple[str, float, float]],
     factors: ScatteringFactors,
+    *,
+    anomalous: bool = True,
 ) -> dict[float, float]:
     if diffraction_structure is None or diffraction_structure.cell_only:
         return {}
@@ -520,6 +522,7 @@ def calculated_intensity_by_spacing(
         min_two_theta=0.01,
         max_two_theta=179.9,
         min_intensity=0.0,
+        anomalous=anomalous,
     )
     totals: dict[float, float] = {}
     for row in rows:

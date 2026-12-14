@@ -12,13 +12,14 @@ import sys
 
 import numpy as np
 
-from ..models.analysis import ASYMMETRY_RANGE, PEAK_ERROR_NAMES, SessionPeak
+from ..models.analysis import ASYMMETRY_RANGE, PEAK_ERROR_NAMES, LineSettings, SessionPeak, SmoothingSettings
 from ..models.diffraction import validate_intensity_threshold
 from ..models.background import BackgroundAnchors, FittedBackground
 from ..models.phase_scan import AngleRange, PhaseOrientation, PhaseScanState
 from ..models.pole_figure import CalculatedPoleLayer
 from ..models.pole_state import CalculatedPoleState, ExperimentalPoleState, PolesState
 from ..models.radiation import RadiationSettings
+from ..models.rietveld_state import RietveldState
 from ..models.rsm_state import RSMOrientation, CalculatedRSMState, ExperimentalRSMState, RSMState
 from ..models.structures_state import StructureCamera, StructureViewState, StructureCalculationState, StructuresState
 from ..models.viewer import PlotAppearance, ViewerViewport, ViewerPlotState, ViewerState
@@ -51,7 +52,7 @@ _CLASSES = (ViewerState, ViewerPlotState, ViewerViewport, PlotAppearance, PhaseS
     PhaseOrientation, StructureCamera, StructureViewState, StructureCalculationState,
     StructuresState, CalculatedPoleState, CalculatedPoleLayer, ExperimentalPoleState,
     PolesState, RSMOrientation, CalculatedRSMState, ExperimentalRSMState, RSMState,
-    RadiationSettings, SessionPeak, BackgroundAnchors, FittedBackground)
+    RietveldState, RadiationSettings, SessionPeak, LineSettings, SmoothingSettings, BackgroundAnchors, FittedBackground)
 _REGISTRY = {cls.__name__: cls for cls in _CLASSES}
 _FIELDS = {cls: {f.name for f in fields(cls)} - _EXCLUDED.get(cls, set()) for cls in _CLASSES}
 
@@ -64,6 +65,7 @@ def encode(value):
         return {'model': cls.__name__, 'fields': {f.name: encode((value.d_range[0], None)
             if cls is CalculatedPoleState and f.name == 'd_range' and value.d_range[1] == math.inf else getattr(value, f.name))
             for f in fields(value) if f.name in _FIELDS[cls]
+            and not (cls is RietveldState and f.name in ('patterns', 'series_options') and not value.patterns)
             and not (cls is PlotAppearance and f.name == 'theme' and value.theme == 'default')}}
     if isinstance(value, np.ndarray):
         if not np.all(np.isfinite(value)):
@@ -98,6 +100,18 @@ def decode(value):
     if set(value) == {'model', 'fields'}:
         cls = _REGISTRY.get(value['model']) if isinstance(value['model'], str) else None
         supplied = value['fields']
+        # Old pole workspaces kept two viewports. Prefer the native one.
+        if cls in (CalculatedPoleState, ExperimentalPoleState) and isinstance(supplied, dict):
+            supplied = supplied.copy()
+            old_view = decode(supplied.pop('matplotlib_view', None))
+            if old_view is not None:
+                if cls is ExperimentalPoleState:
+                    if not isinstance(old_view, tuple) or len(old_view) != 4:
+                        raise SessionFormatError('Invalid legacy viewport')
+                    old_view = (old_view[:2], old_view[2:])
+                _viewport(old_view)
+                if supplied.get('pyqtgraph_view') is None:
+                    supplied['pyqtgraph_view'] = encode(old_view)
         if cls is None or not isinstance(supplied, dict) or set(supplied) - _FIELDS[cls]:
             raise SessionFormatError('Unknown saved model or field')
         values = {key: decode(item) for key, item in supplied.items()}
@@ -212,7 +226,7 @@ def _validate(value):
         'coordinates': {'angular', 'q'}, 'extent': {'real', 'full'}, 'scale': {'linear', 'log'},
         'target_mode': {'hkl', 'angles', 'q'}, 'range_mode': {'d', 'two_theta'},
         'projection': {'stereographic', 'equal_area'}, 'style': {'sticks', 'profile'},
-        'display_mode': {'colour', 'solid'}, 'color_mode': {'uniform', 'd', 'intensity', 'phase'},
+        'display_mode': {'colour', 'solid'}, 'below_range': {'background', 'scale'}, 'color_mode': {'uniform', 'd', 'intensity', 'phase'},
         'colour_map': {'viridis', 'turbo', 'plasma', 'inferno', 'magma'}, 'derived_angle': {None, 'first', 'step', 'last'}}
     for name, choices in enums.items():
         if hasattr(value, name) and getattr(value, name) not in choices:
@@ -253,9 +267,9 @@ def _validate(value):
             if not isinstance(span, tuple) or len(span) != 2 or any(type(v) not in (float, int) or not math.isfinite(v) or v <= 0 for v in span):
                 raise SessionFormatError('Invalid RSM display span')
     if isinstance(value, (StructureCalculationState, CalculatedPoleState, ExperimentalPoleState)):
-        for name in ('viewport', 'pyqtgraph_view', 'matplotlib_view'):
+        for name in ('viewport', 'pyqtgraph_view'):
             viewport = getattr(value, name, None)
-            if viewport is not None and not (isinstance(value, ExperimentalPoleState) and name == 'matplotlib_view'):
+            if viewport is not None:
                 _viewport(viewport)
     if isinstance(value, ExperimentalPoleState) and (value.zoom_factor <= 0 or (value.intensity_limits is not None and value.intensity_limits[0] > value.intensity_limits[1])):
         raise SessionFormatError('Invalid experimental pole limits')

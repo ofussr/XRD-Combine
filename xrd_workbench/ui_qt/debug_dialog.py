@@ -5,10 +5,8 @@ from __future__ import annotations
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
-    QComboBox,
     QDialog,
     QDialogButtonBox,
-    QFormLayout,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -23,7 +21,6 @@ from ..file_associations import ASSOCIATION_SUFFIXES, WindowsFileAssociations
 from ..localization import tr
 from ..services.timings import TimingRecorder
 from ..version import APP_VERSION
-from .plot_renderer import PLOT_RENDERER_KEYS, pyqtgraph_available
 from .transparency_dialog import TransparencyControls
 
 
@@ -32,7 +29,6 @@ class DebugDialog(QDialog):
 
     def __init__(
         self,
-        renderer_controller,
         parent=None,
         *,
         file_associations: WindowsFileAssociations | None = None,
@@ -41,25 +37,11 @@ class DebugDialog(QDialog):
         timings: TimingRecorder | None = None,
     ) -> None:
         super().__init__(parent)
-        self.renderer_controller = renderer_controller
         self.setWindowTitle(tr("qt.debug"))
         self.setModal(True)
         self.setMinimumWidth(340)
 
         root = QVBoxLayout(self)
-        form = QFormLayout()
-        self.renderer_combo = QComboBox()
-        for mode, key in PLOT_RENDERER_KEYS.items():
-            self.renderer_combo.addItem(tr(key), mode)
-            index = self.renderer_combo.count() - 1
-            self.renderer_combo.model().item(index).setEnabled(
-                mode != "pyqtgraph" or pyqtgraph_available()
-            )
-        current = self.renderer_combo.findData(renderer_controller.mode)
-        self.renderer_combo.setCurrentIndex(max(0, current))
-        form.addRow(tr("qt.debug_plot_renderer"), self.renderer_combo)
-        root.addLayout(form)
-
         oit_box = QGroupBox(tr('qt.debug_transparency'))
         oit_layout = QVBoxLayout(oit_box)
         self.transparency_controls = TransparencyControls(
@@ -136,9 +118,6 @@ class DebugDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
-
-    def selected_renderer(self) -> str:
-        return str(self.renderer_combo.currentData())
 
     def selected_render_policy(self) -> dict:
         return self.transparency_controls.selected_render_policy()

@@ -127,7 +127,7 @@ class PlotAppearance:
 
 @dataclass
 class ViewerPlotState:
-    """Matplotlib-independent state shared by present and future view adapters."""
+    """GUI-independent state shared by present and future view adapters."""
 
     phase_layout: str = "overlay"
     phase_style: str = "sticks"

@@ -31,10 +31,14 @@ class CifDocument:
     data: CifData
     crystal: Crystal
     diffraction: DiffractionStructure
+    block_id: str = ""
+    block_index: int = 0
+    label: str = ""
+    powder_source: bool = False
 
     @property
     def name(self) -> str:
-        return self.crystal.formula or self.source.stem
+        return self.label or self.crystal.formula or self.source.stem
 
 
 def _localized_crystal_error(error: XRDDataError) -> str:
@@ -169,17 +173,57 @@ def _localized_crystal_error(error: XRDDataError) -> str:
     return str(error)
 
 
+def _counts(values: dict[str, float]) -> str:
+    return ", ".join(f"{element} {value:g}" for element, value in
+                     sorted(values.items(), key=lambda item: item[0]))
+
+
+def cif_issue_messages(name: str, issues) -> list[str]:
+    """Readable text for CrystalStructure.issues."""
+    messages = []
+    for issue in issues:
+        if issue.get("code") != "composition":
+            continue
+        found = _counts({k: round(v, 3) for k, v in issue["found"].items()})
+        expected = _counts({k: round(v, 3) for k, v in issue["expected"].items()})
+        z = issue.get("z")
+        basis = (localised(f"formula × Z = {z:g}", f"formule × Z = {z:g}", f"формула × Z = {z:g}")
+                 if z is not None else
+                 localised("formula proportions", "proportions de la formule", "пропорции формулы"))
+        messages.append(localised(
+            f"{name}: the expanded cell contains {found}, but the {basis} gives {expected}. "
+            "Check special positions, occupancies and missing atoms (for example H); "
+            "calculated intensities and cell masses may be wrong.",
+            f"{name} : la maille développée contient {found}, mais {basis} donne {expected}. "
+            "Vérifiez les positions spéciales, les occupations et les atomes absents (par ex. H) ; "
+            "les intensités calculées et la masse de la maille peuvent être fausses.",
+            f"{name}: в развёрнутой ячейке {found}, а {basis} даёт {expected}. "
+            "Проверьте частные позиции, заселённости и отсутствующие атомы (например, H); "
+            "расчётные интенсивности и масса ячейки могут быть неверны."))
+    return messages
+
+
 def load_cif_document(path: str | Path) -> CifDocument:
     """Разобрать CIF один раз и построить обе совместимые модели из него."""
 
     source = Path(path)
     try:
         data = read_cif_data(source)
+    except XRDDataError as exc:
+        raise ValueError(_localized_crystal_error(exc)) from exc
+    return build_cif_document(data)
+
+
+def build_cif_document(data: CifData, *, block_id="", block_index=0, label="",
+                       powder_source=False) -> CifDocument:
+    """Use exactly the same crystal and diffraction models for every phase."""
+    source = data.source
+    try:
         crystal = Crystal.from_cif(data)
     except XRDDataError as exc:
         raise ValueError(_localized_crystal_error(exc)) from exc
     diffraction = DiffractionStructure(
-        name=crystal.formula or source.stem,
+        name=label or crystal.formula or source.stem,
         cell=(
             crystal.a,
             crystal.b,
@@ -196,9 +240,50 @@ def load_cif_document(path: str | Path) -> CifDocument:
                 float(atom.fractional[2]),
                 atom.occupancy,
                 atom.b_iso,
+                atom.u_star,
             )
             for atom in crystal.atoms
         ],
         symmetry_operations=list(crystal.symmetry_expressions),
     )
-    return CifDocument(source, data, crystal, diffraction)
+    return CifDocument(source, data, crystal, diffraction, block_id, block_index, label, powder_source)
+
+
+def read_cif_source(path, source):
+    """Build each crystal once, including a cell and scan in the same block."""
+    from .io.cif import read_cif_blocks
+    from .io.pdcif import read_powder_blocks
+    try:
+        blocks = read_cif_blocks(path)
+    except XRDDataError as exc:
+        raise ValueError(_localized_crystal_error(exc)) from exc
+    for block in blocks:
+        block.source = source
+    cells, scans = read_powder_blocks(blocks)
+    if len(blocks) == 1 and not scans:
+        return [build_cif_document(blocks[0])], []
+    if not cells and not scans:
+        raise XRDDataError("pdcif_no_data")
+    from collections import Counter
+    labels = Counter(block.get("_pd_phase_name") for key, block in cells)
+    phases = []
+    for key, block in cells:
+        label = block.get("_pd_phase_name")
+        if label in (None, ".", "?"):
+            label = key
+        elif labels[label] > 1 and key != label:
+            label = f"{label} · {key}"
+        try:
+            phases.append(build_cif_document(block, block_id=key,
+                                             block_index=len(phases), label=label, powder_source=bool(scans)))
+        except ValueError as exc:
+            if not scans:
+                raise
+            # A damaged cell must not suppress a usable measured profile.
+            for scan in scans:
+                info = scan.metadata["pdcif"]
+                info.setdefault("phase_warnings", []).append(f"{key} — {exc}")
+                if key in info["phase_ids"]:
+                    info["phase_ids"].remove(key)
+                    info["missing"].append(key)
+    return phases, scans

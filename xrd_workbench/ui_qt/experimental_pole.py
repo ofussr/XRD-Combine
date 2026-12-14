@@ -11,60 +11,23 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from matplotlib import colormaps
-from matplotlib.colors import LinearSegmentedColormap, LogNorm, Normalize, PowerNorm
-from matplotlib.figure import Figure
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
-from ..localization import tr, localised, translate_text
+from ..localization import tr, localised
 from ..services.experimental_pole import (
-    POLE_TILT_LIMIT, ExperimentalPoleMeasurement, load_experimental_pole, centres_to_edges,
-    split_continuous_segments, format_number, scaled_axes_position,
+    POLE_TILT_LIMIT, load_experimental_pole, centres_to_edges, split_continuous_segments,
+    format_number,
 )
 from ..models.pole_state import ExperimentalPoleState
 from .pole_state_binding import state_property, bound_value
-from .pole_widgets import PoleUi, Value, configure, choose_colour, save_plot, show_error
-
-POLE_COLOURS = LinearSegmentedColormap.from_list(
-    "white_viridis", [(1., 1., 1., 1.), *colormaps["viridis"](np.linspace(0., 1., 256))], N=256)
-POLE_COLOURS.set_bad("white")
-POLE_COLOURS.set_under("white")
-
+from .pole_widgets import PoleUi, Value, configure, choose_colour, show_error
+from .pyqtgraph_experimental import (
+    PyQtGraphExperimentalPlot, intensity_colours, normalised_intensity, solid_colours,
+)
 
 class ExperimentalPolePage(QWidget, PoleUi):
     measurement = state_property("measurement")
     raw_path = state_property("raw_path")
     scans = state_property("scans")
     zoom_factor = state_property("zoom_factor")
-
-    def set_plot_renderer(self, mode: str) -> None:
-        """Switch the drawing surface without replacing measured data."""
-        if mode not in {"matplotlib", "pyqtgraph"}:
-            raise ValueError(mode)
-        if mode == "pyqtgraph" and self.pyqtgraph_plot is None:
-            from .pyqtgraph_experimental import PyQtGraphExperimentalPlot
-
-            self.pyqtgraph_plot = PyQtGraphExperimentalPlot(self)
-            self.pyqtgraph_plot.point_clicked.connect(
-                self._inspect_plot_position
-            )
-            self.pyqtgraph_plot.zoom_changed.connect(
-                self._pyqtgraph_zoom_changed
-            )
-            self.pyqtgraph_plot.palette_changed.connect(
-                self._pyqtgraph_palette_changed
-            )
-            self.pyqtgraph_plot.view_box.sigRangeChangedManually.connect(self._remember_pyqtgraph_view)
-            self.plot_stack.addWidget(self.pyqtgraph_plot)
-        self.plot_renderer = mode
-        self.plot_stack.setCurrentWidget(
-            self.matplotlib_plot
-            if mode == "matplotlib"
-            else self.pyqtgraph_plot
-        )
-        if self.raw_path is not None and self.scans:
-            self.draw_pole_figure()
-        else:
-            self._show_placeholder()
 
     def _attach_traces(self) -> None:
         self.first_angle.trace_add("write", lambda *_: self.on_angle_changed("first"))
@@ -74,37 +37,14 @@ class ExperimentalPolePage(QWidget, PoleUi):
         self.upper_limit.trace_add("write", lambda *_: self.on_limit_changed())
 
     def _show_placeholder(self) -> None:
-        self.figure.clear()
-        if hasattr(self.figure, "set_layout_engine"):
-            self.figure.set_layout_engine("constrained")
-        self.plot_axis = None
-        self.base_plot_position = None
         self.zoom_factor = 1.0
-        axis = self.figure.add_subplot(111)
-        axis.set_axis_off()
-        axis.text(
-            0.5,
-            0.5,
+        self.pyqtgraph_plot.show_placeholder(
             localised(
                 "Open a RAW file",
                 "Ouvrez un fichier RAW",
                 "Откройте RAW-файл",
-            ),
-            ha="center",
-            va="center",
-            color="#666666",
-            fontsize=13,
-            transform=axis.transAxes,
-        )
-        self.canvas.draw_idle()
-        if self.pyqtgraph_plot is not None:
-            self.pyqtgraph_plot.show_placeholder(
-                localised(
-                    "Open a RAW file",
-                    "Ouvrez un fichier RAW",
-                    "Откройте RAW-файл",
-                )
             )
+        )
 
     @staticmethod
     def _parse(variable: Value) -> float | None:
@@ -196,11 +136,16 @@ class ExperimentalPolePage(QWidget, PoleUi):
         positive = np.concatenate(positive_rows)
         return float(np.min(positive)) if positive.size else None
 
+    def _sync_display_controls(self) -> None:
+        solid = self.display_mode.get() == "solid"
+        for button in (*self.scale_buttons, *self.below_buttons):
+            configure(button, state="disabled" if solid else "normal")
+        self.below_label.setEnabled(not solid)
+        configure(self.fill_colour_button, state="normal" if solid else "disabled")
+
     def on_display_mode_changed(self) -> None:
         solid = self.display_mode.get() == "solid"
-        for button in self.scale_buttons:
-            configure(button, state="disabled" if solid else "normal")
-        configure(self.fill_colour_button, state="normal" if solid else "disabled")
+        self._sync_display_controls()
         if not solid and self.scale_mode.get() == "log":
             self.on_scale_mode_changed()
         else:
@@ -292,12 +237,6 @@ class ExperimentalPolePage(QWidget, PoleUi):
         ))
 
     def _draw_pyqtgraph_pole_figure(self) -> None:
-        from .pyqtgraph_experimental import (
-            intensity_colours,
-            normalised_intensity,
-            solid_colours,
-        )
-
         self.redraw_job = None
         if self.raw_path is None or not self.scans:
             return
@@ -363,7 +302,7 @@ class ExperimentalPolePage(QWidget, PoleUi):
                     values[inside] = 0.5
                 else:
                     values = normalised_intensity(
-                        intensity_part, low, high, scale_mode
+                        intensity_part, low, high, scale_mode, self.below_range.get()
                     )
                 key = tuple(np.round(phi_edges, decimals=12))
                 cell_groups.setdefault(key, []).append((row, phi_edges, values))
@@ -425,7 +364,7 @@ class ExperimentalPolePage(QWidget, PoleUi):
         self._set_success_status(radii, low, high, display_mode, scale_title)
 
     def _draw_trajectories(self):
-        from .pyqtgraph_experimental import normalised_intensity, intensity_colours
+        import pyqtgraph as pg
         traces = self.measurement.trajectories
         low, high = self._parse(self.lower_limit), self._parse(self.upper_limit)
         if low is None or high is None or low >= high:
@@ -438,61 +377,27 @@ class ExperimentalPolePage(QWidget, PoleUi):
             low = max(low, positive)
         solid = self.display_mode.get() == 'solid'
         radius_max = POLE_TILT_LIMIT
-        if self.plot_renderer == 'pyqtgraph':
-            import pyqtgraph as pg
-            plot = self.pyqtgraph_plot
-            accepted = self.state.pyqtgraph_view
-            plot.begin_frame(radius_max, self._plot_title())
-            cmap = intensity_colours(plot.background_colour())
-            for trace in traces:
-                valid = np.isfinite(trace.intensity)
-                if mode == 'log' and not solid:
-                    valid &= trace.intensity > 0
-                if solid:
-                    valid &= (trace.intensity >= low) & (trace.intensity <= high)
-                angle = np.deg2rad(trace.azimuth[valid])
-                colours = ([self.fill_colour.get()] * int(valid.sum()) if solid else
-                    cmap.map(normalised_intensity(trace.intensity[valid], low, high, mode), mode='qcolor'))
-                plot.plot_item.addItem(pg.ScatterPlotItem(x=trace.tilt[valid]*np.sin(angle),
-                    y=trace.tilt[valid]*np.cos(angle), size=5, pen=None,
-                    brush=[pg.mkBrush(c) for c in colours]))
-            if not solid:
-                plot.set_colour_scale(low, high, tr('qt.viewer_intensity'))
-            if accepted is not None:
-                plot.view_box.setRange(xRange=accepted[0], yRange=accepted[1], padding=0)
-        else:
-            self.figure.clear()
-            self.figure.set_layout_engine('constrained')
-            axis = self.figure.add_subplot(111, projection='polar')
-            self.plot_axis = axis
-            norm = (LogNorm(low, high) if mode == 'log' else
-                    PowerNorm(2, vmin=low, vmax=high) if mode == 'square' else Normalize(low, high))
-            scatter = None
-            for trace in traces:
-                valid = np.isfinite(trace.intensity)
-                if mode == 'log' and not solid:
-                    valid &= trace.intensity > 0
-                if solid:
-                    valid &= (trace.intensity >= low) & (trace.intensity <= high)
-                    scatter = axis.scatter(np.deg2rad(trace.azimuth[valid]), trace.tilt[valid],
-                        color=self.fill_colour.get(), s=12)
-                else:
-                    scatter = axis.scatter(np.deg2rad(trace.azimuth[valid]), trace.tilt[valid],
-                        c=trace.intensity[valid], cmap=POLE_COLOURS, norm=norm, s=12)
-            axis.set_theta_zero_location('N')
-            axis.set_theta_direction(-1)
-            axis.set_ylim(0, radius_max)
-            axis.set_title(self._plot_title(), pad=20)
-            if not solid and scatter is not None:
-                self.figure.colorbar(scatter, ax=axis, pad=.1, shrink=.84).set_label(tr('qt.viewer_intensity'))
-            self.canvas.draw()
-            self.base_plot_position = tuple(axis.get_position().bounds)
-            if self.state.matplotlib_view is not None:
-                x, y, width, height = self.base_plot_position
-                view = self.state.matplotlib_view
-                axis.set_position((x+view[0]*width, y+view[1]*height, view[2]*width, view[3]*height))
-            self.figure.set_layout_engine('none')
-            self.canvas.draw_idle()
+        plot = self.pyqtgraph_plot
+        accepted = self.state.pyqtgraph_view
+        plot.begin_frame(radius_max, self._plot_title())
+        cmap = intensity_colours(plot.background_colour())
+        for trace in traces:
+            valid = np.isfinite(trace.intensity)
+            if mode == 'log' and not solid:
+                valid &= trace.intensity > 0
+            if solid:
+                valid &= (trace.intensity >= low) & (trace.intensity <= high)
+            angle = np.deg2rad(trace.azimuth[valid])
+            colours = ([self.fill_colour.get()] * int(valid.sum()) if solid else
+                cmap.map(normalised_intensity(trace.intensity[valid], low, high, mode,
+                                              self.below_range.get()), mode='qcolor'))
+            plot.plot_item.addItem(pg.ScatterPlotItem(x=trace.tilt[valid]*np.sin(angle),
+                y=trace.tilt[valid]*np.cos(angle), size=5, pen=None,
+                brush=[pg.mkBrush(c) for c in colours]))
+        if not solid:
+            plot.set_colour_scale(low, high, tr('qt.viewer_intensity'))
+        if accepted is not None:
+            plot.view_box.setRange(xRange=accepted[0], yRange=accepted[1], padding=0)
         self.save_button.setEnabled(True)
         self.reset_zoom_button.setEnabled(True)
         self.status_text.set(localised('Measured angular paths; no interpolation.',
@@ -502,197 +407,11 @@ class ExperimentalPolePage(QWidget, PoleUi):
         if self.measurement is not None and self.measurement.trajectories:
             self._draw_trajectories()
             return
-        if self.plot_renderer == "pyqtgraph":
-            self._draw_pyqtgraph_pole_figure()
-            return
-        self.redraw_job = None
-        if self.raw_path is None or not self.scans:
-            return
-
-        radii = self._validated_radii()
-        if radii is None:
-            configure(self.save_button, state="disabled")
-            return
-
-        scans = self.scans
-        if radii.size > 1 and radii[0] > radii[-1]:
-            radii = radii[::-1]
-            scans = list(reversed(scans))
-
-        low = self._parse(self.lower_limit)
-        high = self._parse(self.upper_limit)
-        if low is None or high is None or not low < high:
-            return
-
-        display_mode = self.display_mode.get()
-        scale_mode = self.scale_mode.get()
-        if display_mode == "solid":
-            plot_cmap = LinearSegmentedColormap.from_list(
-                "solid_fill",
-                [self.fill_colour.get(), self.fill_colour.get()],
-                N=2,
-            )
-            plot_cmap.set_bad("white")
-            norm = Normalize(vmin=0.0, vmax=1.0)
-            scale_title = None
-        elif scale_mode == "log":
-            minimum_positive = self._minimum_positive()
-            if minimum_positive is None:
-                return
-            low = max(low, minimum_positive)
-            plot_cmap = POLE_COLOURS
-            norm = LogNorm(vmin=low, vmax=high, clip=True)
-            scale_title = localised("logarithmic", "logarithmique", "логарифмическая")
-        elif scale_mode == "square":
-            plot_cmap = POLE_COLOURS
-            norm = PowerNorm(gamma=2.0, vmin=low, vmax=high, clip=True)
-            scale_title = localised("square", "quadratique", "квадратная")
-        else:
-            plot_cmap = POLE_COLOURS
-            norm = Normalize(vmin=low, vmax=high, clip=True)
-            scale_title = localised("linear", "linéaire", "линейная")
-
-        radial_step = abs(float(self._parse(self.angle_step) or 1.0))
-        radius_edges = centres_to_edges(radii, single_width=max(radial_step, 1.0))
-        radius_edges = np.clip(radius_edges, 0.0, POLE_TILT_LIMIT)
-
-        self.figure.clear()
-        if hasattr(self.figure, "set_layout_engine"):
-            self.figure.set_layout_engine("constrained")
-        axis = self.figure.add_subplot(111, projection="polar")
-        self.plot_axis = axis
-        mesh = None
-        for row, (phi, intensity) in enumerate(scans):
-            for phi_part, intensity_part in split_continuous_segments(phi, intensity):
-                theta_edges = np.deg2rad(centres_to_edges(phi_part))
-                if display_mode == "solid":
-                    inside_limits = (intensity_part >= low) & (intensity_part <= high)
-                    plot_data = np.ma.masked_where(
-                        ~inside_limits[np.newaxis, :],
-                        np.ones((1, intensity_part.size), dtype=float),
-                    )
-                else:
-                    plot_data = intensity_part[np.newaxis, :]
-                if display_mode == "colour" and scale_mode == "log":
-                    plot_data = np.ma.masked_less_equal(plot_data, 0)
-                mesh = axis.pcolormesh(
-                    theta_edges,
-                    radius_edges[row : row + 2],
-                    plot_data,
-                    cmap=plot_cmap,
-                    norm=norm,
-                    shading="flat",
-                    rasterized=True,
-                )
-
-        if mesh is None:
-            self.status_text.set("Не найдено данных, пригодных для построения.")
-            configure(self.save_button, state="disabled")
-            return
-        self.displayed_radii = radii.copy()
-        self.displayed_radius_edges = radius_edges.copy()
-        self.displayed_scans = scans
-        axis.set_theta_zero_location("N")
-        axis.set_theta_direction(-1)
-        axis.set_ylim(0.0, POLE_TILT_LIMIT)
-        axis.set_rlabel_position(135)
-        axis.grid(True, color="#8a8a8a", alpha=0.70, linewidth=0.8)
-        axis.set_axisbelow(False)
-        axis.set_title(self._plot_title(), pad=20)
-
-        if display_mode == "colour":
-            colour_bar = self.figure.colorbar(mesh, ax=axis, pad=0.10, shrink=0.84)
-            colour_bar.set_label(
-                localised(
-                    f"Intensity ({scale_title})",
-                    f"Intensité ({scale_title})",
-                    f"Интенсивность ({scale_title})",
-                )
-            )
-        self.canvas.draw()
-        self.base_plot_position = tuple(
-            float(value) for value in axis.get_position().bounds
-        )
-        view = self.state.matplotlib_view
-        if view is not None:
-            x, y, width, height = self.base_plot_position
-            axis.set_position((x + view[0] * width, y + view[1] * height,
-                               view[2] * width, view[3] * height))
-            self.canvas.draw_idle()
-        if hasattr(self.figure, "set_layout_engine"):
-            self.figure.set_layout_engine("none")
-        configure(self.save_button, state="normal")
-        configure(self.reset_zoom_button, state="normal" if self.state.matplotlib_view is not None else "disabled")
-        self._set_success_status(radii, low, high, display_mode, scale_title)
-
-    def on_plot_scroll(self, event: object) -> None:
-        """Magnify the finished pole-figure drawing without changing χ limits."""
-
-        axis = getattr(event, "inaxes", None)
-        button = getattr(event, "button", None)
-        if (
-            axis is None
-            or axis is not self.plot_axis
-            or getattr(axis, "name", "") != "polar"
-            or button not in {"up", "down"}
-            or self.base_plot_position is None
-            or getattr(event, "x", None) is None
-            or getattr(event, "y", None) is None
-        ):
-            return
-        previous_factor = self.zoom_factor
-        if button == "up":
-            self.zoom_factor = min(8.0, self.zoom_factor * 1.25)
-        else:
-            self.zoom_factor = max(1.0, self.zoom_factor / 1.25)
-        if math.isclose(self.zoom_factor, previous_factor):
-            return
-        if math.isclose(self.zoom_factor, 1.0):
-            axis.set_position(self.base_plot_position)
-        else:
-            cursor_x, cursor_y = self.figure.transFigure.inverted().transform(
-                (float(event.x), float(event.y))
-            )
-            position = tuple(float(value) for value in axis.get_position().bounds)
-            axis.set_position(
-                scaled_axes_position(
-                    position,
-                    (float(cursor_x), float(cursor_y)),
-                    self.zoom_factor / previous_factor,
-                )
-            )
-        configure(self.reset_zoom_button, 
-            state="normal" if self.zoom_factor > 1.0 else "disabled"
-        )
-        base_x, base_y, base_w, base_h = self.base_plot_position
-        x, y, w, h = axis.get_position().bounds
-        self.state.matplotlib_view = None if math.isclose(self.zoom_factor, 1.0) else (
-            (x-base_x)/base_w, (y-base_y)/base_h, w/base_w, h/base_h)
-        self.canvas.draw_idle()
+        self._draw_pyqtgraph_pole_figure()
 
     def reset_zoom(self) -> None:
-        self.state.matplotlib_view = self.state.pyqtgraph_view = None
-        if self.plot_renderer == "pyqtgraph" and self.pyqtgraph_plot is not None:
-            self.pyqtgraph_plot.reset_view()
-            return
-        self.zoom_factor = 1.0
-        if self.plot_axis is not None and self.base_plot_position is not None:
-            self.plot_axis.set_position(self.base_plot_position)
-            self.canvas.draw_idle()
-        configure(self.reset_zoom_button, state="disabled")
-
-    def on_plot_click(self, event: object) -> None:
-        """Show the measured point under the cursor without changing the figure."""
-        if getattr(event, "button", None) != 1:
-            return
-        axis = getattr(event, "inaxes", None)
-        if axis is None or getattr(axis, "name", "") != "polar":
-            return
-        theta = getattr(event, "xdata", None)
-        radius = getattr(event, "ydata", None)
-        if theta is None or radius is None:
-            return
-        self._inspect_plot_position(float(theta), float(radius))
+        self.state.pyqtgraph_view = None
+        self.pyqtgraph_plot.reset_view()
 
     def _remember_pyqtgraph_view(self, *_args) -> None:
         ranges = self.pyqtgraph_plot.view_box.viewRange()
@@ -708,8 +427,7 @@ class ExperimentalPolePage(QWidget, PoleUi):
         )
 
     def _pyqtgraph_palette_changed(self) -> None:
-        if self.plot_renderer == "pyqtgraph":
-            self.draw_pole_figure()
+        self.draw_pole_figure()
 
     def _inspect_plot_position(self, theta: float, radius: float) -> None:
         """Show the original measured cell at a polar plot position."""
@@ -798,9 +516,7 @@ class ExperimentalPolePage(QWidget, PoleUi):
         self.displayed_radii = None
         self.displayed_radius_edges = None
         self.displayed_scans = []
-        self.plot_axis = None
-        self.base_plot_position = None
-        self.plot_renderer = "matplotlib"
+        self.plot_renderer = "pyqtgraph"
         self.pyqtgraph_plot = None
         self.redraw_job = None
         self.angle_update_guard = False
@@ -809,6 +525,7 @@ class ExperimentalPolePage(QWidget, PoleUi):
         self.display_mode = bound_value(Value, self.state, 'display_mode')
         self.scale_mode = bound_value(Value, self.state, 'scale_mode')
         self.fill_colour = bound_value(Value, self.state, 'fill_colour')
+        self.below_range = bound_value(Value, self.state, 'below_range')
         self.lower_limit, self.upper_limit = Value('0'), Value('1')
         self.file_text = Value(translation_key='text.no_raw_selected')
         self.status_text = Value(translation_key='text.select_a_raw_file')
@@ -853,6 +570,11 @@ class ExperimentalPolePage(QWidget, PoleUi):
         limits = self.section(controls, 'text.intensity_limits').content_layout
         self.lower_entry = self.field(limits, 'text.lower', self.lower_limit)
         self.upper_entry = self.field(limits, 'text.upper', self.upper_limit)
+        self.below_label = self.label(limits, 'text.below_the_lower_limit')
+        self.below_buttons = self.radios(
+            limits, [('text.background_colour', 'background'), ('text.first_scale_colour', 'scale')],
+            self.below_range, self.schedule_redraw)
+        self._sync_display_controls()
         selected = self.section(controls, 'text.selected_point').content_layout
         self.label(selected, value=self.cursor_text)
         self.label(selected, 'text.use_the_mouse_wheel_to_zoom_around_the_cursor')
@@ -862,17 +584,19 @@ class ExperimentalPolePage(QWidget, PoleUi):
         self.save_button.setEnabled(False)
         self.label(controls, value=self.status_text)
         controls.addStretch(1)
-        self.figure = Figure(figsize=(8, 7), dpi=100, constrained_layout=True)
-        self.canvas = FigureCanvasQTAgg(self.figure)
-        self.canvas.setMinimumWidth(0)
-        self.matplotlib_plot = self.canvas
+        self._build_plot()
         self.plot_stack = QStackedWidget()
-        self.plot_stack.addWidget(self.matplotlib_plot)
+        self.plot_stack.addWidget(self.pyqtgraph_plot)
         splitter.addWidget(self.plot_stack)
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([300, 800])
-        self.canvas.mpl_connect('button_press_event', self.on_plot_click)
-        self.canvas.mpl_connect('scroll_event', self.on_plot_scroll)
+
+    def _build_plot(self) -> None:
+        self.pyqtgraph_plot = PyQtGraphExperimentalPlot()
+        self.pyqtgraph_plot.point_clicked.connect(self._inspect_plot_position)
+        self.pyqtgraph_plot.zoom_changed.connect(self._pyqtgraph_zoom_changed)
+        self.pyqtgraph_plot.palette_changed.connect(self._pyqtgraph_palette_changed)
+        self.pyqtgraph_plot.view_box.sigRangeChangedManually.connect(self._remember_pyqtgraph_view)
 
     def select_raw(self, selected=None, raw_data=None):
         if selected is None:
@@ -898,7 +622,7 @@ class ExperimentalPolePage(QWidget, PoleUi):
             self.state.manual_angles = None
             self.state.intensity_limits = None
             self.state.zoom_factor = 1.0
-            self.state.matplotlib_view = self.state.pyqtgraph_view = None
+            self.state.pyqtgraph_view = None
         self.measurement = measurement
         self.raw_path = measurement.source
         self.scans = measurement.scans or [(trace.azimuth, trace.intensity) for trace in measurement.trajectories]
@@ -907,7 +631,6 @@ class ExperimentalPolePage(QWidget, PoleUi):
         self.loaded_radii = None if self.state.loaded_radii is None else self.state.loaded_radii.copy()
         self.displayed_radii = self.displayed_radius_edges = None
         self.displayed_scans = []
-        self.base_plot_position = None
         self.reset_zoom_button.setEnabled(False)
         self.cursor_text.set_key('text.click_the_figure_to_inspect_a_point')
         self.file_text.set(self.raw_path.name)
@@ -990,10 +713,7 @@ class ExperimentalPolePage(QWidget, PoleUi):
         default_path = self.raw_path.with_name(
             self.raw_path.stem + '_pole_figure.png'
         )
-        if self.plot_renderer == 'pyqtgraph' and self.pyqtgraph_plot is not None:
-            path = self.pyqtgraph_plot.save_image(default_path)
-        else:
-            path = save_plot(self, self.figure, default_path)
+        path = self.pyqtgraph_plot.save_image(default_path)
         if path:
             self.status_text.set(localised(f'Figure saved: {Path(path).name}.',
                                           f'Figure enregistrée : {Path(path).name}.',
@@ -1013,14 +733,4 @@ class ExperimentalPolePage(QWidget, PoleUi):
                 finally:
                     self.angle_update_guard = False
         self._update_source_description()
-        if self.plot_renderer == 'pyqtgraph':
-            self.draw_pole_figure()
-            return
-        position = self.plot_axis.get_position().bounds if self.plot_axis is not None else None
-        zoom = self.zoom_factor
         self.draw_pole_figure()
-        if position is not None and self.plot_axis is not None and zoom != 1:
-            self.plot_axis.set_position(position)
-            self.zoom_factor = zoom
-            self.reset_zoom_button.setEnabled(True)
-            self.canvas.draw_idle()

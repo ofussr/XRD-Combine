@@ -44,7 +44,7 @@ def _log_view_values(values: np.ndarray, *, clip: bool = True) -> np.ndarray:
     log_y = np.full(values.shape, np.nan, dtype=float)
     np.log10(values, out=log_y, where=positive)
     if clip:
-        # Match the clipping convention of Matplotlib's LogTransform. Let the
+        # Clip nonpositive values outside the viewport. Let the
         # ViewBox clip the path at its edge; never put the vertices on the edge.
         log_y[finite & ~positive] = -1000.0
     return log_y
@@ -208,7 +208,7 @@ SparseAxisItem = ViewerAxisItem
 
 
 def _toolbar_icon(kind: str, colour: QColor) -> QIcon:
-    """Draw a small palette-aware icon without depending on Matplotlib assets."""
+    """Draw a small palette-aware icon."""
 
     pixmap = QPixmap(24, 24)
     pixmap.fill(Qt.GlobalColor.transparent)
@@ -262,7 +262,7 @@ def _zoom_cursor() -> QCursor:
 
 
 class ViewerPlotSettingsDialog(QDialog):
-    """Small PyQtGraph counterpart of Matplotlib's plot-options dialog."""
+    """Plot options for PyQtGraph."""
 
     def __init__(self, plot, parent=None):
         super().__init__(parent or plot)

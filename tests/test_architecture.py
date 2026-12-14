@@ -26,8 +26,24 @@ CORE_PACKAGES = (
     ROOT / "xrd_workbench" / "localization",
     ROOT / "xrd_workbench" / "indexing",
 )
-FORBIDDEN_CORE_IMPORTS = ("tkinter", "PySide6", "matplotlib.backends")
+FORBIDDEN_CORE_IMPORTS = ("tkinter", "PySide6", "matplotlib", "pyqtgraph")
 
+
+
+def absolute_imports(path: Path) -> list[tuple[int, str]]:
+    """Imported modules of a package file, relative imports resolved."""
+    package = path.relative_to(ROOT).with_suffix("").parts[:-1]
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    result: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            result.extend((node.lineno, alias.name) for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            base = package[:len(package) - node.level + 1] if node.level else ()
+            module = ".".join((*base, *(node.module.split(".") if node.module else ())))
+            result.append((node.lineno, module))
+            result.extend((node.lineno, f"{module}.{alias.name}") for alias in node.names)
+    return result
 
 
 def imported_names(path: Path) -> list[tuple[int, str]]:
@@ -94,6 +110,28 @@ class ArchitectureTests(unittest.TestCase):
                     if name.startswith(FORBIDDEN_CORE_IMPORTS):
                         violations.append(f"{path.name}:{line}: {name}")
         self.assertEqual(violations, [])
+
+    def test_core_packages_and_tools_do_not_import_the_interface(self) -> None:
+        """Readers and services never reach the interface; only tools may, lazily."""
+        violations = []
+        for package in CORE_PACKAGES:
+            for path in package.rglob("*.py"):
+                for line, name in absolute_imports(path):
+                    if name.startswith(("xrd_workbench.ui_qt", "xrd_workbench.tools")):
+                        violations.append(f"{path.relative_to(ROOT)}:{line}: {name}")
+        self.assertEqual(violations, [])
+        self.assertFalse((ROOT / "xrd_workbench" / "bruker_raw.py").exists())
+
+    def test_bruker_raw_tool_loads_no_interface_until_plotting(self) -> None:
+        code = (
+            "import sys; import xrd_workbench.io.bruker_raw; "
+            "import xrd_workbench.io.bruker_raw_export; import xrd_workbench.tools.bruker_raw; "
+            "loaded = [name for name in sys.modules if name.startswith("
+            "('PySide6', 'pyqtgraph', 'matplotlib', 'xrd_workbench.ui_qt'))]; "
+            "raise SystemExit(1 if loaded else 0)"
+        )
+        result = subprocess.run([sys.executable, "-c", code], cwd=ROOT, check=False)
+        self.assertEqual(result.returncode, 0)
 
     def test_importing_core_packages_does_not_load_gui_toolkits(self) -> None:
         code = (
@@ -173,3 +211,12 @@ class ArchitectureTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_all_interface_modules_use_native_plots():
+    for path in (ROOT / 'xrd_workbench' / 'ui_qt').rglob('*.py'):
+        source = path.read_text(encoding="utf-8").lower()
+        assert "matplotlib" not in source, path
+        assert "plot_toolbar" not in source, path
+        assert "plot_renderer ==" not in source, path
+    assert "matplotlib" not in (ROOT / "requirements.txt").read_text(encoding="utf-8").lower()

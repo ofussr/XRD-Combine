@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from collections import deque
+from contextlib import contextmanager
 import sys
 
 from PySide6.QtCore import QEvent, QObject, QRect, Qt, QTimer
@@ -33,7 +34,7 @@ from ..atom_styles import (
     set_palette as set_atom_palette,
 )
 from ..application_resources import resource_path
-from ..bruker_raw import read_bruker_raw
+from ..io.bruker_raw import read_bruker_raw
 from ..cif_document import load_cif_document
 from ..io import read_raw_scans, read_scan_file
 from ..localization import (
@@ -50,7 +51,7 @@ from ..models.project import (
     POLES,
     POLE_DATA,
     RSM_DATA,
-    RSM,
+    RSM, RIETVELD,
     SCAN,
     STRUCTURES,
     VIEWER,
@@ -63,6 +64,7 @@ from ..services.project_files import ProjectFileService, SUPPORTED_SUFFIXES
 from ..version import APP_VERSION
 from .pole_figures import PolesPage
 from .rsm_page import RSMPage
+from .rietveld_page import RietveldPage
 from .comparison import ComparisonDialog
 from .project_panel import ProjectPanel
 from .structures_page import StructuresPage
@@ -70,10 +72,11 @@ from .structure_preparation import LoadingStructureDialog, StructurePreparation
 from .viewer_page import ViewerPage
 from .reference_peaks import ReferencePeaksDialog
 from .debug_dialog import DebugDialog
+from .anomalous_scattering import AnomalousScatteringSetting
 from .debug_features import DebugFeatures
-from .plot_renderer import PlotRendererController
 from .theme import THEME_KEYS, application_theme
 from .session_actions import SessionActions
+from .saved_records import PreservedTab, SavedRecordsDialog, saved_records
 from .file_drop import SourceFileDrop
 from .import_messages import import_warning_messages, import_error_text
 
@@ -95,7 +98,7 @@ class _LogoInput(QObject):
 class MainWindow(SessionActions, QMainWindow):
     """Qt main window that owns the shared project and application pages."""
 
-    WORKSPACES = (VIEWER, STRUCTURES, POLES, RSM)
+    WORKSPACES = (VIEWER, STRUCTURES, POLES, RSM, RIETVELD)
     PROJECT_PANEL_WIDTH_KEY = "project_data/panel_width"
 
     def __init__(
@@ -105,7 +108,6 @@ class MainWindow(SessionActions, QMainWindow):
         store: ProjectStore | None = None,
         file_service: ProjectFileService | None = None,
         theme_controller=None,
-        plot_renderer_controller=None,
     ) -> None:
         super().__init__()
         self._window_refresh_generation = 0
@@ -120,16 +122,12 @@ class MainWindow(SessionActions, QMainWindow):
             self._surface_refresh_timers.append(timer)
         set_language(load_language())
         self.theme_controller = theme_controller or application_theme()
-        self.plot_renderer_controller = (
-            plot_renderer_controller
-            or PlotRendererController(
-                getattr(self.theme_controller, "settings", None),
-                self,
-            )
-        )
+        settings = getattr(self.theme_controller, "settings", None)
         self.project = store or ProjectStore()
         self._saved_workspace_results = {}
-        self.debug_features = DebugFeatures(self.plot_renderer_controller.settings, self)
+        self.debug_features = DebugFeatures(settings, self)
+        self.anomalous_setting = AnomalousScatteringSetting(
+            settings, self)
         self.structure_preparation = StructurePreparation(self.project, self)
         self.structure_loading_dialog = LoadingStructureDialog(self)
         self.structure_preparation.busy_changed.connect(
@@ -148,6 +146,7 @@ class MainWindow(SessionActions, QMainWindow):
         self._project_path = None
         self._external_file_requests = deque()
         self._external_import_busy = False
+        self._import_refresh = None
         self._closed = False
         self._external_import_timer = QTimer(self)
         self._external_import_timer.setSingleShot(True)
@@ -405,7 +404,10 @@ class MainWindow(SessionActions, QMainWindow):
         body.addWidget(self.project_rail)
 
         self.sections = QTabWidget()
-        self.pages = {uid: self._make_workspace_page(uid) for uid in self.project.instances}
+        self.pages = {
+            uid: self._make_workspace_page(uid, defer_phase_jobs=not install)
+            for uid in self.project.instances
+        }
         for uid, page in self.pages.items():
             index = self.sections.addTab(page, "")
             self.sections.tabBar().setTabData(index, uid)
@@ -415,6 +417,8 @@ class MainWindow(SessionActions, QMainWindow):
         self.sections.tabBar().tabMoved.connect(self._workspace_order_changed)
         self.sections.currentChanged.connect(self._workspace_changed)
         for workspace, page in self.pages.items():
+            if isinstance(page, PreservedTab):
+                continue
             page.radiation_selector.radiation_changed.connect(
                 lambda source=workspace: self._sync_radiation_pages(source))
         self.project_splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -448,7 +452,12 @@ class MainWindow(SessionActions, QMainWindow):
         phase_action.triggered.connect(self.project_panel.new_cell_phase)
         file_menu.addAction(phase_action)
         file_menu.addSeparator()
+        self.add_example_actions(file_menu)
+        file_menu.addSeparator()
         self.add_session_actions(file_menu)
+        if any(saved_records(self.project)):
+            file_menu.addAction(tr("session.saved_records"),
+                                lambda: SavedRecordsDialog(self.project, self).exec())
         file_menu.addSeparator()
         exit_action = QAction(tr("text.exit"), self)
         exit_action.triggered.connect(self.close)
@@ -514,7 +523,7 @@ class MainWindow(SessionActions, QMainWindow):
 
         section_menu = self.menuBar().addMenu(tr("text.section"))
         for kind, key in zip(self.WORKSPACES,
-            ("text.viewer", "text.structures", "text.pole_figures", "qt.rsm_maps")
+            ("text.viewer", "text.structures", "text.pole_figures", "qt.rsm_maps", "text.rietveld")
         ):
             action = QAction(tr(key), self)
             action.triggered.connect(
@@ -547,6 +556,8 @@ class MainWindow(SessionActions, QMainWindow):
         if index < 0:
             return
         uid = self.sections.tabBar().tabData(index)
+        if self.project.instance(uid).opaque is not None:
+            return
         menu = QMenu(self)
         menu.addAction(tr('workspace.duplicate'), lambda: self.create_workspace(uid, duplicate=True))
         menu.addAction(tr('workspace.new'), lambda: self.create_workspace(uid))
@@ -558,6 +569,17 @@ class MainWindow(SessionActions, QMainWindow):
         menu.setToolTipsVisible(True)
         menu.exec(self.sections.tabBar().mapToGlobal(position))
         menu.deleteLater()
+
+    def open_refinement(self, viewer, item, phases):
+        target = self._target_workspace(RIETVELD)
+        tab = self.project.instance(target)
+        if tab.assigned or tab.session_fields.get("results"):
+            target = self.create_workspace(target)
+            if target is None:
+                return
+        self.pages[target].receive(viewer, item, phases)
+        self._activate_workspace(target)
+        self.project_panel.refresh()
 
     def create_workspace(self, source, *, duplicate=False):
         if len(self.project.instances) >= 256:
@@ -677,20 +699,13 @@ class MainWindow(SessionActions, QMainWindow):
         for mode, action in self.theme_actions.items():
             action.setChecked(mode == self.theme_controller.mode)
 
-    def change_plot_renderer(self, mode: str) -> None:
-        try:
-            self.plot_renderer_controller.set_mode(mode)
-        except (OSError, RuntimeError, ValueError) as error:
-            QMessageBox.warning(self, tr("qt.debug"), str(error))
-
     def open_debug(self) -> None:
-        dialog = DebugDialog(self.plot_renderer_controller, self,
+        dialog = DebugDialog(self,
                              weighted_blended_oit_when_rotate=self.debug_features.weighted_blended_oit_when_rotate,
                              weighted_blended_oit=self.debug_features.weighted_blended_oit,
                              timings=self.debug_features.timings)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.debug_features.timings.enabled = dialog.timing_check.isChecked()
-            self.change_plot_renderer(dialog.selected_renderer())
             try:
                 self.debug_features.set_render_policy(**dialog.selected_render_policy())
             except OSError as error:
@@ -782,9 +797,13 @@ class MainWindow(SessionActions, QMainWindow):
         self.radiation_settings = instance.radiation
         self.project_panel.refresh()
         self.pages[uid].refresh_documents()
+        if getattr(self, 'session_actions', None):
+            self.session_actions['reset_tab'].setEnabled(instance.opaque is None)
 
-    def _make_workspace_page(self, workspace):
+    def _make_workspace_page(self, workspace, *, defer_phase_jobs=False):
         context = self.project.context(workspace)
+        if context.instance.opaque is not None:
+            return PreservedTab(context.instance.opaque)
         radiation = context.instance.radiation
         import_paths = lambda paths: self.import_paths(paths, workspace=workspace)
         factories = {
@@ -795,23 +814,26 @@ class MainWindow(SessionActions, QMainWindow):
                 on_open_reflection_table=self.open_reflection_table,
                 on_open_structure=self.open_structure,
                 on_open_poles=self.open_calculated_poles,
-                plot_renderer_controller=self.plot_renderer_controller,
+                on_import_paths=import_paths,
                 debug_features=self.debug_features,
+                defer_phase_jobs=defer_phase_jobs,
+                anomalous_setting=self.anomalous_setting,
             ),
             STRUCTURES: lambda: StructuresPage(
                 context,
                 radiation,
                 on_import_paths=import_paths,
-                plot_renderer_controller=self.plot_renderer_controller,
                 scene_preparer=self.structure_preparation,
+                anomalous_setting=self.anomalous_setting,
             ),
             POLES: lambda: PolesPage(
                 context,
                 radiation,
                 self.file_service,
-                plot_renderer_controller=self.plot_renderer_controller,
                 scene_preparer=self.structure_preparation,
+                anomalous_setting=self.anomalous_setting,
             ),
+            RIETVELD: lambda: RietveldPage(context, radiation),
             RSM: lambda: RSMPage(
                 context,
                 radiation,
@@ -876,23 +898,46 @@ class MainWindow(SessionActions, QMainWindow):
         kind = self.project.instance(workspace).kind
         loaded = []
         errors: list[str] = []
-        for value in paths:
-            try:
-                if Path(value).suffix.lower() not in SUPPORTED_SUFFIXES:
-                    raise ValueError(tr("qt.source_files_only"))
-                documents = self.file_service.load_path(self.project, value)
-                for document in documents:
-                    loaded.append(document)
-                    parent = self.project.documents.get(document.parent_uid)
-                    parent_grid = (document.kind == SCAN and parent is not None
-                        and self.project.is_assigned(parent.uid, workspace)
-                        and ((kind == POLES and parent.kind == POLE_DATA)
-                             or (kind == RSM and parent.kind == RSM_DATA)))
-                    if not parent_grid and self.project.can_assign(document.uid, workspace):
-                        self.project.assign(document.uid, workspace, True)
-            except Exception as exc:
-                errors.append(f"{Path(value).name}: {import_error_text(exc)}")
-        warnings = import_warning_messages(loaded)
+        instance = self.project.instance(workspace)
+        before = set(instance.assigned)
+        pd_warnings = []
+        with self._batch_import_refresh():
+            for value in paths:
+                try:
+                    if Path(value).suffix.lower() not in SUPPORTED_SUFFIXES:
+                        raise ValueError(tr("qt.source_files_only"))
+                    documents = self.file_service.load_path(self.project, value)
+                    for document in documents:
+                        loaded.append(document)
+                        parent = self.project.documents.get(document.parent_uid)
+                        parent_grid = (document.kind == SCAN and parent is not None
+                            and self.project.is_assigned(parent.uid, workspace)
+                            and ((kind == POLES and parent.kind == POLE_DATA)
+                                 or (kind == RSM and parent.kind == RSM_DATA)))
+                        if not parent_grid and self.project.can_assign(document.uid, workspace):
+                            self.project.assign(document.uid, workspace, True, additive=kind == RIETVELD)
+                except Exception as exc:
+                    errors.append(f"{Path(value).name}: {import_error_text(exc)}")
+            from ..services.pdcif import initialize_series, phase_selection, select_radiation
+            newly_assigned = instance.assigned - before
+            scans = [doc.payload for doc in loaded if doc.kind == SCAN and doc.uid in newly_assigned]
+            if kind == RIETVELD:
+                initialize_series(instance.state, self.project.documents, newly_assigned)
+                if len(scans) == 1 and not instance.state.patterns:
+                    phases = [self.project.documents[k] for k in instance.state.phase_uids]
+                    keep = {p.uid for p in phase_selection(scans[0], phases)}
+                    for phase in phases:
+                        if phase.uid in newly_assigned and phase.uid not in keep:
+                            self.project.assign(phase.uid, workspace, False)
+            if kind in (VIEWER, RIETVELD) and any("pdcif" in s.metadata for s in scans):
+                if select_radiation(scans, instance.radiation, empty=not before):
+                    pd_warnings.append(localised(
+                        "pdCIF wavelengths or weights differ or are ambiguous. Check the tab radiation.",
+                        "Longueurs d’onde ou poids pdCIF ambigus ou différents. Vérifiez le rayonnement.",
+                        "Длины волн или их веса в pdCIF различаются либо заданы неоднозначно. Проверьте излучение вкладки."))
+                elif not before:
+                    self.pages[workspace].radiation_selector.sync_from_settings()
+        warnings = pd_warnings + import_warning_messages(loaded)
         if errors or warnings:
             QMessageBox.warning(
                 self,
@@ -901,10 +946,29 @@ class MainWindow(SessionActions, QMainWindow):
             )
         return loaded
 
+    @contextmanager
+    def _batch_import_refresh(self):
+        # Let the store and its other listeners process each document. Launch
+        # reflection jobs only when the complete phase list is available.
+        if self._import_refresh is not None:
+            yield
+            return
+        pending = self._import_refresh = set()
+        try:
+            yield
+        finally:
+            self._import_refresh = None
+            for uid, page in list(self.pages.items()):
+                if uid in pending:
+                    page.refresh_documents()
+
     def _project_event(self, _event, _document, _workspace) -> None:
         for uid, page in self.pages.items():
             if _workspace is None or uid == _workspace:
-                page.refresh_documents()
+                if self._import_refresh is not None:
+                    self._import_refresh.add(uid)
+                else:
+                    page.refresh_documents()
 
     def _structure_preparation_failed(self, document, error) -> None:
         QMessageBox.warning(
@@ -944,7 +1008,6 @@ class MainWindow(SessionActions, QMainWindow):
             self,
             on_send_viewer=self.send_to_viewer,
             on_send_correction=self.send_to_correction,
-            plot_renderer_controller=self.plot_renderer_controller,
         )
         dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
         dialog.finished.connect(self._comparison_closed)
@@ -1094,6 +1157,8 @@ class MainWindow(SessionActions, QMainWindow):
             auxiliary.close()
         self.structure_preparation.close()
         for uid, page in self.pages.items():
+            if self.project.instance(uid).kind == RIETVELD:
+                page.shutdown()
             if self.project.instance(uid).kind == VIEWER:
                 page.close_indexing()
                 page.close_phase_calculations()

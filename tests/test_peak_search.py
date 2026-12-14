@@ -170,10 +170,9 @@ class ViewerPeakTableTests(unittest.TestCase):
         self.store.assign(self.document.uid, VIEWER, True)
         self.viewer = ViewerPage(self.store, RadiationSettings())
         self.viewer.select_uid(self.document.uid)
-        self.viewer.set_plot_renderer("pyqtgraph")
         # Background calculation shows a dialog only when steps are found;
         # tests that need it patch suggest_steps themselves.
-        no_steps = patch("xrd_workbench.ui_qt.viewer_page.suggest_steps", return_value=[])
+        no_steps = patch("xrd_workbench.ui_qt.viewer.background.suggest_steps", return_value=[])
         no_steps.start()
         self.addCleanup(no_steps.stop)
 
@@ -226,7 +225,7 @@ class ViewerPeakTableTests(unittest.TestCase):
         background = BackgroundAnchors(scan.axis_name, .25, x, saved)
         self.store.analysis.set_background(uid, background)
         self.viewer.activate_peak_search()
-        with patch("xrd_workbench.ui_qt.viewer_page.QMessageBox.warning") as warning:
+        with patch("xrd_workbench.ui_qt.viewer.peaks.QMessageBox.warning") as warning:
             self.viewer._fit_peak_bounds(28.6, 0, 29.8, 4000)
         self.assertFalse(warning.called, warning.call_args)
         self.assertIsNotNone(self.viewer._pending_peak_fit)
@@ -294,9 +293,6 @@ class ViewerPeakTableTests(unittest.TestCase):
         self.assertIsNone(self.viewer._peak_sum_curve(item, 0))
         check.click()
         self.assertIsNotNone(self.viewer._peak_sum_curve(item, 0))
-        self.viewer.set_plot_renderer("matplotlib")
-        self.assertTrue(any(line.get_color() == "#8e44ad"
-                            for line in self.viewer.scan_axis.lines))
 
     def test_confirmed_peak_tails_continue_across_saved_window_over_step_background(self):
         x = self.document.payload.x
@@ -471,7 +467,7 @@ class ViewerPeakTableTests(unittest.TestCase):
             item.scan.axis_name, .25, np.array([x[0], x[-1]]),
             np.array([baseline[0], baseline[-1]]),
         ))
-        with patch("xrd_workbench.ui_qt.viewer_page.QMessageBox.warning",
+        with patch("xrd_workbench.ui_qt.viewer.peaks.QMessageBox.warning",
                    side_effect=AssertionError("Search must not open a warning")):
             for low, high in ((31, 34), (28.5, 30)):
                 self.viewer.activate_peak_search()
@@ -692,7 +688,6 @@ class ViewerPeakTableTests(unittest.TestCase):
         self.app.processEvents()
         self.viewer = ViewerPage(self.store, RadiationSettings())
         self.viewer.select_uid(uid)
-        self.viewer.set_plot_renderer("pyqtgraph")
         self.viewer.open_peak_table()
         self.assertIs(self.viewer.analysis, self.store.analysis)
         self.assertIs(self.store.analysis.peak(peak.number), peak)
@@ -867,11 +862,11 @@ class ViewerPeakTableTests(unittest.TestCase):
         table = self.viewer._peak_table_dialog
         self.assertTrue(table.alpha2_button.isEnabled())
         self.assertTrue(table.beta_button.isEnabled())
-        with patch("xrd_workbench.ui_qt.viewer_page.CompanionReviewDialog.exec",
+        with patch("xrd_workbench.ui_qt.viewer.analysis.CompanionReviewDialog.exec",
                    return_value=1), patch(
-                   "xrd_workbench.ui_qt.viewer_page.CompanionReviewDialog.chosen_indices",
+                   "xrd_workbench.ui_qt.viewer.analysis.CompanionReviewDialog.chosen_indices",
                    lambda dialog: list(range(len(dialog.checks)))), patch(
-                   "xrd_workbench.ui_qt.viewer_page.fit_voigt_region",
+                   "xrd_workbench.ui_qt.viewer.peaks.fit_voigt_region",
                    side_effect=AssertionError("Companion search must not fit the scan")):
             self.viewer._find_companions(uid, "ka2")
             self.viewer._find_companions(uid, "kb")
@@ -930,7 +925,7 @@ class ViewerPeakTableTests(unittest.TestCase):
             dialog.table.item(1, 0).setCheckState(Qt.CheckState.Unchecked)  # reject 22.5
             return 1
 
-        with patch("xrd_workbench.ui_qt.viewer_page.suggest_steps", return_value=found), \
+        with patch("xrd_workbench.ui_qt.viewer.background.suggest_steps", return_value=found), \
                 patch.object(BackgroundStepsDialog, "exec", choose):
             self.viewer.calculate_background()
             self.viewer.wait_for_analysis()
@@ -944,7 +939,7 @@ class ViewerPeakTableTests(unittest.TestCase):
         from xrd_workbench.services.background_steps import StepCandidate
         from xrd_workbench.ui_qt.background_steps_dialog import BackgroundStepsDialog
         item = self.viewer.items[self.document.uid]
-        with patch("xrd_workbench.ui_qt.viewer_page.suggest_steps",
+        with patch("xrd_workbench.ui_qt.viewer.background.suggest_steps",
                    return_value=[StepCandidate(21.7, 3.0, .01, 12.0, "data")]), \
                 patch.object(BackgroundStepsDialog, "exec", lambda dialog: 0):
             self.viewer.calculate_background()
@@ -972,7 +967,7 @@ class ViewerPeakTableTests(unittest.TestCase):
             shown.extend(dialog.checked_positions())
             return 1
 
-        with patch("xrd_workbench.ui_qt.viewer_page.suggest_steps", wraps=suggest_steps), \
+        with patch("xrd_workbench.ui_qt.viewer.background.suggest_steps", wraps=suggest_steps), \
                 patch.object(BackgroundStepsDialog, "exec", confirm):
             self.viewer.calculate_background()
             self.assertTrue(self.viewer.wait_for_analysis())
@@ -1001,9 +996,9 @@ class ViewerPeakTableTests(unittest.TestCase):
         from xrd_workbench.services.analysis import AnalysisFitError
         uid = self.document.uid
         peak = self._insert_peak(uid, 21.0, 3)
-        with patch("xrd_workbench.ui_qt.viewer_page.run_fit",
+        with patch("xrd_workbench.ui_qt.viewer.workers.run_fit",
                    side_effect=AnalysisFitError("fit_limit", "limit")), \
-                patch("xrd_workbench.ui_qt.viewer_page.QMessageBox.warning") as warning:
+                patch("xrd_workbench.ui_qt.viewer.analysis.QMessageBox.warning") as warning:
             self.viewer._do_peak_fit(uid)
             self.viewer.wait_for_analysis()
         warning.assert_called_once()
@@ -1031,7 +1026,7 @@ class ViewerPeakTableTests(unittest.TestCase):
             progress(FitProgress(73, profile_changes=1))
             return run_fit(job, cancelled=cancelled)
 
-        with patch("xrd_workbench.ui_qt.viewer_page.run_fit", side_effect=trial), \
+        with patch("xrd_workbench.ui_qt.viewer.workers.run_fit", side_effect=trial), \
                 patch.object(bar, "set_progress", side_effect=capture):
             self.viewer._do_peak_fit(uid)
             self.assertTrue(self.viewer.wait_for_analysis())
@@ -1052,7 +1047,7 @@ class ViewerPeakTableTests(unittest.TestCase):
             release.wait(10)
             return real_run(job, cancelled=cancelled, progress=progress)
 
-        with patch("xrd_workbench.ui_qt.viewer_page.run_fit", side_effect=slow):
+        with patch("xrd_workbench.ui_qt.viewer.workers.run_fit", side_effect=slow):
             self.viewer._do_peak_fit(uid)
             # The GUI thread returns at once; editing this measurement is locked.
             self.assertTrue(self.viewer.analysis_running(uid))
@@ -1095,7 +1090,7 @@ class ViewerPeakTableTests(unittest.TestCase):
             release.wait(10)
             return real_run(job, cancelled=cancelled, progress=progress)
 
-        with patch("xrd_workbench.ui_qt.viewer_page.run_fit", side_effect=slow):
+        with patch("xrd_workbench.ui_qt.viewer.workers.run_fit", side_effect=slow):
             self.viewer._do_peak_fit(uid)
             # A change that bypasses the locked controls must not be overwritten.
             self.store.analysis.update_peak(3, source_center=21.01)

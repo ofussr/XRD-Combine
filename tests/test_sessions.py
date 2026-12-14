@@ -9,7 +9,7 @@ import pytest
 
 from pole_fixtures import CIF_TEXT
 from test_bruker_raw_geometry import make_v3_range, write_v3
-from xrd_workbench.bruker_raw import read_bruker_raw
+from xrd_workbench.io.bruker_raw import read_bruker_raw
 from xrd_workbench.cell_phase import create_cell_phase_document
 from xrd_workbench.cif_document import load_cif_document
 from xrd_workbench.io import read_raw_scans, read_scan_file
@@ -40,19 +40,19 @@ def test_import_snapshot_rejects_changed_source_before_project_events(tmp_path, 
     path = tmp_path/f'changing.{suffix}'
     store, service = ProjectStore(), files()
     if suffix == 'xy':
-        path.write_text('20 100\n21 200\n')
+        path.write_text('20 100\n21 200\n', encoding="utf-8")
         original = service._read_scan_file
         def reader(snapshot):
             result = original(snapshot)
-            path.write_text('20 1000\n21 2000\n')
+            path.write_text('20 1000\n21 2000\n', encoding="utf-8")
             return result
         service._read_scan_file = reader
     elif suffix == 'cif':
-        path.write_text(CIF_TEXT)
+        path.write_text(CIF_TEXT, encoding="utf-8")
         original = service._load_cif_document
         def reader(snapshot):
             result = original(snapshot)
-            path.write_text(CIF_TEXT.replace('5.431', '8.123'))
+            path.write_text(CIF_TEXT.replace('5.431', '8.123'), encoding="utf-8")
             return result
         service._load_cif_document = reader
     else:
@@ -104,12 +104,12 @@ def test_oversized_session_numbers_produce_format_errors(project, tmp_path):
     for value in (10**400, -(10**400)):
         data = snapshot(store, RadiationSettings(), target)
         data['tabs'][0]['state']['fields']['plot']['fields']['vertical_offset'] = value
-        target.write_text(json.dumps(data))
+        target.write_text(json.dumps(data), encoding="utf-8")
         with pytest.raises(SessionFormatError):
             load_session(target, service)
         with pytest.raises(SessionFormatError):
             decode({'array': [value, 1]})
-    target.write_text('{"number": ' + '1'*5000 + '}')
+    target.write_text('{"number": ' + '1'*5000 + '}', encoding="utf-8")
     with pytest.raises(SessionFormatError):
         read_manifest(target)
 
@@ -205,7 +205,7 @@ def test_session_file_rejects_invalid_background_before_restoring_analysis(proje
         # Background records are (document UID, BackgroundAnchors) pairs.
         background = modified['tabs'][0]['analysis']['backgrounds'][0]['tuple'][1]
         background['fields'].update({key: encode(value) for key, value in fields.items()})
-        target.write_text(json.dumps(modified))
+        target.write_text(json.dumps(modified), encoding="utf-8")
         with pytest.raises(SessionFormatError):
             load_session(target, service)
 
@@ -216,7 +216,7 @@ def project(tmp_path):
     path.mkdir()
     xy, cif = path/'scan.xy', path/'silicon.cif'
     np.savetxt(xy, np.c_[np.linspace(20, 60, 101), np.linspace(10, 40, 101)])
-    cif.write_text(CIF_TEXT)
+    cif.write_text(CIF_TEXT, encoding="utf-8")
     store, service = ProjectStore(), files()
     scan = service.load_path(store, xy)[0]
     assign_text_axis(scan.payload, '2Theta', assumed=False)
@@ -272,7 +272,7 @@ def test_project_round_trip_replays_data_and_analysis_without_sources(project, t
     store, service, scan, phase, cell, derived = project
     target = tmp_path/'work.xrdproject'
     write_session(target, store, RadiationSettings(), application={'workspace': POLES})
-    text = target.read_text()
+    text = target.read_text(encoding="utf-8")
     assert 'Si1 Si' not in text and 'raw_range_data' not in text and '_base_y' not in text
     restored = load_session(target, service).store
     assert restored.assignments == store.assignments
@@ -376,7 +376,7 @@ def test_multi_axis_correction_replays_per_axis(tmp_path, format):
         write_v3(raw, [make_v3_range(axis_code=3, theta=20, two_theta=40), make_v3_range(axis_code=3, theta=20, two_theta=41)])
     else:
         from test_core import ROCKING_XRDML
-        raw.write_text(ROCKING_XRDML)
+        raw.write_text(ROCKING_XRDML, encoding="utf-8")
     store, service = ProjectStore(), files()
     docs = service.load_path(store, raw)
     scan = next(doc for doc in docs if doc.kind == 'scan')
@@ -439,15 +439,15 @@ def test_bad_manifest_never_replaces_existing_save(project, tmp_path, fault):
         data['application'] = {'language': 'unknown'}
     else:
         data['documents'][0]['recipe']['steps'] = [{'axis_name': 'X', 'y_factor': -1}]
-    path.write_text(json.dumps(data))
+    path.write_text(json.dumps(data), encoding="utf-8")
     with pytest.raises(SessionFormatError):
         load_session(path, service)
     assert len(store.analysis.peaks) == 2
-    path.write_text('previous save')
+    path.write_text('previous save', encoding="utf-8")
     store.viewer.items[scan.uid].x_scale = -1
     with pytest.raises(SessionFormatError):
         write_session(path, store, RadiationSettings())
-    assert path.read_text() == 'previous save'
+    assert path.read_text(encoding="utf-8") == 'previous save'
     assert not list(tmp_path.glob('*.tmp'))
 
 
@@ -458,14 +458,14 @@ def test_unbounded_angular_pole_range_and_unreadable_source(project, tmp_path):
     store.poles.calculated.d_range = (1.54056, float('inf'))
     path = tmp_path/'angular.xrdproject'
     write_session(path, store, RadiationSettings())
-    assert 'Infinity' not in path.read_text()
+    assert 'Infinity' not in path.read_text(encoding="utf-8")
     restored = load_session(path, service)
     assert restored.store.poles.calculated.d_range[1] == float('inf')
     store.poles.calculated.d_range = (1.54056, 1.54056)
     store.poles.calculated.two_theta_range = (60., 60.)
     write_session(path, store, RadiationSettings())
     assert load_session(path, service).store.poles.calculated.d_range == (1.54056, 1.54056)
-    scan.source.write_text('unreadable scan')
+    scan.source.write_text('unreadable scan', encoding="utf-8")
     reasons = []
     def skip_unreadable(issue):
         reasons.append(issue.reason)
@@ -473,3 +473,249 @@ def test_unbounded_angular_pole_range_and_unreadable_source(project, tmp_path):
     loaded = load_session(path, service, resolver=skip_unreadable)
     assert reasons == ['changed', 'unreadable']
     assert scan.uid not in loaded.store.documents and derived.uid not in loaded.store.documents
+
+
+def test_line_settings_and_linked_companions_round_trip(project, tmp_path):
+    from xrd_workbench.models.analysis import LineSettings
+    store, service, _scan, _phase, _cell, derived = project
+    first, companion = store.analysis.peaks_for(derived.uid)
+    store.analysis.update_peak(companion.number, linked=True)
+    store.analysis.set_line_settings(derived.uid, '2Theta',
+                                     LineSettings(alpha2=True, alpha2_ratio=.47, beta=True))
+    target = tmp_path/'lines.xrdproject'
+    write_session(target, store, RadiationSettings())
+    restored = load_session(target, service).store
+    assert restored.analysis.line_settings_for(derived.uid, '2Theta') == LineSettings(True, .47, True)
+    assert restored.analysis.peak(companion.number).linked
+    assert not restored.analysis.peak(first.number).linked
+
+
+def test_schema_4_project_opens_with_line_settings_off(project, tmp_path):
+    from xrd_workbench.models.analysis import LineSettings
+    store, service, _scan, _phase, _cell, derived = project
+    target = tmp_path/'old.xrdproject'
+    write_session(target, store, RadiationSettings())
+    data = json.loads(target.read_text(encoding="utf-8"))
+    for tab in data['tabs']:
+        tab['analysis'].pop('line_settings', None)
+        for peak in tab['analysis']['peaks']:
+            peak['fields'].pop('linked', None)
+    for entry in data['tabs'] + data['documents']:
+        entry.pop('version', None)
+        entry.pop('source_format', None)
+    data['schema_version'] = 4
+    data['tabs'] = [t for t in data['tabs'] if t['kind'] != 'rietveld']
+    target.write_text(json.dumps(data), encoding="utf-8")
+    restored = load_session(target, service).store
+    assert restored.analysis.line_settings_for(derived.uid, '2Theta') == LineSettings()
+    assert not any(peak.linked for peak in restored.analysis.peaks)
+
+
+def test_assigned_d_axis_is_saved_with_its_wavelength(tmp_path):
+    from xrd_workbench.services.scan_axes import assign_measurement_axis
+    path = tmp_path / 'd.xy'
+    d = np.linspace(4.0, 1.2, 141)
+    np.savetxt(path, np.c_[d, np.linspace(10, 40, 141)])
+    store, service = ProjectStore(), files()
+    doc = service.load_path(store, path)[0]
+    store.assign(doc.uid, VIEWER)
+    assign_measurement_axis(store.analysis, doc.uid, doc.payload, 'd', wavelength=1.54056)
+    target = tmp_path / 'd.xrdproject'
+    write_session(target, store, RadiationSettings())
+    scan = load_session(target, service).store.documents[doc.uid].payload
+    assert scan.axis_name == '2Theta' and set(scan.available_axes) == {'d', '2Theta'}
+    np.testing.assert_allclose(np.sort(scan.metadata['axes']['d']), np.sort(d))
+
+
+def test_smoothing_and_smoothed_fits_round_trip(project, tmp_path):
+    from xrd_workbench.models.analysis import SmoothingSettings
+    store, service, _scan, _phase, _cell, derived = project
+    first, _companion = store.analysis.peaks_for(derived.uid)
+    store.analysis.update_peak(first.number, smoothed=True)
+    settings = SmoothingSettings("fourier", band=(0.0, 0.4), cuts=((0.55, 0.6),), fit=True)
+    store.analysis.set_smoothing(derived.uid, '2Theta', settings)
+    target = tmp_path/'smooth.xrdproject'
+    write_session(target, store, RadiationSettings())
+    assert json.loads(target.read_text(encoding="utf-8"))['schema_version'] == 8
+    restored = load_session(target, service).store
+    assert restored.analysis.smoothing_for(derived.uid, '2Theta') == settings
+    assert restored.analysis.peak(first.number).smoothed
+
+
+def test_schema_5_project_opens_without_smoothing(project, tmp_path):
+    store, service, _scan, _phase, _cell, derived = project
+    target = tmp_path/'five.xrdproject'
+    write_session(target, store, RadiationSettings())
+    data = json.loads(target.read_text(encoding="utf-8"))
+    for entry in data['tabs'] + data['documents']:
+        entry.pop('version', None)
+        entry.pop('source_format', None)
+    data['schema_version'] = 5
+    data['tabs'] = [t for t in data['tabs'] if t['kind'] != 'rietveld']
+    for tab in data['tabs']:
+        tab['analysis'].pop('smoothing', None)
+        for peak in tab['analysis']['peaks']:
+            peak['fields'].pop('smoothed', None)
+    target.write_text(json.dumps(data), encoding="utf-8")
+    restored = load_session(target, service).store
+    assert restored.analysis.smoothing_for(derived.uid, '2Theta') is None
+
+
+def _drop_field(node, name):
+    if isinstance(node, dict):
+        if isinstance(node.get('fields'), dict):
+            node['fields'].pop(name, None)
+        for item in node.values():
+            _drop_field(item, name)
+    elif isinstance(node, list):
+        for item in node:
+            _drop_field(item, name)
+
+
+def _set_field(node, name, value):
+    if isinstance(node, dict):
+        if isinstance(node.get('fields'), dict) and name in node['fields']:
+            node['fields'][name] = value
+        for item in node.values():
+            _set_field(item, name, value)
+    elif isinstance(node, list):
+        for item in node:
+            _set_field(item, name, value)
+
+
+def test_below_range_colour_choice_is_saved_and_old_projects_keep_background(tmp_path):
+    raw = tmp_path/'missing.raw'
+    for index in range(3):
+        np.savetxt(tmp_path/f'missing_exported_{index}.xy', [[0, 1], [90, 3], [180, 2], [360, 1]])
+    store, service = ProjectStore(), files()
+    doc = store.add_pole_document(raw, load_experimental_pole(raw))
+    store.assign(doc.uid, POLES)
+    assert store.poles.experimental.below_range == 'background'
+    store.poles.experimental.below_range = 'scale'
+    target = tmp_path/'pole.xrdproject'
+    write_session(target, store, RadiationSettings())
+    data = json.loads(target.read_text(encoding="utf-8"))
+    assert data['schema_version'] == 8
+    assert load_session(target, service).store.poles.experimental.below_range == 'scale'
+
+    older = copy.deepcopy(data)
+    for entry in older['tabs'] + older['documents']:
+        entry.pop('version', None)
+        entry.pop('source_format', None)
+    older['schema_version'] = 6
+    older['tabs'] = [t for t in older['tabs'] if t['kind'] != 'rietveld']
+    _drop_field(older, 'below_range')
+    target.write_text(json.dumps(older), encoding="utf-8")
+    assert load_session(target, service).store.poles.experimental.below_range == 'background'
+
+    _set_field(data, 'below_range', 'grey')
+    target.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(SessionFormatError):
+        load_session(target, service)
+
+
+def test_preserve_optional_records_and_references(project, tmp_path):
+    store, service, scan, phase, cell, derived = project
+    path = tmp_path / 'future.xrdproject'
+    data = snapshot(store, RadiationSettings(), path)
+    doc = {'uid': 'vendor', 'kind': 'vendor.multi', 'version': 4, 'name': 'Vendor',
+           'source_format': 'vendor-v5', 'data': {'bytes': 'YWJjZA=='}}
+    data['documents'].insert(1, doc)
+    tab = {'id': 'compare', 'kind': 'two_phases', 'version': 1,
+           'references': [{'role': 'first', 'uid': phase.uid}, {'role': 'second', 'uid': cell.uid}],
+           'data': {'model': 'not a typed model', 'fields': {}}}
+    data['tabs'].insert(2, tab)
+    data['active_tab'] = tab['id']
+    data['extensions'] = {'future': {'version': 31, 'data': [None, False, {'tuple': 'literal'}]}}
+    data['tabs'][0]['extensions'] = {'viewer.display': {'version': 1, 'data': {'unknown': [1, 3]}}}
+    data['results'] = [{'id': 'fit', 'version': 3, 'kind': 'rietveld', 'data': {'values': [0, -0.5]},
+                        'references': [{'uid': 'vendor', 'role': 'input'}, {'uid': scan.uid, 'role': 'x'}]}]
+    path.write_text(json.dumps(data), encoding='utf-8')
+    restored = load_session(path, service).store
+    with pytest.raises(ValueError, match='referenced'):
+        restored.remove(phase.uid)
+    restored.viewer.items[scan.uid].visible = False
+    write_session(path, restored, RadiationSettings())
+    new = read_manifest(path)
+    assert new['extensions'] == data['extensions'] and new['results'] == data['results']
+    assert new['tabs'][0]['extensions'] == data['tabs'][0]['extensions']
+    assert new['documents'][1] == doc and new['tabs'][2] == tab
+    assert new['active_tab'] == 'compare'
+    assert not load_session(path, service).store.viewer.items[scan.uid].visible
+    tab_path = tmp_path / 'pair.xrdtab'
+    write_session(tab_path, restored, RadiationSettings(), scope='compare')
+    saved = read_manifest(tab_path)
+    assert saved['tabs'] == [tab] and {v['uid'] for v in saved['documents']} == {phase.uid, cell.uid}
+    merged = merge_tab(ProjectStore(), load_session(tab_path, service))
+    assert merged.store.instance('compare').opaque == tab
+
+
+def test_future_tab_fields_survive_merge_and_reexport(project, tmp_path):
+    store, service, scan, phase, cell, derived = project
+    path = tmp_path / 'test.xrdtab'
+    data = snapshot(store, RadiationSettings(), path, scope=VIEWER)
+    data['extensions'] = {'file.info': {'version': 1, 'data': True}}
+    data['tabs'][0]['extensions'] = {'note': {'version': 5, 'data': {phase.uid: scan.uid}}}
+    data['tabs'][0]['results'] = [{'id': 'r1', 'kind': 'trial', 'version': 1, 'data': [3],
+                                   'references': [{'uid': phase.uid, 'role': 'phase'}]}]
+    path.write_text(json.dumps(data), encoding='utf-8')
+    store.session.fields = {'extensions': {'project': {'version': 2, 'data': 'Keep'}}}
+    merged = merge_tab(store, load_session(path, service))
+    whole = tmp_path / 'full.xrdproject'
+    write_session(whole, merged.store, RadiationSettings())
+    assert read_manifest(whole)['extensions'] == store.session.fields['extensions']
+    restored = load_session(whole, service).store
+    write_session(path, restored, RadiationSettings(), scope=VIEWER)
+    saved = read_manifest(path)
+    assert saved['extensions'] == data['extensions']
+    assert saved['tabs'][0]['extensions'] == data['tabs'][0]['extensions']
+    assert saved['tabs'][0]['results'] == data['tabs'][0]['results']
+
+
+@pytest.mark.parametrize('bad', ['required', 'tab', 'source', 'invalid', 'broken', 'duplicate', 'numbers'])
+def test_invalid_or_required_data_rejected_before_loading(project, tmp_path, bad):
+    store, service, *_ = project
+    target = tmp_path / 'invalid.xrdproject'
+    data = snapshot(store, RadiationSettings(), target)
+    if bad == 'required':
+        data['required_features'] = ['analysis.future.v4']
+    elif bad == 'tab':
+        data['tabs'][1]['required_features'] = ['preview.v99']
+    elif bad == 'source':
+        data['documents'][0]['version'] = 999
+    elif bad == 'invalid':
+        data['extensions'] = {'bad': {'version': True, 'data': []}}
+    elif bad == 'broken':
+        data['results'] = [{'id': 'r', 'kind': 'xyz', 'version': 1, 'data': {},
+                            'references': [{'uid': 'missing', 'role': 'sample'}]}]
+    elif bad == 'duplicate':
+        data['tabs'].append(data['tabs'][0])
+    else:
+        data['extensions'] = {'huge': {'version': 1, 'data': 'overflow'}}
+    target.write_text(json.dumps(data).replace('"overflow"', '1e1000'), encoding='utf-8')
+    before = target.read_bytes()
+    with pytest.raises(SessionFormatError):
+        load_session(target, service)
+    assert target.read_bytes() == before
+
+
+def test_real_schema_seven_with_old_plot_settings(project, tmp_path):
+    store, service, *_ = project
+    path = tmp_path / 'old.xrdproject'
+    data = snapshot(store, RadiationSettings(), path, application={'renderer': 'matplotlib'})
+    data['schema_version'] = 7
+    data['tabs'] = [t for t in data['tabs'] if t['kind'] != 'rietveld']
+    data['application']['renderer'] = 'matplotlib'
+    for doc in data['documents']:
+        doc.pop('version')
+        doc.pop('source_format', None)
+    for tab in data['tabs']:
+        tab.pop('version')
+    fields = next(t for t in data['tabs'] if t['kind'] == POLES)['state']['fields']['calculated']['fields']
+    fields['matplotlib_view'] = encode(((-1., 1.), (-2., 2.)))
+    fields['pyqtgraph_view'] = None
+    path.write_text(json.dumps(data), encoding='utf-8')
+    old = load_session(path, service)
+    assert old.store.poles.calculated.pyqtgraph_view == ((-1., 1.), (-2., 2.))
+    write_session(path, old.store, old.radiation)
+    assert 'matplotlib' not in path.read_text(encoding='utf-8')

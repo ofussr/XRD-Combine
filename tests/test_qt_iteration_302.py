@@ -201,10 +201,8 @@ def test_resizable_dataset_columns_survive_session(window,tmp_path):
     assert tuple(window.pages[VIEWER].documents.columnWidth(i) for i in range(4))==widths
 
 
-@pytest.mark.parametrize('renderer',['matplotlib','pyqtgraph'])
-def test_measured_poles_draw_acquired_points_in_both_renderers(window,tmp_path,renderer):
+def test_measured_poles_draw_acquired_points(window,tmp_path):
     ready(window)
-    window.plot_renderer_controller.set_mode(renderer,persist=False)
     path=tmp_path/'angular.xrdml';write_xrdml(path)
     document=window.file_service.load_path(window.project,path)[0]
     window.project.assign(document.uid,POLES)
@@ -335,14 +333,12 @@ def test_rsm_hkl_controls_fit_the_narrow_sidebar(window):
             assert field.width()>=30
 
 
-@pytest.mark.parametrize('renderer',['matplotlib','pyqtgraph'])
 @pytest.mark.parametrize('source_kind',['grid','trace'])
-def test_experimental_poles_keep_full_hemisphere_and_unmeasured_area_empty(window,renderer,source_kind):
+def test_experimental_poles_keep_full_hemisphere_and_unmeasured_area_empty(window,source_kind):
     from pole_fixtures import raw_fixture
     from test_angular_intake import scan
     from xrd_workbench.services.experimental_pole import load_experimental_pole,load_scan_poles
     ready(window)
-    window.plot_renderer_controller.set_mode(renderer,persist=False)
     page=window.pages[POLES].experimental
     if source_kind=='grid':
         measurement=load_experimental_pole('partial.raw',raw_fixture())
@@ -352,20 +348,16 @@ def test_experimental_poles_keep_full_hemisphere_and_unmeasured_area_empty(windo
         before=[source.y.copy()]
         measurement=load_scan_poles([source])
     page.load_measurement(measurement)
-    if renderer=='matplotlib':
-        assert page.plot_axis.get_ylim()==pytest.approx((0,90))
-    else:
-        assert page.pyqtgraph_plot.radius_max==90
-        for lower,upper in page.pyqtgraph_plot.view_box.viewRange():
-            assert lower<=-90 and upper>=90
+    assert page.pyqtgraph_plot.radius_max==90
+    for lower,upper in page.pyqtgraph_plot.view_box.viewRange():
+        assert lower<=-90 and upper>=90
     after=([values for _,values in measurement.scans] if source_kind=='grid' else
            [trace.intensity for trace in measurement.trajectories])
     for old,new in zip(before,after):np.testing.assert_array_equal(old,new)
     page._inspect_plot_position(0.,85.)
     assert 'no measured point' in page.cursor_text.get().lower()
     page.reset_zoom()
-    if renderer=='matplotlib':assert page.plot_axis.get_ylim()==pytest.approx((0,90))
-    else:assert page.pyqtgraph_plot.radius_max==90
+    assert page.pyqtgraph_plot.radius_max==90
 
 
 @pytest.mark.parametrize('extension',['raw','xrdml'])
@@ -435,7 +427,7 @@ def test_direct_pole_open_retains_numbered_xy_fallback(window,tmp_path,monkeypat
     monkeypatch.setattr(QMessageBox,'critical',lambda *args:window.test_errors.append(args[1:]))
     source=tmp_path/'legacy.raw';source.write_bytes(b'bad raw')
     for index in range(2):
-        source.with_name(f'legacy_exported_{index}.xy').write_text('0 1\n90 2\n180 3\n')
+        source.with_name(f'legacy_exported_{index}.xy').write_text('0 1\n90 2\n180 3\n', encoding="utf-8")
     monkeypatch.setattr(QFileDialog,'getOpenFileName',lambda *args,**kwargs:(str(source),''))
     page=window.pages[POLES].experimental
     page.open_measurements_button.click()

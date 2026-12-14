@@ -1,16 +1,19 @@
-"""Run the real pole controllers with Agg, without claiming to test Qt widgets.
+"""Run the real pole controllers with simple control widgets.
 
-Only the Qt imports and widget builders are substituted. All controller,
-calculation, projection, event and Matplotlib drawing methods come from the
-shipped source. Native widget integration is tested separately when Qt exists.
+Only the Qt imports and the control-panel builders are substituted. All
+controller, calculation, projection and drawing methods come from the shipped
+source, and each page draws on its real PyQtGraph plot. Native control-panel
+integration is tested separately.
 """
 import ast
 from pathlib import Path
 from types import SimpleNamespace
 
-from matplotlib.figure import Figure
-from matplotlib.backends.backend_agg import FigureCanvasAgg
+import qt_test_support  # noqa: F401  (offscreen platform and fonts)
+from PySide6.QtWidgets import QApplication
 from xrd_workbench.localization import tr
+
+APPLICATION = QApplication.instance() or QApplication([])
 
 ROOT = Path(__file__).resolve().parents[1] / 'xrd_workbench' / 'ui_qt'
 
@@ -24,6 +27,8 @@ class Widget:
         self.visible = True
         self.index = -1
 
+    def isChecked(self): return getattr(self, "checked", False)
+    def setChecked(self, value): self.checked = value
     def setText(self, text): self.text = text
     def setPlainText(self, text): self.text = text
     def setEnabled(self, value): self.enabled = value
@@ -92,13 +97,13 @@ def load_controller(filename):
     namespace = {'__package__': 'xrd_workbench.ui_qt', '__name__': 'pole_harness_' + filename,
                  'QWidget': Widget, 'PoleUi': Ui, 'FrameScheduler': Timer, 'QTimer': Timer,
                  'configure': configure, 'show_error': fail_dialog, 'show_info': lambda *a, **kw: None}
-    value_tree = ast.parse((ROOT / 'pole_widgets.py').read_text())
+    value_tree = ast.parse((ROOT / 'pole_widgets.py').read_text(encoding="utf-8"))
     value = next(node for node in value_tree.body if isinstance(node, ast.ClassDef) and node.name == 'Value')
     exec(compile(ast.Module(body=[value], type_ignores=[]), 'pole_widgets.py', 'exec'), {'tr': tr}, namespace)
-    tree = ast.parse((ROOT / filename).read_text())
+    tree = ast.parse((ROOT / filename).read_text(encoding="utf-8"))
     tree.body = [node for node in tree.body if not (
         isinstance(node, ast.ImportFrom) and (node.module.startswith('PySide6') or
-        node.module in ('hkl_editor', 'pole_widgets', 'pole_structure', 'plot_toolbar', 'radiation', 'experimental_pole', 'calculated_pole', 'matplotlib.backends.backend_qtagg')))]
+        node.module in ('hkl_editor', 'pole_widgets', 'pole_structure', 'radiation', 'experimental_pole', 'calculated_pole')))]
     exec(compile(tree, str(ROOT / filename), 'exec'), namespace)
     return namespace
 
@@ -111,20 +116,23 @@ def _calculated_layout(self):
                  'overlay_settings', 'center_prompt', 'range_button', 'center_combo', 'info_text',
                  'find_phase_combo', 'find_hkl_button', 'range_d_controls', 'range_angle_controls'):
         setattr(self, name, Widget())
-    self.figure = Figure(figsize=(7.2, 7.2), dpi=100)
-    self.canvas = FigureCanvasAgg(self.figure)
-    self.ax = self.figure.add_subplot(111)
+    self._phase_sources = [None, None]
+    self._automatic_view = [False, False]
+    self.rotation_axis = None
+    self.zone_poles = []
+    for name in ('axis_check', 'zone_check', 'axis_button', 'zone_button', 'view_label', 'tool_label'):
+        setattr(self, name, Widget())
     self.structure_viewer = StructureView()
-    self.toolbar = SimpleNamespace(mode='')
+    self._build_plot()
 
 
 def _experimental_layout(self):
-    for name in ('angle_section', 'fill_colour_button', 'save_button', 'reset_zoom_button', 'lower_entry', 'upper_entry'):
+    for name in ('angle_section', 'fill_colour_button', 'save_button', 'reset_zoom_button', 'lower_entry', 'upper_entry', 'below_label'):
         setattr(self, name, Widget())
     self.scale_buttons = [Widget() for _ in range(3)]
+    self.below_buttons = [Widget() for _ in range(2)]
     self.angle_entries = {key: Widget() for key in ('first', 'step', 'last')}
-    self.figure = Figure(figsize=(8, 7), dpi=100, constrained_layout=True)
-    self.canvas = FigureCanvasAgg(self.figure)
+    self._build_plot()
 
 
 _calculated = load_controller('calculated_pole.py')

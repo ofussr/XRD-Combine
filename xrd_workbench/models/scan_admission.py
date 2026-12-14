@@ -4,7 +4,28 @@ from .phase_scan import angular_axis, measurement_geometry
 from .data_errors import XRDDataError
 
 
+def refinement_error(scan):
+    data = getattr(scan, "metadata", {}).get("pdcif")
+    if not data:
+        return None
+    if data["calculated_only"]:
+        return XRDDataError("pdcif_calculated")
+    probe = str(data.get("probe") or "").lower()
+    if data.get("variable_wavelength") or probe not in ("", ".", "?", "x-ray", "xray", "x-rays"):
+        return XRDDataError("pdcif_probe")
+    sigma = data["sigma"]
+    if sigma is not None and not np.any(sigma > 0):
+        return XRDDataError("pdcif_empty")
+    return None
+
+
 def scan_assignment_error(scan, workspace):
+    if workspace == 'rietveld':
+        from .viewer import is_two_theta
+        error = refinement_error(scan)
+        if error:
+            return error
+        return None if is_two_theta(scan.axis_name) else XRDDataError('unsupported_axis', axis=scan.axis_name)
     if workspace not in {'poles', 'rsm'}:
         return None
     axis = angular_axis(scan.axis_name)

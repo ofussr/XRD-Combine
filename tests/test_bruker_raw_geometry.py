@@ -8,15 +8,14 @@ from pathlib import Path
 
 import numpy as np
 
-from xrd_workbench.bruker_raw import (
+from xrd_workbench.io.bruker_raw import (
     BrukerRawFile,
     MAGIC_V3,
     RawRange,
     _infer_v4_scan_path,
-    export_csv,
-    raw_metadata_report,
     read_bruker_raw,
 )
+from xrd_workbench.io.bruker_raw_export import export_csv, raw_metadata_report
 from xrd_workbench.io.bruker import read_raw_scans
 
 

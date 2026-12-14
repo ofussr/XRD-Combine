@@ -7,7 +7,7 @@ from typing import Any, Callable, Type
 
 import numpy as np
 
-from ..bruker_raw import read_bruker_raw
+from .bruker_raw import read_bruker_raw
 from ..models.data_errors import XRDDataError
 from ..models.scan import Scan1D
 
@@ -26,7 +26,9 @@ def read_raw_scans(
         try:
             raw = (raw_reader or read_bruker_raw)(source)
         except (OSError, ValueError) as exc:
-            raise XRDDataError("raw_unreadable", source_name=source.name) from exc
+            raise XRDDataError(
+                "raw_unreadable", source_name=source.name, detail=exc
+            ) from exc
     ranges = [item for item in raw.ranges if item.point_count >= 2]
     if not ranges:
         raise XRDDataError("raw_no_ranges")

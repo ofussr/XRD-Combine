@@ -1,16 +1,11 @@
 """Fresh workspace settings retaining assigned sources and accepted analysis."""
-from ..models.project import VIEWER, STRUCTURES, POLES, RSM
-from ..models.viewer import ViewerState
-from ..models.structures_state import StructuresState
-from ..models.pole_state import PolesState
-from ..models.rsm_state import RSMState
+from ..models.project import POLES, workspace_state
 from ..models.pole_figure import CalculatedPoleLayer
 
 
 def default_workspace(store, workspace):
     old = store._workspace_state(workspace)
-    state = {VIEWER: ViewerState, STRUCTURES: StructuresState,
-             POLES: PolesState, RSM: RSMState}[workspace]()
+    state = workspace_state(workspace)
     for document in store.assigned_documents(workspace):
         state.sync_document(document)
     if workspace == POLES:

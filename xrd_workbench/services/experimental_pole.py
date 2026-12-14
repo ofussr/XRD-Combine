@@ -6,7 +6,8 @@ import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 import numpy as np
-from ..bruker_raw import read_bruker_raw
+from ..io.bruker_raw import read_bruker_raw
+from ..models.data_errors import XRDDataError
 
 
 POLE_TILT_LIMIT = 90.0
@@ -95,7 +96,7 @@ def load_xy_series(paths: list[Path]) -> list[tuple[np.ndarray, np.ndarray]]:
         scans.append(prepare_scan(phi, intensity))
 
     if not scans:
-        raise ValueError("No XY data were loaded.")
+        raise XRDDataError("pole_no_xy")
     return scans
 
 
@@ -141,24 +142,6 @@ def format_number(value: float) -> str:
     return f"{value:.10g}"
 
 
-def scaled_axes_position(
-    position: tuple[float, float, float, float],
-    cursor: tuple[float, float],
-    scale: float,
-) -> tuple[float, float, float, float]:
-    """Magnify an already drawn axes around a cursor in figure coordinates."""
-
-    x0, y0, width, height = position
-    cursor_x, cursor_y = cursor
-    return (
-        cursor_x - (cursor_x - x0) * scale,
-        cursor_y - (cursor_y - y0) * scale,
-        width * scale,
-        height * scale,
-    )
-
-
-
 @dataclass
 class ExperimentalPoleMeasurement:
     source: Path
@@ -183,25 +166,26 @@ def load_experimental_pole(path, raw_data=None) -> ExperimentalPoleMeasurement:
     try:
         raw = raw_data if raw_data is not None else read_bruker_raw(source)
         if not raw.is_pole_figure:
-            raise ValueError("RAW is not a pole-figure measurement.")
+            raise XRDDataError("raw_not_pole_figure")
         ordered = sorted(raw.ranges, key=lambda scan: scan.chi)
         radii = np.asarray([scan.chi for scan in ordered], dtype=float)
         if not radii.size or not np.all(np.isfinite(radii)) or np.any(radii < 0):
-            raise ValueError("RAW contains no valid tilt angles.")
+            raise XRDDataError("raw_tilt_invalid")
         if np.any(np.diff(radii) <= 0):
-            raise ValueError("RAW contains duplicate tilt angles.")
+            raise XRDDataError("raw_tilt_duplicate")
         scans = [prepare_scan(scan.phi, scan.intensity) for scan in ordered]
     except (OSError, ValueError, struct.error) as error:
         raw_error = str(error)
+        raw_cause = error
         raw = None
         radii = None
         try:
             source_files = tuple(find_exported_xy_files(source))
             scans = load_xy_series(source_files)
         except (OSError, ValueError) as xy_error:
-            raise ValueError(f"RAW: {raw_error}\nXY: {xy_error}") from xy_error
+            raise XRDDataError("pole_unreadable", raw=raw_cause, xy=xy_error) from xy_error
     if not any(np.isfinite(intensity).any() for _phi, intensity in scans):
-        raise ValueError("The measurement contains no finite intensity values.")
+        raise XRDDataError("pole_no_intensity")
     return ExperimentalPoleMeasurement(source, scans, radii, raw, raw_error, source_files=source_files)
 
 

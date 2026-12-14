@@ -14,6 +14,12 @@ class XRDDataError(ValueError):
         super().__init__(self._english_message())
 
     def _english_message(self) -> str:
+        # Codes with catalogue text (RAW reading and others added since) are
+        # worded once, in the localisation catalogue.
+        from ..localization.data_errors import data_error_text, has_data_error_text
+
+        if has_data_error_text(self.code):
+            return data_error_text(self, "en")
         axis = self.context.get("axis", "")
         source_name = self.context.get("source_name", "")
         suffix = self.context.get("suffix", "no extension")
@@ -43,6 +49,10 @@ class XRDDataError(ValueError):
             "scan_axis_missing": f"Axis {axis!r} is not available for this dataset.",
             "scan_axis_too_short": f"Axis {axis!r} contains fewer than two valid points.",
             "scan_text_axis_only": "Only text datasets support axis assignment.",
+            "scan_d_needs_wavelength": "A d axis needs the wavelength to convert it to 2θ.",
+            "scan_d_out_of_range": (
+                f"Some d values cannot diffract at {self.context.get('wavelength', '')} Å."
+            ),
             "xrdml_invalid_xml": f"Invalid XML: {self.context.get('detail', '')}",
             "xrdml_no_data": "No dataPoints block was found in the XRDML file.",
             "xrdml_no_axis": "The XRDML scan contains no readable coordinate axis.",
@@ -51,10 +61,6 @@ class XRDDataError(ValueError):
             "xrdml_scan_too_short": f"scan {index}: fewer than two points",
             "xrdml_scan_no_axis": (
                 f"scan {index}: The XRDML scan contains no readable coordinate axis."
-            ),
-            "raw_unreadable": (
-                f"Could not read {source_name} as Bruker RAW v3/v4. "
-                "The file may be damaged or use an unsupported RAW variant."
             ),
             "raw_no_ranges": (
                 "The RAW file contains no one-dimensional range with at least two points."
@@ -79,6 +85,8 @@ class XRDDataError(ValueError):
             "diffraction_threshold": "The intensity threshold must be nonnegative and finite.",
             "diffraction_limits": "The limits must satisfy 0 <= minimum < maximum < 180 degrees.",
             "diffraction_radiation_positive": "Wavelengths and relative weights must be positive.",
+            "diffraction_needs_atoms": "Integrated intensities need a structure with atoms; a Cell Phase has none.",
+            "diffraction_monochromator_angle": "The monochromator angle must lie between 0 and 180 degrees.",
             "diffraction_factors_empty": "Could not read the atomic scattering factors.",
             "diffraction_factors_file_missing": (
                 "f0_WaasKirf.dat was not found. Place it beside the application."

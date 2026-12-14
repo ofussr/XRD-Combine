@@ -2,29 +2,37 @@
 from __future__ import annotations
 import math
 import re
-from pathlib import Path
 from typing import Sequence
 import numpy as np
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QSignalBlocker
 from PySide6.QtGui import QCursor
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QPlainTextEdit, QFileDialog, QMenu, QSlider, QSpinBox, QStackedWidget, QLineEdit, QLabel, QComboBox, QSizePolicy
-from matplotlib.figure import Figure
-from matplotlib.patches import Circle
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+from PySide6.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QPlainTextEdit, QFileDialog, QMenu, QSlider,
+    QSpinBox, QStackedWidget, QLabel, QComboBox, QSizePolicy,
+)
 from .hkl_editor import HklEditor
-from .plot_toolbar import PlotToolbar
+from .pole_tools import PoleTools
+from ..services.orientation import axis_drag, axis_twist
+from .plot_export import save_plot_dialog
+from .pyqtgraph_pole import PyQtGraphPolePlot
 from ..localization import tr, localised, translate_text, choice_code
 from .pole_structure import PoleStructureView, PolePlotSplitter
 from .unit_cell_adapter import user_rotation_from_display
-from .pole_widgets import PoleUi, Value, FrameScheduler, configure, bind_value, choose_colour, save_plot, show_error, show_info
+from .pole_widgets import PoleUi, Value, FrameScheduler, configure, bind_value, choose_colour, show_error, show_info
 from ..io.reflections import read_scattering_factors, scattering_factor_path
-from ..models.crystal import Atom, CifData, CifLoop, Crystal, DisplayAtom, cif_number, direct_basis, expanded_atoms, parse_symmetry_operation, unit_cell_display_atoms
+from ..models.crystal import Crystal
 from ..models.data_errors import XRDDataError
 from ..models.pole_state import CalculatedPoleState
 from .pole_state_binding import state_property, bound_value
 from ..models.pole_figure import CalculatedPoleLayer, PolePoint, PoleReflection
 from ..services.pole_figure import d_range_to_two_theta, two_theta_range_to_d
-from ..services.pole_figure import align_to_z, available_reflections as _available_reflections, base_orientation, calculated_intensity_by_spacing as _calculated_intensity_by_spacing, euler_matrix, follow_orientation_change, format_hkl, group_coincident_poles, in_plane_alignment, marker_sizes_by_d, matrix_to_euler, place_label_boxes, pole_display_orientation, pole_display_position, pole_plot_coordinates, pole_plot_to_sphere, project_reflections, projection_code, rotation_axis_angle, rotation_between, rotation_x, rotation_y, rotation_z
+from ..services.pole_figure import (
+    available_reflections as _available_reflections, base_orientation,
+    calculated_intensity_by_spacing as _calculated_intensity_by_spacing, euler_matrix,
+    follow_orientation_change, format_hkl, group_coincident_poles, in_plane_alignment,
+    marker_sizes_by_d, matrix_to_euler, place_label_boxes, pole_display_orientation,
+    pole_display_position, pole_plot_to_sphere, project_reflections, rotation_between,
+)
 
 Reflection = PoleReflection
 POLE_AZIMUTH_GRID_STEP_DEG = 10
@@ -37,12 +45,14 @@ def available_reflections(crystal: Crystal, d_lower: float, d_upper: float, wave
         messages = {'pole_d_positive': localised('The d limits must be positive.', 'Les limites de d doivent être positives.', 'Границы d должны быть положительными.'), 'pole_d_order': localised('The lower d limit cannot exceed the upper limit.', 'La limite inférieure de d ne peut pas dépasser la limite supérieure.', 'Нижняя граница d не может быть больше верхней.'), 'pole_wavelength_positive': localised('The wavelength must be positive.', 'La longueur d’onde doit être positive.', 'Длина волны должна быть положительной.'), 'pole_reflection_limit': localised('The selected lower d limit requires testing more than two million reciprocal-lattice nodes. Increase the lower d limit.', 'La limite inférieure de d choisie nécessite de tester plus de deux millions de nœuds du réseau réciproque. Augmentez cette limite.', 'Выбранная нижняя граница d требует перебора более двух миллионов узлов. Увеличьте нижнюю границу d.')}
         raise ValueError(messages.get(exc.code, str(exc))) from exc
 
-def calculated_intensity_by_spacing(diffraction_structure, radiations: list[tuple[str, float, float]]) -> dict[float, float]:
+def calculated_intensity_by_spacing(diffraction_structure, radiations: list[tuple[str, float, float]],
+                                    anomalous: bool = True) -> dict[float, float]:
     """Compatibility adapter that supplies bundled scattering-factor data."""
     factors = read_scattering_factors(scattering_factor_path())
-    return _calculated_intensity_by_spacing(diffraction_structure, radiations, factors)
+    return _calculated_intensity_by_spacing(diffraction_structure, radiations, factors,
+                                            anomalous=anomalous)
 
-class CalculatedPolePage(QWidget, PoleUi):
+class CalculatedPolePage(QWidget, PoleUi, PoleTools):
     crystal = state_property("crystal")
     cif_document = state_property("cif_document")
     center_hkl = state_property("center_hkl")
@@ -59,8 +69,11 @@ class CalculatedPolePage(QWidget, PoleUi):
 
     def __init__(self, radiations_provider=None, parent=None, *, on_open_cif=None,
                  on_add_overlay=None, on_remove_overlay=None, overlay_documents_provider=None,
-                 scene_preparer=None, state=None):
+                 scene_preparer=None, state=None, anomalous_provider=None,
+                 radiation_selector=None):
         super().__init__(parent)
+        self.anomalous_provider = anomalous_provider
+        self._radiation_selector = radiation_selector
         self.state = state if state is not None else CalculatedPoleState()
         self.root = self
         self.on_open_cif = on_open_cif
@@ -73,11 +86,7 @@ class CalculatedPolePage(QWidget, PoleUi):
         self._hkl_highlight_timer = QTimer(self)
         self._hkl_highlight_timer.setSingleShot(True)
         self._hkl_highlight_timer.timeout.connect(self._clear_hkl_highlight)
-        self.press_event = None
         self.last_arcball: np.ndarray | None = None
-        self.last_drag_pixel: tuple[float, float] | None = None
-        self.drag_mode: str | None = None
-        self.dragged = False
         self.on_add_overlay = on_add_overlay
         self.on_remove_overlay = on_remove_overlay
         self.overlay_documents_provider = overlay_documents_provider
@@ -105,7 +114,7 @@ class CalculatedPolePage(QWidget, PoleUi):
         self.show_structure_var = bound_value(Value, self.state, "show_structure")
         self.basis_visible = bound_value(Value, self.state, "basis_visible")
         self._drawing = False
-        self._colorbar = None
+        self._structure_drag = False
         self.size_by_d_var = bound_value(Value, self.state, "size_by_d")
         self.color_mode_var = bound_value(Value, self.state, "color_mode")
         self.primary_colour_var = bound_value(Value, self.state, "primary_colour")
@@ -125,50 +134,15 @@ class CalculatedPolePage(QWidget, PoleUi):
         self.rotation_vars = [Value(value='0.0'), Value(value='0.0'), Value(value='0.0')]
         self.relative_rotation_vars = [Value(value='0.0'), Value(value='0.0'), Value(value='0.0')]
         self.status_var = Value(value='')
-        self.plot_renderer = "matplotlib"
+        self.plot_renderer = "pyqtgraph"
         self.pyqtgraph_plot = None
         self._frames = FrameScheduler(self, lambda: self.redraw(preview=True))
         self._display_frames = FrameScheduler(self, self.redraw, interval=40)
         self._build_layout()
-        self._connect_canvas()
         self.restore_state()
 
-    def _connect_canvas(self) -> None:
-        self.canvas.mpl_connect("button_press_event", self.on_press)
-        self.canvas.mpl_connect("motion_notify_event", self.on_motion)
-        self.canvas.mpl_connect("button_release_event", self.on_release)
-        self.canvas.mpl_connect("resize_event", lambda _event: self._display_frames.request())
-
-    def set_plot_renderer(self, mode: str) -> None:
-        """Switch only the drawing surface; retain all pole-figure state."""
-        if mode not in {"matplotlib", "pyqtgraph"}:
-            raise ValueError(mode)
-        if mode == "pyqtgraph" and self.pyqtgraph_plot is None:
-            from .pyqtgraph_pole import PyQtGraphPolePlot
-
-            self.pyqtgraph_plot = PyQtGraphPolePlot(self, initial_view=self.state.pyqtgraph_view)
-            self.pyqtgraph_plot.drag_started.connect(self._pyqtgraph_drag_started)
-            self.pyqtgraph_plot.drag_moved.connect(self._pyqtgraph_drag_moved)
-            self.pyqtgraph_plot.drag_finished.connect(self._pyqtgraph_drag_finished)
-            self.pyqtgraph_plot.plot_clicked.connect(self._pyqtgraph_clicked)
-            self.pyqtgraph_plot.palette_changed.connect(
-                self._pyqtgraph_palette_changed
-            )
-            self.pyqtgraph_plot.view_box.sigRangeChangedManually.connect(self._remember_pyqtgraph_view)
-            self.pyqtgraph_plot.home_button.clicked.connect(self._remember_pyqtgraph_view)
-            self.pyqtgraph_plot.save_button.hide()
-            self.plot_stack.addWidget(self.pyqtgraph_plot)
-        self.plot_renderer = mode
-        self.plot_stack.setCurrentWidget(
-            self.matplotlib_plot
-            if mode == "matplotlib"
-            else self.pyqtgraph_plot
-        )
-        self.redraw()
-
     def _pyqtgraph_palette_changed(self) -> None:
-        if self.plot_renderer == "pyqtgraph":
-            self.redraw()
+        self.redraw()
 
     def refresh_overlay_choices(self) -> None:
         self._refresh_find_phases()
@@ -261,7 +235,9 @@ class CalculatedPolePage(QWidget, PoleUi):
         )
 
     def _update_drag_help(self) -> None:
-        if self.overlay_layer is None:
+        if self.axis_check.isChecked():
+            key = "pole.drag_axis"
+        elif self.overlay_layer is None:
             key = (
                 "text.dragging_inside_the_circle_freely_rotates_the_crystal_"
                 "clicking_a_pole_shows_its_data_on_the_right"
@@ -296,7 +272,7 @@ class CalculatedPolePage(QWidget, PoleUi):
         if user_rotation is not None:
             self.user_rotation = np.asarray(user_rotation, dtype=float)
         after = self.user_rotation @ self.base_rotation
-        if self._joint_rotation_enabled():
+        if self._joint_rotation_enabled() and not np.array_equal(before, after):
             layer = self.overlay_layer
             layer.user_rotation = follow_orientation_change(
                 layer.user_rotation,
@@ -385,6 +361,9 @@ class CalculatedPolePage(QWidget, PoleUi):
                 parent=self.root,
             )
             return
+        self.last_arcball = None
+        self._structure_drag = False
+        self._frames.cancel()
         self.overlay_layer = layer
         self.joint_rotation_var.set(False)
         self.overlay_name_var.set(document.name)
@@ -403,6 +382,9 @@ class CalculatedPolePage(QWidget, PoleUi):
             return
         if self._hkl_highlight is not None and self._hkl_highlight[0] == 1:
             self._clear_hkl_highlight(redraw=False)
+        self.last_arcball = None
+        self._structure_drag = False
+        self._frames.cancel()
         self.state.remove_overlay()
         self.joint_rotation_var.set(False)
         self.overlay_name_var.set("")
@@ -448,6 +430,9 @@ class CalculatedPolePage(QWidget, PoleUi):
 
     def restore_state(self) -> None:
         """Rebuild widgets and drawing caches from accepted project state."""
+        self.last_arcball = None
+        self._structure_drag = False
+        self._frames.cancel()
         document = self.cif_document
         if document is None:
             self.path_var.set_key('text.no_cif_loaded')
@@ -460,7 +445,7 @@ class CalculatedPolePage(QWidget, PoleUi):
             self._set_overlay_settings_visible(False)
             configure(self.remove_overlay_button, state='disabled')
             configure(self.center_combo, values=())
-            self.center_combo.setCurrentText('')
+            self.center_combo.setCurrentIndex(-1)
             self._set_multiphase_controls(False)
             self._update_basis_control_state()
             self.refresh_overlay_choices()
@@ -538,6 +523,8 @@ class CalculatedPolePage(QWidget, PoleUi):
         self.labels_visibility_changed()
 
     def clear_document(self) -> None:
+        self.last_arcball = None
+        self._structure_drag = False
         self.state.set_primary(None)
         self._clear_hkl_highlight(redraw=False)
         self._frames.cancel()
@@ -556,7 +543,7 @@ class CalculatedPolePage(QWidget, PoleUi):
         self.path_var.set_key("text.no_cif_loaded")
         self.structure_var.set("")
         configure(self.center_combo, values=())
-        self.center_combo.setCurrentText("")
+        self.center_combo.setCurrentIndex(-1)
         configure(self.intensity_colour_radio, state="normal")
         configure(self.center_prompt, text=tr("text.select_an_allowed_pole"))
         configure(self.range_button, 
@@ -651,6 +638,7 @@ class CalculatedPolePage(QWidget, PoleUi):
             calculated = calculated_intensity_by_spacing(
                 document.diffraction,
                 self.get_radiations(),
+                True if self.anomalous_provider is None else bool(self.anomalous_provider()),
             )
         except Exception as exc:
             calculated = {}
@@ -841,14 +829,8 @@ class CalculatedPolePage(QWidget, PoleUi):
                     break
             sizes.append(size)
         positions = [pole_display_position(point) for point in points]
-        if self.plot_renderer == 'pyqtgraph':
-            self.pyqtgraph_plot.add_rings(positions, sizes, colour='#ffffff', width=5., extra=10., z=8.)
-            self.pyqtgraph_plot.add_rings(positions, sizes, colour='#e67800', width=2.5, extra=10., z=8.1)
-        else:
-            for colour, width, z in (('#ffffff', 5., 8.), ('#e67800', 2.5, 8.1)):
-                self.ax.scatter([point[0] for point in positions], [point[1] for point in positions],
-                                s=(np.sqrt(sizes) + 10.) ** 2, facecolors='none',
-                                edgecolors=colour, linewidths=width, clip_on=False, zorder=z)
+        self.pyqtgraph_plot.add_rings(positions, sizes, colour='#ffffff', width=5., extra=10., z=8.)
+        self.pyqtgraph_plot.add_rings(positions, sizes, colour='#e67800', width=2.5, extra=10., z=8.1)
 
     def refresh_center_list(self) -> None:
         if self.crystal is None:
@@ -892,13 +874,12 @@ class CalculatedPolePage(QWidget, PoleUi):
         values = [display for _, _, display in entries]
         configure(self.center_combo, values=values)
 
-        wanted = tuple(abs(value) for value in self.center_hkl)
-        for display, hkl in self.center_map.items():
-            if hkl == wanted:
-                self.center_combo.setCurrentText(display)
-                break
-        else:
-            self.center_combo.setCurrentText("")
+        self._sync_center_combo()
+
+    def _sync_center_combo(self):
+        index = next((i for i, hkl in enumerate(self.center_map.values())
+                      if hkl == self.center_hkl), -1)
+        self.center_combo.setCurrentIndex(index)
 
     def choose_center(self, _event=None) -> None:
         display = self.center_combo.currentText()
@@ -1000,10 +981,12 @@ class CalculatedPolePage(QWidget, PoleUi):
             )
             return
         self.center_hkl = center_hkl
+        self._sync_center_combo()
         self._set_primary_orientation(
             base_rotation=base,
             user_rotation=np.eye(3),
         )
+        self._automatic_view[0] = False
         self.selected_hkl = center_hkl
         self.selected_layer_index = 0
         self.update_rotation_entries()
@@ -1032,6 +1015,7 @@ class CalculatedPolePage(QWidget, PoleUi):
             return
         layer.center_hkl = centre
         layer.user_rotation = np.eye(3)
+        self._automatic_view[1] = False
         layer.selected_hkl = centre
         self.selected_layer_index = 1
         self.update_overlay_rotation_entries()
@@ -1098,12 +1082,16 @@ class CalculatedPolePage(QWidget, PoleUi):
             variable.set("0.0")
         self.redraw()
 
+    @staticmethod
+    def _angle_text(angle):
+        if abs(angle) < 5e-10:
+            angle = 0.
+        return f"{angle:.3f}" if round(angle, 3) == round(angle, 6) else f"{angle:.6f}"
+
     def update_rotation_entries(self) -> None:
         angles = matrix_to_euler(self.user_rotation)
         for variable, angle in zip(self.rotation_vars, angles):
-            if abs(angle) < 5e-10:
-                angle = 0.0
-            variable.set(f"{angle:.3f}")
+            variable.set(self._angle_text(angle))
 
     def update_overlay_rotation_entries(self) -> None:
         layer = self.overlay_layer
@@ -1112,12 +1100,11 @@ class CalculatedPolePage(QWidget, PoleUi):
         else:
             angles = matrix_to_euler(layer.user_rotation)
         for variable, angle in zip(self.overlay_rotation_vars, angles):
-            if abs(angle) < 5e-10:
-                angle = 0.0
-            variable.set(f"{angle:.3f}")
+            variable.set(self._angle_text(angle))
 
     def reset_rotation(self) -> None:
         self._set_primary_orientation(user_rotation=np.eye(3))
+        self._automatic_view[0] = False
         self.selected_hkl = self.center_hkl
         self.selected_layer_index = 0
         self.update_rotation_entries()
@@ -1196,61 +1183,11 @@ class CalculatedPolePage(QWidget, PoleUi):
         self.redraw()
 
     def prepare_plot_axes(self) -> None:
-        if self._colorbar is not None:
-            self._colorbar.remove()
-            self._colorbar = None
         show = self.show_structure_var.get()
         self.structure_viewer.setVisible(show)
         self.structure_viewer.display_section.setVisible(show)
         if self.crystal is None:
             self.structure_viewer.sync_document(None, np.eye(3))
-
-    def draw_grid(self) -> None:
-        self.ax.clear()
-        self.ax.set_aspect("equal", adjustable="box")
-        self.ax.set_xlim(-1.10, 1.10)
-        self.ax.set_ylim(-1.10, 1.10)
-        self.ax.axis("off")
-        self.ax.add_patch(
-            Circle((0, 0), 1.0, fill=False, linewidth=1.5, color="#303030")
-        )
-
-        for chi in (15, 30, 45, 60, 75):
-            chi_rad = math.radians(chi)
-            if choice_code("projection", self.projection_var.get()) == "equal_area":
-                radius = math.sqrt(2.0) * math.sin(chi_rad / 2.0)
-            else:
-                radius = math.tan(chi_rad / 2.0)
-            self.ax.add_patch(
-                Circle(
-                    (0, 0),
-                    radius,
-                    fill=False,
-                    linewidth=0.55,
-                    color="#c2c2c2",
-                )
-            )
-            if self.angle_labels_var.get():
-                self.ax.text(
-                    radius + 0.012,
-                    0.012,
-                    f"{chi}°",
-                    color="#777777",
-                    fontsize=8,
-                    va="bottom",
-                )
-
-        for phi in range(0, 360, POLE_AZIMUTH_GRID_STEP_DEG):
-            angle = math.radians(phi)
-            self.ax.plot(
-                [0, math.cos(angle)],
-                [0, math.sin(angle)],
-                color="#d0d0d0",
-                linewidth=0.5,
-                zorder=0,
-            )
-        self.ax.text(1.045, 0.0, "X", ha="center", va="center")
-        self.ax.text(0.0, 1.055, "Y", ha="center", va="center")
 
     def draw_structure(self, orientation: np.ndarray, *, preview=False) -> None:
         if not self.show_structure_var.get():
@@ -1264,27 +1201,34 @@ class CalculatedPolePage(QWidget, PoleUi):
                 and (
                     self.overlay_layer is None
                     or self._joint_rotation_enabled()
+                    or (self.axis_check.isChecked() and self.rotation_axis[0] == 0)
                 )
             ),
         )
         self._update_basis_control_state()
 
     def rotate_structure_from_mouse(self, orientation: np.ndarray) -> None:
-        if self.crystal is None or (self.overlay_layer is not None and not self._joint_rotation_enabled()):
+        if self.crystal is None:
             return
-        self._set_primary_orientation(
-            user_rotation=user_rotation_from_display(
-                orientation,
-                self.base_rotation,
-            ),
-            update_overlay_entries=False,
-        )
+        if self.overlay_layer is not None and not self._joint_rotation_enabled():
+            if not self.axis_check.isChecked() or self.rotation_axis[0] != 0:
+                return
+        self._structure_drag = True
+        self.pyqtgraph_plot.hide_annotations()
+        requested = user_rotation_from_display(orientation, self.base_rotation)
+        axis = self._axis_vector()
+        if axis is not None:
+            delta = axis_twist(axis, requested @ self.user_rotation.T)
+            requested = self.user_rotation if delta is None else delta @ self.user_rotation
+            self.structure_viewer.canvas.set_orientation(pole_display_orientation(requested @ self.base_rotation))
+        self._set_primary_orientation(user_rotation=requested, update_overlay_entries=False)
         self._frames.request()
 
     def finish_structure_rotation(self) -> None:
+        self._structure_drag = False
         self._frames.cancel()
         self.update_rotation_entries()
-        if self._joint_rotation_enabled():
+        if self.overlay_layer is not None:
             self.update_overlay_rotation_entries()
         self.redraw()
 
@@ -1332,168 +1276,6 @@ class CalculatedPolePage(QWidget, PoleUi):
                 return group
         return None
 
-    def _draw_coincident_group_markers(
-        self,
-        groups: Sequence[Sequence[PolePoint]],
-        marker_sizes: Sequence[float],
-    ) -> None:
-        indices = [index for index, group in enumerate(groups) if len(group) > 1]
-        if not indices:
-            return
-        positions = [pole_display_position(groups[index][0]) for index in indices]
-        ring_sizes = [
-            (math.sqrt(float(marker_sizes[index])) + 4.0) ** 2
-            for index in indices
-        ]
-        self.ax.scatter(
-            [position[0] for position in positions],
-            [position[1] for position in positions],
-            s=ring_sizes,
-            facecolors="none",
-            edgecolors="#555555",
-            linewidths=0.75,
-            clip_on=False,
-            zorder=3.3,
-        )
-
-    def _draw_pole_labels(
-        self,
-        primary_marker_sizes: Sequence[float],
-        overlay_marker_sizes: Sequence[float],
-    ) -> None:
-        entries = []
-        selected_group = self._selected_group(self.selected_layer_index)
-        for layer_index, groups, colour, marker_sizes in (
-            (0, self.point_groups, "#202020", primary_marker_sizes),
-            (
-                1,
-                self.overlay_layer.point_groups
-                if self.overlay_layer is not None
-                else (),
-                self.overlay_layer.colour
-                if self.overlay_layer is not None
-                else "#202020",
-                overlay_marker_sizes,
-            ),
-        ):
-            for group_index, group in enumerate(groups):
-                point = group[0]
-                entries.append(
-                    {
-                        "layer_index": layer_index,
-                        "group": group,
-                        "group_index": group_index,
-                        "text": format_hkl(point.hkl),
-                        "colour": colour,
-                        "position": pole_display_position(point),
-                        "marker_size": float(marker_sizes[group_index]),
-                        "selected": group is selected_group,
-                    }
-                )
-        entries.sort(
-            key=lambda entry: (
-                not entry["selected"],
-                entry["layer_index"],
-                -entry["group"][0].d_spacing,
-                entry["group"][0].hkl,
-            )
-        )
-        if not entries:
-            return
-
-        anchors = self.ax.transData.transform(
-            np.asarray([entry["position"] for entry in entries], dtype=float)
-        )
-        dpi_scale = self.figure.dpi / 72.0
-        protected_boxes = []
-        for anchor, entry in zip(anchors, entries):
-            radius = math.sqrt(entry["marker_size"]) * dpi_scale / 2.0 + 2.0
-            protected_boxes.append(
-                (
-                    anchor[0] - radius,
-                    anchor[1] - radius,
-                    anchor[0] + radius,
-                    anchor[1] + radius,
-                )
-            )
-        renderer = self.canvas.get_renderer()
-        legend = self.ax.get_legend()
-        if legend is not None:
-            legend_box = legend.get_window_extent(renderer)
-            protected_boxes.append(
-                (legend_box.x0, legend_box.y0, legend_box.x1, legend_box.y1)
-            )
-        box_sizes = [
-            (max(24.0, len(entry["text"]) * 6.2), 13.0)
-            for entry in entries
-        ]
-        axes_box = self.ax.bbox
-        show_leaders = self.label_leaders_var.get()
-        placements = place_label_boxes(
-            [tuple(anchor) for anchor in anchors],
-            box_sizes,
-            (axes_box.x0 + 3, axes_box.y0 + 3, axes_box.x1 - 3, axes_box.y1 - 3),
-            protected_boxes=protected_boxes,
-            required_indices={
-                index for index, entry in enumerate(entries) if entry["selected"]
-            },
-            anchor_clearances=(
-                None
-                if show_leaders
-                else [
-                    math.sqrt(entry["marker_size"]) * dpi_scale / 2.0 + 2.0
-                    for entry in entries
-                ]
-            ),
-            candidate_gaps=(
-                (6.0, 16.0, 28.0, 44.0, 64.0)
-                if show_leaders
-                else (1.5, 4.0, 7.0)
-            ),
-        )
-        inverse = self.ax.transData.inverted()
-        for anchor, entry, box_size, placement in zip(
-            anchors, entries, box_sizes, placements
-        ):
-            if placement is None:
-                continue
-            text_position = inverse.transform(placement)
-            width, height = box_size
-            horizontal_gap = max(
-                placement[0] - anchor[0],
-                anchor[0] - (placement[0] + width),
-                0.0,
-            )
-            vertical_gap = max(
-                placement[1] - anchor[1],
-                anchor[1] - (placement[1] + height),
-                0.0,
-            )
-            leader = math.hypot(horizontal_gap, vertical_gap) > 10.0
-            self.ax.annotate(
-                entry["text"],
-                entry["position"],
-                xytext=text_position,
-                textcoords="data",
-                ha="left",
-                va="bottom",
-                fontsize=9,
-                color=entry["colour"],
-                arrowprops=(
-                    {
-                        "arrowstyle": "-",
-                        "color": entry["colour"],
-                        "linewidth": 0.55,
-                        "shrinkA": 1.0,
-                        "shrinkB": 2.0,
-                    }
-                    if leader and show_leaders
-                    else None
-                ),
-                annotation_clip=False,
-                zorder=5,
-            )
-
     def _plot_title(self) -> str:
         try:
             d_lower, d_upper = self.get_d_range()
@@ -1537,13 +1319,13 @@ class CalculatedPolePage(QWidget, PoleUi):
         except ValueError:
             d_lower, wavelength = 0.0, 0.0
         status = localised(
-            f"Centre: {format_hkl(self.center_hkl)}. "
+            f"Base centring: {format_hkl(self.center_hkl)}. "
             f"Reflections: {len(self.reflections)}; distinct positions: "
             f"{len(self.point_groups)}.",
-            f"Centre : {format_hkl(self.center_hkl)}. "
+            f"Centrage initial : {format_hkl(self.center_hkl)}. "
             f"Réflexions : {len(self.reflections)} ; positions distinctes : "
             f"{len(self.point_groups)}.",
-            f"Центр: {format_hkl(self.center_hkl)}. "
+            f"Базовое центрирование: {format_hkl(self.center_hkl)}. "
             f"Отражений: {len(self.reflections)}; различимых положений: "
             f"{len(self.point_groups)}.",
         )
@@ -1601,7 +1383,7 @@ class CalculatedPolePage(QWidget, PoleUi):
     def _pyqtgraph_labels(self, primary_sizes, overlay_sizes) -> None:
         if not self.labels_var.get() or self.pyqtgraph_plot is None:
             return
-        primary_colour = self.palette().text().color().name()
+        primary_colour = self.pyqtgraph_plot.palette().text().color().name()
         selected_group = self._selected_group(self.selected_layer_index)
         entries = []
         for layer_index, groups, colour, sizes in (
@@ -1737,12 +1519,16 @@ class CalculatedPolePage(QWidget, PoleUi):
         self.prepare_plot_axes()
         plot = self.pyqtgraph_plot
         projection = choice_code("projection", self.projection_var.get())
+        if not preview:
+            self._sync_pole_tools()
         plot.begin_frame(
+            preview=preview,
             projection=projection,
             angle_labels=self.angle_labels_var.get(),
             title=self._plot_title() if self.crystal is not None else "",
         )
         if self.crystal is None:
+            plot.finish_frame()
             return
 
         orientation = self.user_rotation @ self.base_rotation
@@ -1871,7 +1657,7 @@ class CalculatedPolePage(QWidget, PoleUi):
                     colour="#555555",
                     width=0.75,
                     extra=4.0,
-                    z=3.3,
+                    z=3.4,
                 )
             plot.set_legend(self._pyqtgraph_legend_entries(primary_alpha))
 
@@ -1890,15 +1676,20 @@ class CalculatedPolePage(QWidget, PoleUi):
                 extra=8.0,
                 z=4.0,
             )
-            self.show_information(
-                selected_group,
-                layer_index=self.selected_layer_index,
-            )
+            if not preview:
+                self.show_information(selected_group, layer_index=self.selected_layer_index)
 
-        self._pyqtgraph_labels(marker_sizes, overlay_sizes)
+        elif not preview:
+            self.info_text.clear()
+
+        self._draw_pole_tools(projection)
+        if not preview:
+            self._pyqtgraph_labels(marker_sizes, overlay_sizes)
         self._draw_hkl_highlight(marker_sizes, overlay_sizes)
+        plot.finish_frame()
         self.draw_structure(pole_display_orientation(orientation), preview=preview)
-        self.status_var.set(self._plot_status())
+        if not preview:
+            self.status_var.set(self._plot_status())
 
     def _pyqtgraph_nearest_candidates(self, x: float, y: float):
         pixel_x, pixel_y = self.pyqtgraph_plot.pixel_size()
@@ -1932,314 +1723,63 @@ class CalculatedPolePage(QWidget, PoleUi):
             self._select_pole_group(layer_index, group)
 
     def _pyqtgraph_drag_started(self, x: float, y: float) -> None:
+        self.last_arcball = None
         if math.hypot(x, y) > 1.05:
             return
-        if self.overlay_layer is not None and not self._joint_rotation_enabled():
-            self.last_arcball = None
+        if (self.overlay_layer is not None and not self._joint_rotation_enabled()
+                and not self.axis_check.isChecked()):
+            self._pyqtgraph_clicked(x, y)
             return
         self.last_arcball = self.plot_to_sphere(x, y)
+        self._display_frames.cancel()
+        self.pyqtgraph_plot.hide_annotations()
 
     def _pyqtgraph_drag_moved(self, x: float, y: float) -> None:
         if self.last_arcball is None or math.hypot(x, y) > 1.05:
             return
-        current = self.plot_to_sphere(x, y)
-        delta = rotation_between(self.last_arcball, current)
-        self._set_primary_orientation(
-            user_rotation=delta @ self.user_rotation,
-            update_overlay_entries=False,
-        )
-        self.last_arcball = current
+        previous = self.last_arcball
+        current = self.last_arcball = self.plot_to_sphere(x, y)
+        if np.array_equal(previous, current):
+            return
+        axis = self._axis_vector()
+        delta = rotation_between(previous, current) if axis is None else axis_drag(axis, previous, current)
+        if delta is None or np.array_equal(delta, np.eye(3)):
+            return
+        if axis is not None and self.rotation_axis[0] == 1 and not self._joint_rotation_enabled():
+            self.overlay_layer.user_rotation = delta @ self.overlay_layer.user_rotation
+            self._automatic_view[1] = True
+        else:
+            self._set_primary_orientation(user_rotation=delta @ self.user_rotation,
+                                          update_overlay_entries=False)
+            self._automatic_view[0] = True
+            if self._joint_rotation_enabled():
+                self._automatic_view[1] = True
         self._frames.request()
 
     def _pyqtgraph_drag_finished(self, x: float, y: float) -> None:
-        del x, y
         if self.last_arcball is None:
             return
+        self._pyqtgraph_drag_moved(x, y)
         self.last_arcball = None
-        self._frames.cancel()
-        self.update_rotation_entries()
-        if self._joint_rotation_enabled():
-            self.update_overlay_rotation_entries()
-        self.redraw()
+        self.finish_structure_rotation()
 
     def _remember_pyqtgraph_view(self, *_args) -> None:
         if not self._drawing:
             self.state.pyqtgraph_view = tuple(tuple(float(v) for v in span) for span in
                 self.pyqtgraph_plot.view_box.viewRange())
 
-    def _remember_matplotlib_view(self, _axis) -> None:
-        if not self._drawing:
-            self.state.matplotlib_view = (tuple(self.ax.get_xlim()), tuple(self.ax.get_ylim()))
-
     def redraw(self, *, preview=False) -> None:
-        self._update_alignment_footer()
+        preview = preview or self.last_arcball is not None or self._structure_drag
+        if not preview:
+            self._update_alignment_footer()
         self._drawing = True
         try:
-            self._draw_figure(preview=preview)
-            if self.plot_renderer == 'matplotlib':
-                if self.state.matplotlib_view is not None:
-                    x, y = self.state.matplotlib_view
-                    self.ax.set_xlim(x)
-                    self.ax.set_ylim(y)
-                    self.canvas.draw_idle()
-                self.ax.callbacks.connect('xlim_changed', self._remember_matplotlib_view)
-                self.ax.callbacks.connect('ylim_changed', self._remember_matplotlib_view)
-            elif self.state.pyqtgraph_view is not None:
+            self._redraw_pyqtgraph(preview=preview)
+            if self.state.pyqtgraph_view is not None:
                 x, y = self.state.pyqtgraph_view
                 self.pyqtgraph_plot.view_box.setRange(xRange=x, yRange=y, padding=0)
         finally:
             self._drawing = False
-
-    def _draw_figure(self, *, preview=False) -> None:
-        if self.plot_renderer == "pyqtgraph":
-            self._redraw_pyqtgraph(preview=preview)
-            return
-        self.prepare_plot_axes()
-        self.draw_grid()
-        if self.crystal is None:
-            self.canvas.draw_idle()
-            return
-
-        orientation = self.user_rotation @ self.base_rotation
-        self.points = project_reflections(
-            self.crystal,
-            self.reflections,
-            orientation,
-            self.projection_var.get(),
-        )
-        self.point_groups = group_coincident_poles(self.points)
-        representatives = [group[0] for group in self.point_groups]
-        display_positions = [
-            pole_display_position(point) for point in representatives
-        ]
-        d_values = [point.d_spacing for point in representatives]
-        marker_sizes = (
-            marker_sizes_by_d(d_values)
-            if self.size_by_d_var.get()
-            else np.full(len(representatives), 58.0)
-        )
-        global_size_scale = self._percentage(
-            self.global_size_var, 100.0, 25.0, 300.0
-        ) / 100.0
-        marker_sizes *= self._percentage(
-            self.primary_size_var, 100.0, 10.0, 300.0
-        ) / 100.0 * global_size_scale
-        primary_alpha = self._percentage(
-            self.primary_opacity_var, 100.0, 10.0, 100.0
-        ) / 100.0
-        colour_mode = self.color_mode_var.get()
-        if colour_mode == "intensity" and self.intensity_by_spacing is None:
-            self._ensure_intensities(show_errors=False)
-        if colour_mode in {"d", "intensity"} and representatives:
-            from matplotlib.colors import LinearSegmentedColormap, Normalize
-
-            if colour_mode == "intensity":
-                colour_values = [
-                    max(
-                        (self._point_intensity(point) or 0.0)
-                        for point in group
-                    )
-                    for group in self.point_groups
-                ]
-                normalization = Normalize(vmin=0.0, vmax=100.0)
-                colour_map = "viridis"
-                colourbar_label = localised(
-                    "Calculated powder intensity, %",
-                    "Intensité calculée du diagramme de poudre, %",
-                    "Расчётная интенсивность порошкового графика, %",
-                )
-            else:
-                colour_values = d_values
-                d_min = min(d_values)
-                d_max = max(d_values)
-                if math.isclose(d_min, d_max):
-                    d_min -= 0.5
-                    d_max += 0.5
-                normalization = Normalize(vmin=d_min, vmax=d_max)
-                colour_map = LinearSegmentedColormap.from_list(
-                    "d_spacing",
-                    (
-                        "#0000ff",
-                        "#0075ff",
-                        "#00d9ff",
-                        "#00f06a",
-                        "#76ff00",
-                        "#ff0000",
-                    ),
-                )
-                colourbar_label = "d, Å"
-            colored_scatter = self.ax.scatter(
-                [position[0] for position in display_positions],
-                [position[1] for position in display_positions],
-                s=marker_sizes,
-                c=colour_values,
-                cmap=colour_map,
-                norm=normalization,
-                edgecolors="none",
-                alpha=primary_alpha,
-                clip_on=False,
-                zorder=3,
-            )
-            colorbar = self.figure.colorbar(
-                colored_scatter,
-                ax=self.ax,
-                fraction=0.045,
-                pad=0.025,
-                shrink=0.78,
-            )
-            colorbar.set_label(colourbar_label)
-            self._colorbar = colorbar
-        else:
-            self.ax.scatter(
-                [position[0] for position in display_positions],
-                [position[1] for position in display_positions],
-                s=marker_sizes,
-                color=self.primary_colour_var.get(),
-                alpha=primary_alpha,
-                edgecolors="none" if self.size_by_d_var.get() else "white",
-                linewidths=0.0 if self.size_by_d_var.get() else 0.8,
-                clip_on=False,
-                zorder=3,
-            )
-        if self.coincident_outlines_var.get():
-            self._draw_coincident_group_markers(
-                self.point_groups,
-                marker_sizes,
-            )
-
-        overlay_sizes = np.empty(0, dtype=float)
-        if self.overlay_layer is not None:
-            layer = self.overlay_layer
-            layer.colour = self.overlay_colour_var.get()
-            layer.opacity_percent = self._percentage(
-                self.overlay_opacity_var, 70.0, 10.0, 100.0
-            )
-            layer.size_percent = self._percentage(
-                self.overlay_size_var, 100.0, 10.0, 300.0
-            )
-            layer.points = project_reflections(
-                layer.crystal,
-                layer.reflections,
-                layer.orientation,
-                self.projection_var.get(),
-            )
-            layer.point_groups = group_coincident_poles(layer.points)
-            overlay_representatives = [
-                group[0] for group in layer.point_groups
-            ]
-            overlay_positions = [
-                pole_display_position(point)
-                for point in overlay_representatives
-            ]
-            overlay_d = [
-                point.d_spacing for point in overlay_representatives
-            ]
-            overlay_sizes = (
-                marker_sizes_by_d(overlay_d)
-                if self.size_by_d_var.get()
-                else np.full(len(overlay_representatives), 58.0)
-            )
-            overlay_sizes *= layer.size_scale * global_size_scale
-            self.ax.scatter(
-                [position[0] for position in overlay_positions],
-                [position[1] for position in overlay_positions],
-                s=overlay_sizes,
-                color=layer.colour,
-                alpha=layer.opacity,
-                edgecolors="none" if self.size_by_d_var.get() else "white",
-                linewidths=0.0 if self.size_by_d_var.get() else 0.8,
-                clip_on=False,
-                zorder=3.1,
-            )
-            if self.coincident_outlines_var.get():
-                self._draw_coincident_group_markers(
-                    layer.point_groups,
-                    overlay_sizes,
-                )
-            from matplotlib.lines import Line2D
-
-            primary_legend_name = self.cif_document.name
-            overlay_legend_name = layer.name
-            if layer.document is self.cif_document:
-                primary_legend_name = localised(
-                    f"{primary_legend_name} — primary",
-                    f"{primary_legend_name} — principale",
-                    f"{primary_legend_name} — основная",
-                )
-                overlay_legend_name = localised(
-                    f"{overlay_legend_name} — second",
-                    f"{overlay_legend_name} — seconde",
-                    f"{overlay_legend_name} — вторая",
-                )
-            elif primary_legend_name == overlay_legend_name:
-                primary_legend_name = self.cif_document.source.name
-                overlay_legend_name = layer.document.source.name
-            legend_handles = [
-                Line2D(
-                    [],
-                    [],
-                    linestyle="none",
-                    marker="o",
-                    markersize=8,
-                    markerfacecolor=self.primary_colour_var.get(),
-                    markeredgecolor="white",
-                    alpha=primary_alpha,
-                    label=primary_legend_name,
-                ),
-                Line2D(
-                    [],
-                    [],
-                    linestyle="none",
-                    marker="o",
-                    markersize=8,
-                    markerfacecolor=layer.colour,
-                    markeredgecolor="white",
-                    alpha=layer.opacity,
-                    label=overlay_legend_name,
-                ),
-            ]
-            self.ax.legend(
-                handles=legend_handles,
-                loc="upper right",
-                framealpha=0.9,
-                fontsize=9,
-            )
-
-        selected_group = self._selected_group(self.selected_layer_index)
-        if selected_group is not None:
-            selected = selected_group[0]
-            selected_x, selected_y = pole_display_position(selected)
-            selected_sizes = (
-                marker_sizes
-                if self.selected_layer_index == 0
-                else overlay_sizes
-            )
-            context = self._layer_context(self.selected_layer_index)
-            group_index = context[4].index(selected_group)
-            marker_size = float(selected_sizes[group_index])
-            self.ax.scatter(
-                [selected_x],
-                [selected_y],
-                s=(math.sqrt(marker_size) + 8.0) ** 2,
-                facecolors="none",
-                edgecolors="#d23b2d",
-                linewidths=2.0,
-                clip_on=False,
-                zorder=4,
-            )
-            self.show_information(
-                selected_group,
-                layer_index=self.selected_layer_index,
-            )
-
-        self._set_plot_title(self._plot_title())
-        self.status_var.set(self._plot_status())
-        self.draw_structure(pole_display_orientation(orientation), preview=preview)
-        self.figure.tight_layout(pad=1.0)
-        if self.labels_var.get():
-            self._draw_pole_labels(marker_sizes, overlay_sizes)
-        self._draw_hkl_highlight(marker_sizes, overlay_sizes)
-        self.canvas.draw_idle()
 
     def show_information(
         self,
@@ -2278,9 +1818,9 @@ class CalculatedPolePage(QWidget, PoleUi):
             ),
             f"hkl: {format_hkl(point.hkl)}",
             localised(
-                f"Centring: {format_hkl(centre)}",
-                f"Centrage : {format_hkl(centre)}",
-                f"Центрирование: {format_hkl(centre)}",
+                f"Base centring: {format_hkl(centre)}",
+                f"Centrage initial : {format_hkl(centre)}",
+                f"Базовое центрирование: {format_hkl(centre)}",
             ),
             "",
             f"χ: {point.chi:.4f}°",
@@ -2371,138 +1911,6 @@ class CalculatedPolePage(QWidget, PoleUi):
         self.selected_layer_index = layer_index
         self.redraw()
 
-    def on_press(self, event) -> None:
-        if self.toolbar.mode:
-            return
-        if event.button != 1:
-            return
-        if self.overlay_layer is not None and not self._joint_rotation_enabled():
-            if event.inaxes is not self.ax:
-                return
-            if event.xdata is None or event.ydata is None:
-                return
-            if math.hypot(event.xdata, event.ydata) > 1.05:
-                return
-            self.press_event = (event.x, event.y)
-            self.last_arcball = None
-            self.last_drag_pixel = None
-            self.drag_mode = "selection"
-            self.dragged = False
-            return
-        if event.inaxes is not self.ax:
-            return
-        if event.xdata is None or event.ydata is None:
-            return
-        if math.hypot(event.xdata, event.ydata) > 1.05:
-            return
-        self.press_event = (event.x, event.y)
-        self.last_arcball = self.plot_to_sphere(event.xdata, event.ydata)
-        self.last_drag_pixel = None
-        self.drag_mode = "pole"
-        self.dragged = False
-
-    def on_motion(self, event) -> None:
-        if self.press_event is None or self.drag_mode is None or event.x is None or event.y is None:
-            return
-        if math.hypot(event.x - self.press_event[0], event.y - self.press_event[1]) > 3:
-            self.dragged = True
-        if (
-            self.last_arcball is None
-            or event.inaxes is not self.ax
-            or event.xdata is None
-            or event.ydata is None
-        ):
-            return
-        current = self.plot_to_sphere(event.xdata, event.ydata)
-        delta = rotation_between(self.last_arcball, current)
-        self._set_primary_orientation(
-            user_rotation=delta @ self.user_rotation,
-            update_overlay_entries=False,
-        )
-        self.last_arcball = current
-        self._frames.request()
-
-    def on_release(self, event) -> None:
-        if self.press_event is None:
-            return
-        was_dragged = self.dragged
-        drag_mode = self.drag_mode
-        self.press_event = None
-        self.last_arcball = None
-        self.last_drag_pixel = None
-        self.drag_mode = None
-        self.dragged = False
-        self.update_rotation_entries()
-        if self._joint_rotation_enabled():
-            self.update_overlay_rotation_entries()
-        self._frames.cancel()
-        if was_dragged:
-            self.redraw()
-        if was_dragged or event.inaxes is not self.ax:
-            return
-        if event.x is None or event.y is None:
-            return
-
-        candidates = []
-        for layer_index in (0, 1):
-            context = self._layer_context(layer_index)
-            if context is None:
-                continue
-            groups = context[4]
-            if not groups:
-                continue
-            screen_points = self.ax.transData.transform(
-                np.asarray(
-                    [
-                        pole_display_position(group[0])
-                        for group in groups
-                    ],
-                    dtype=float,
-                )
-            )
-            distances = np.hypot(
-                screen_points[:, 0] - event.x,
-                screen_points[:, 1] - event.y,
-            )
-            candidates.extend(
-                (float(distance), layer_index, groups[index])
-                for index, distance in enumerate(distances)
-                if distance <= 14.0
-            )
-        candidates.sort(key=lambda item: (item[0], item[1]))
-        if not candidates:
-            return
-        nearest_distance = candidates[0][0]
-        ambiguous = [
-            candidate
-            for candidate in candidates
-            if candidate[0] - nearest_distance <= 3.0
-        ]
-        if len(ambiguous) > 1:
-            self._show_pole_candidate_menu(ambiguous, event)
-        else:
-            _distance, layer_index, group = candidates[0]
-            self._select_pole_group(layer_index, group)
-
-    def _set_plot_title(self, title):
-        """Keep long translated captions within the plot's allotted width."""
-        self.ax.title.set_fontsize(12)
-        font = self.ax.title.get_fontproperties()
-        renderer = self.canvas.get_renderer()
-        available = max(120., self.ax.get_position().width * self.figure.bbox.width - 16.)
-        lines = []
-        for part in title.split(' · '):
-            line = ''
-            for word in part.split():
-                candidate = f'{line} {word}'.strip()
-                if line and renderer.get_text_width_height_descent(candidate, font, False)[0] > available:
-                    lines.append(line)
-                    line = word
-                else:
-                    line = candidate
-            lines.append(line)
-        self.ax.set_title('\n'.join(lines), pad=12, fontsize=12)
-
     def _build_layout(self):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -2547,8 +1955,11 @@ class CalculatedPolePage(QWidget, PoleUi):
         self.find_hkl_button = self.button(search, 'text.ok', self.find_hkl)
         self.find_hkl_button.setEnabled(False)
         self.label(search, 'pole.hkl_search_hint')
+        self._init_pole_tools(search)
         self.range_section = self.section(controls, 'text.displayed_reflections')
         ranges = self.range_section.content_layout
+        if self._radiation_selector is not None:
+            ranges.addWidget(self._radiation_selector)
         self.range_mode_combo = self.combo(ranges, self.range_mode_var,
                                           [('pole.range_d', 'd'), ('pole.range_two_theta', 'two_theta')],
                                           self.change_range_mode)
@@ -2635,19 +2046,9 @@ class CalculatedPolePage(QWidget, PoleUi):
         self._update_drag_help()
         self.label(controls, value=self.status_var)
         controls.addStretch(1)
-        self.matplotlib_plot = QWidget()
-        plot_layout = QVBoxLayout(self.matplotlib_plot)
-        plot_layout.setContentsMargins(0, 0, 0, 0)
-        self.figure = Figure(figsize=(7.2, 7.2), dpi=100)
-        self.ax = self.figure.add_subplot(111)
-        self.canvas = FigureCanvasQTAgg(self.figure)
-        self.canvas.setMinimumWidth(0)
-        plot_layout.addWidget(self.canvas, 1)
-        self.toolbar = PlotToolbar(self.canvas, self.matplotlib_plot,
-            figure_provider=lambda: self.structure_viewer.figure_for_export(self.figure))
-        plot_layout.addWidget(self.toolbar)
+        self._build_plot()
         self.plot_stack = QStackedWidget()
-        self.plot_stack.addWidget(self.matplotlib_plot)
+        self.plot_stack.addWidget(self.pyqtgraph_plot)
         self.plot_splitter = PolePlotSplitter()
         self.plot_splitter.addWidget(self.plot_stack)
         self.plot_splitter.addWidget(self.structure_viewer)
@@ -2658,6 +2059,11 @@ class CalculatedPolePage(QWidget, PoleUi):
         plot_body = QVBoxLayout(plot_container)
         plot_body.setContentsMargins(0, 0, 0, 0)
         plot_body.addWidget(self.plot_splitter, 1)
+        self.view_label = QLabel()
+        self.view_label.setWordWrap(True)
+        self.view_label.setStyleSheet('font-size: 11pt')
+        self.view_label.setTextFormat(Qt.TextFormat.RichText)
+        plot_body.addWidget(self.view_label)
         self.alignment_footer = QWidget()
         footer_body = QVBoxLayout(self.alignment_footer)
         footer_body.setContentsMargins(2, 2, 2, 2)
@@ -2682,7 +2088,6 @@ class CalculatedPolePage(QWidget, PoleUi):
         footer.addStretch(1)
         self.save_button = self.button(footer, 'text.save_figure', self.save_figure)
         plot_body.addWidget(self.alignment_footer)
-        self.toolbar._actions['save_figure'].setVisible(False)
         splitter.addWidget(plot_container)
         information = QWidget()
         info_layout = QVBoxLayout(information)
@@ -2699,18 +2104,41 @@ class CalculatedPolePage(QWidget, PoleUi):
     def _hkl_fields(self, layout, variables, callback):
         editor = HklEditor(' '.join(str(value.get()) for value in variables))
         for field, variable in zip(editor.fields, variables):
-            bind_value(variable, field.lineEdit(), field.lineEdit().text,
-                       lambda value, field=field: HklEditor.set_index_text(field, value),
-                       field.lineEdit().textChanged)
+            def update(field=field, variable=variable):
+                if field.lineEdit().text() != str(variable.get()):
+                    with QSignalBlocker(field), QSignalBlocker(field.lineEdit()):
+                        HklEditor.set_index_text(field, variable.get())
+            variable.trace_add('write', update)
+            field.lineEdit().textChanged.connect(variable.set)
+            field.valueChanged.connect(lambda value, var=variable: var.set(str(value)))
         editor.returnPressed.connect(callback)
         layout.addWidget(editor)
         return editor
 
+    def _build_plot(self) -> None:
+        plot = PyQtGraphPolePlot(initial_view=self.state.pyqtgraph_view)
+        plot.drag_started.connect(self._pyqtgraph_drag_started)
+        plot.drag_moved.connect(self._pyqtgraph_drag_moved)
+        plot.drag_finished.connect(self._pyqtgraph_drag_finished)
+        plot.plot_clicked.connect(self._pyqtgraph_clicked)
+        plot.context_requested.connect(self._pole_context_menu)
+        plot.palette_changed.connect(self._pyqtgraph_palette_changed)
+        plot.view_box.sigRangeChangedManually.connect(self._remember_pyqtgraph_view)
+        plot.home_button.clicked.connect(self._remember_pyqtgraph_view)
+        # The page's own button saves the figure together with the structure.
+        plot.save_button.hide()
+        self.pyqtgraph_plot = plot
+
+    def export_widgets(self) -> list:
+        """The pole figure, followed by the structure drawing when it is shown."""
+        widgets = [self.pyqtgraph_plot.graphics]
+        viewer = self.structure_viewer
+        if self.show_structure_var.get() and viewer.canvas.scene is not None:
+            widgets.append(viewer.canvas)
+        return widgets
+
     def save_figure(self):
-        if self.plot_renderer == 'pyqtgraph':
-            self.pyqtgraph_plot.save_image()
-        else:
-            self.toolbar.save_figure()
+        save_plot_dialog(self.export_widgets(), "pole_figure.png", parent=self)
 
     def _update_alignment_footer(self):
         if not hasattr(self, 'alignment_selection'):
@@ -2787,8 +2215,7 @@ class CalculatedPolePage(QWidget, PoleUi):
         self.retranslate_controls()
         self._refresh_find_phases()
         self.structure_viewer.retranslate()
-        if self.pyqtgraph_plot is not None:
-            self.pyqtgraph_plot.retranslate()
+        self.pyqtgraph_plot.retranslate()
         # Preserve dynamic phase headings and all numerical/orientation state.
         for section in (self.center_section, self.rotation_section, self.relative_rotation_section):
             source = section.title_source

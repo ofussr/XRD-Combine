@@ -1,5 +1,132 @@
 # Changelog
 
+## 3.0.5
+
+Changes since [3.0.4](#304). The [3.0.5 release](RELEASE_NOTES_3.0.5.md) adds whole-pattern
+refinement and expands the tools for analysing peaks, comparing phases and
+checking a fit. The [worked example](POWDER_REFINEMENT.md#worked-example)
+uses a synthetic ZnO and Al2O3 mixture.
+
+### Powder CIF input
+
+- Read one or multiple scans and crystal structures from a CIF or pdCIF.
+  Resolve links between phases and patterns, including series with different
+  phase sets. Keep each structure's cell, symmetry and atom sites together.
+- Inspect deposited intensities, background, differences, phase fractions and
+  reflection markers in **Project data → View pdCIF profile…**. Keep the
+  deposited values separate from local refinement history.
+- Apply point uncertainties and weight exclusions in both individual and
+  series refinements. Check the wavelength when importing into an occupied tab.
+- Restore scans and phases by source identity in projects and saved tabs.
+  Both built-in projects now use the same synthetic pdCIF pattern. A verified
+  replacement keeps previous copies of the RC1 exercise usable.
+
+### Whole-pattern refinement
+
+- Open **Refinement** from Viewer or assign measurements and phases directly.
+  Each instance has its own radiation, ordered phases, draft settings, plots
+  and calculation history. Restore a fit, duplicate a tab or compare several
+  models of the same measurement.
+- Use Rietveld refinement with atomic CIFs. Use Pawley or Le Bail for a single
+  pattern when only a unit cell is available. An indexed Cell Phase can be
+  linked to a compatible structure in the same basis.
+- Select which parameters to vary or use **Auto-refine** to release groups
+  progressively. Inspect bounds, locked and linked parameters, progress and
+  the reason a step stopped. A failed stage leaves the last accepted fit in
+  place.
+- Calibrate against a standard and reuse a fixed instrumental profile.
+  Model the zero offset, specimen displacement, fixed-slit illumination,
+  wavelength-dependent intensities, angle-dependent widths, split profiles
+  and optional Finger–Cox–Jephcoat axial divergence. Read available optics
+  from XRDML. Instrument files use version 2 and the reader accepts version 1.
+- Add crystallite size, microstrain, symmetry-constrained Stephens broadening,
+  March–Dollase preferred orientation, real spherical harmonics through
+  degree four and an optional spherical Brindley correction.
+- Refine independent atomic coordinates, isotropic or anisotropic displacement
+  parameters and occupancies. Set up parameter links, site totals, vacancies,
+  linear restraints, distances and angles in the interface. Check special
+  positions, site populations and displacement tensors.
+- Fit a series sequentially or jointly. Choose phases and background settings
+  per measurement, share selected parameters or constrain repeat measurements
+  of one mixture to common mass fractions. Inspect individual profiles and
+  trends against row number or a numeric sample variable.
+
+### Composition, diagnostics and export
+
+- Calculate crystalline mass fractions from scale factors, unit-cell masses
+  and volumes. Inspect the Hill–Howard mass balance, raw and corrected
+  fractions, standard uncertainties, parameter correlations, effective rank,
+  active bounds and residual correlations. Separate scan and series statistics.
+- Optionally repeat a single-pattern Rietveld fit from two additional starts
+  and check prediction on withheld intervals. Preserve the primary solution.
+  Low residuals alone do not establish the composition. Systematic deviations
+  in some NiO mixtures remain under investigation. See [validation](VALIDATION.md).
+- Export profiles and parameters as CSV, calculation records as JSON and an
+  eligible refined structure as a new CIF. Open the exported CIF in Structures.
+- Open **Graph export…** in Viewer or **PNG / SVG** in Refinement. Preview
+  phase markers, a magnified interval and hkl labels. A fitted profile can
+  also show the background, difference curve and individual phase contributions.
+- Choose **File → Examples → Refinement** for the starting project or a
+  completed fit with seven restorable stages. Both work offline and open as
+  unsaved copies.
+
+### Peak search, background and indexing
+
+- Assign an axis to two-column scans, including conversion of θ or d to 2θ.
+  Apply Whittaker or Savitzky–Golay smoothing, or edit the Fourier passband
+  and rejected bands on a uniform grid. Choose independently whether search
+  and fitting use smoothed values. Mark fits to smoothed data in the table.
+- Show expected detector frequencies on the power spectrum when XRDML
+  geometry permits. Drag band edges within eight logical pixels of a line.
+  When the scan confirms a repeating signal, recheck possible background
+  steps over cycles and verify candidate peaks against the original points.
+  Optionally check widths against a matching resolution profile.
+- Refine local groups before presenting whole-scan candidates. Fit linked
+  Kα1/Kα2 doublets with shared widths and an adjustable area ratio. Identify
+  likely Kβ peaks separately. Resolve competing spectral matches consistently
+  between peak search and the peak table.
+- Compare primary peaks with the visible phases, review overlaps and
+  unexplained lines, retain accepted hkl assignments and export a CSV report.
+  Refine a selected cell and optional zero shift from assigned peaks. Save a
+  new Cell Phase or a copy of the CIF with the updated cell. The Visser and
+  Boultif–Louër indexing algorithms are unchanged.
+
+### Structures, diffraction and pole figures
+
+- Handle fractional coordinates, rounded special positions, element labels,
+  dummy sites and isotropic or anisotropic displacement data in CIFs. Warn
+  when expanded cell contents disagree with the formula. Verify cell values
+  after writing a refined CIF.
+- Share vectorised systematic-absence and structure-factor calculations across
+  workspaces. Include anomalous scattering for supported preset lines and
+  provide a display toggle. Place radiation controls on the relevant views.
+- Synchronise signed Miller indices across typed input, spin buttons and
+  centring choices. Show the current normal in Structures and calculated pole
+  figures. Explicit planes retain their indices. After a manual rotation the
+  caption shows a simple plane within 2° and its angular error.
+- Keep the grid fixed during rotation and defer hkl label layout until release.
+  Set a rotation axis or trace a zone from the plot or **Locate hkl**. In
+  measured pole figures distinguish values at the lower scale limit from
+  unmeasured cells and choose the colour for values below the limit.
+
+### Files, compatibility and packaging
+
+- Save projects and tabs in schema 8 and read schemas 1–8. Preserve optional
+  records from unfamiliar features and check required capabilities before
+  replacing a project. Earlier readers limited to schema 4 cannot read new
+  saves. Save a separate copy when working across versions.
+- Preserve linked spectral lines, smoothing and accepted results when
+  duplicating a workspace. Refresh Viewer once after a batch import. On
+  project restore, start reflection and 3D calculations after the tabs are
+  in place to avoid an intermittent freeze during loading.
+- Use PyQtGraph throughout the application. Remove the Matplotlib dependency
+  and renderer selector. Existing viewport settings remain readable.
+- Localise Bruker RAW errors and the command-line reader. Use
+  `python -m xrd_workbench.tools.bruker_raw` for metadata, CSV and plots.
+  The former `xrd_workbench.bruker_raw` entry point has been removed.
+- Include both examples and their inputs in PyInstaller packages. The desktop
+  workflow verifies the input checksums and the number of saved stages.
+
 ## 3.0.4
 
 Changes since 3.0.3:

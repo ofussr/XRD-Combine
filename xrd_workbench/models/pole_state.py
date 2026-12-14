@@ -55,7 +55,6 @@ class CalculatedPoleState:
     overlay_opacity: float = 70.0
     overlay_size: float = 100.0
     joint_rotation: bool = False
-    matplotlib_view: tuple[tuple[float, float], tuple[float, float]] | None = None
     pyqtgraph_view: tuple[tuple[float, float], tuple[float, float]] | None = None
 
     def set_primary(self, payload: Any, uid: str | None = None) -> None:
@@ -71,7 +70,7 @@ class CalculatedPoleState:
         self.selected_layer_index = 0
         self.intensity_by_spacing = None
         self.initialized = False
-        self.matplotlib_view = self.pyqtgraph_view = None
+        self.pyqtgraph_view = None
 
     def remove_overlay(self) -> None:
         self.overlay_layer = None
@@ -96,7 +95,7 @@ class CalculatedPoleState:
 
     def _remove_primary(self) -> None:
         layer, promoted_uid = self.overlay_layer, self.overlay_uid
-        matplotlib_view, pyqtgraph_view = self.matplotlib_view, self.pyqtgraph_view
+        pyqtgraph_view = self.pyqtgraph_view
         self.remove_overlay()
         self.set_primary(None)
         if layer is None:
@@ -109,7 +108,7 @@ class CalculatedPoleState:
             layer.colour, layer.opacity_percent, layer.size_percent)
         self.preview.bind(layer.document, promoted_uid)
         self.initialized = layer.initialized
-        self.matplotlib_view, self.pyqtgraph_view = matplotlib_view, pyqtgraph_view
+        self.pyqtgraph_view = pyqtgraph_view
         if getattr(layer.document, 'is_cell_only', False) and self.color_mode == 'intensity':
             self.color_mode = 'uniform'
 
@@ -147,9 +146,11 @@ class ExperimentalPoleState:
     display_mode: str = 'colour'
     scale_mode: str = 'linear'
     fill_colour: str = '#2a788e'
+    # Colour of values strictly below the lower intensity limit: the plot
+    # background (as unmeasured cells) or the first colour of the scale.
+    below_range: str = 'background'
     zoom_factor: float = 1.0
     # Renderer-specific viewports; no widget objects or pixel coordinates.
-    matplotlib_view: tuple[float, float, float, float] | None = None
     pyqtgraph_view: tuple[tuple[float, float], tuple[float, float]] | None = None
 
     def clear_data(self) -> None:
@@ -161,7 +162,7 @@ class ExperimentalPoleState:
         self.scans = []
         self.manual_angles = self.intensity_limits = None
         self.zoom_factor = 1.0
-        self.matplotlib_view = self.pyqtgraph_view = None
+        self.pyqtgraph_view = None
 
     def remove(self, uid):
         if uid in self.source_uids:

@@ -88,6 +88,33 @@ are the quantities that matter.
   model lose weight by Cauchy, points below by soft L1 (threshold 3σ,
   iterative reweighting).
 
+### 3.1 Spectral lines
+
+With **Kα2** checked (2θ axis, Cu or Co), every primary component is a
+doublet:
+
+```
+Voigt(x; c, σ, γ, r) + q · Voigt(x; c₂(c), σ, γ, r),   sin(c₂/2) = (λ₂/λ₁) sin(c/2)
+```
+
+with the user's area ratio `q` (default 0.5). The height, centre, widths
+and asymmetry are those of Kα1; Kα2 adds no parameter. The derivative with
+respect to the centre includes dc₂/dc = (λ₂/λ₁) cos(c/2) / cos(c₂/2). The
+Kα2 line is stored as a linked row (`kind="ka2"`, `linked`), recomputed from
+its parent by every Do Fit. Kβ is never constrained: peak search only marks
+maxima at the Kβ position of a stronger peak, and they stay free
+components (`kind="kb"`).
+
+### 3.2 Smoothing
+
+A measurement axis may carry `SmoothingSettings` (Whittaker, Savitzky–Golay
+or Fourier band mask; `services.smoothing`). The measured points are not
+changed. With `search` (default) peak search finds maxima on the smoothed
+curve; its threshold is 5 σ of the noise left on that curve, and profiles are
+fitted to the measured points. With `fit` (off by default) Do Fit refines
+against the smoothed values and marks the components `smoothed`: the points
+are then correlated and the reported errors are understated.
+
 ## 4. User actions
 
 ### 4.1 Drawing a peak → ✓
@@ -123,7 +150,11 @@ or an explicit background recalculation.
 **Search whole scan…** works independently of the visible plot range. It
 proposes resolved maxima from overlapping local windows with the same
 temporary background estimator, and accounts for already accepted steps.
-There is no six-peak limit. The review table shows position and estimated
+It then fits Voigt profiles in local groups, using nearby samples to constrain
+the wings. Each component keeps its own centre bounds. The local fit uses the
+accepted background when available, otherwise a temporary estimate. A group
+whose fit fails retains its original candidates. There is no six-peak limit
+over the complete scan. The review table shows position and estimated
 height in source measurement units. While the review is open, checked
 candidates are marked on the measured curve and its current row is
 highlighted if checked. The plot remains available for zoom and pan.
@@ -234,6 +265,11 @@ finished but before it is applied; edits of fill and hkl are kept.
 
 ## 6. Saving a project
 
+Session schema 7 adds the below-limit colour choice of experimental pole
+figures; nothing in fitting changes. Session schema 6 adds each axis's smoothing settings and the `smoothed`
+mark of components. Schema 5 adds the spectral-line settings of each
+measurement axis and linked Kα2 rows; files of schemas 2–4 open with the
+lines off, files of schemas 2–5 without smoothing.
 Session schema 4 saves component parameters, their
 uncertainties, width limit, state (prepared / refined), asymmetry and the
 asymmetry ban, level hints; background — spacing, spline knots and
@@ -261,7 +297,6 @@ given background shape (for example an exponential for air scattering).
 
 ## 8. Not included
 
-- Kα1/Kα2 separation inside one component.
 - A component cut by a filter edge. On scan LB067 the hump at 13.8–20° ends
   exactly at the Ni filter edge: neither a symmetric nor an asymmetric profile
   describes this cut-off, and the background sags before the step. A local

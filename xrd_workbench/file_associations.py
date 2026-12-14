@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 
-ASSOCIATION_SUFFIXES = (".xrdml", ".raw", ".xy", ".cif")
+ASSOCIATION_SUFFIXES = (".xrdml", ".raw", ".xy", ".cif", ".pdcif")
 PROG_ID = "XRDCombine.File"
 CLASSES_ROOT = r"Software\Classes"
 

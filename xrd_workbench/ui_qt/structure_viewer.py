@@ -37,6 +37,7 @@ from unit_cell_gui import DisplayOptions, StyleOverrides
 from ..models.structures_state import StructureViewState
 from .structure_canvas_state import StatefulCrystalCanvas
 from .hkl_editor import HklEditor
+from .orientation_label import view_caption
 from .pole_state_binding import state_property
 
 from ..atom_styles import atom_colour
@@ -53,7 +54,7 @@ from ..services.structure_scene import (
 )
 from .unit_cell_adapter import unit_cell_scene, user_rotation_from_display
 from .structure_preparation import StructurePreparation
-from .viewer_page import CollapsibleSection
+from .collapsible import CollapsibleSection
 
 
 def _compact(widget: QWidget) -> None:
@@ -97,6 +98,8 @@ class StructureViewerPage(QWidget):
         self.atom_element_rows: dict[str, tuple] = {}
         self.polyhedron_site_rows: dict[str, tuple] = {}
         self.polyhedron_group_rows: dict[str, tuple] = {}
+        self.view_label = None
+        self._automatic_view = False
         self._build_ui(export_images)
         self.retranslate()
         self._restore_controls()
@@ -272,7 +275,10 @@ class StructureViewerPage(QWidget):
             preview_layout.setContentsMargins(0, 0, 0, 0)
             preview_layout.addWidget(self.canvas, 1)
             export_row = QHBoxLayout()
-            export_row.addStretch()
+            self.view_label = QLabel()
+            self.view_label.setWordWrap(True)
+            self.view_label.setStyleSheet('font-size: 11pt')
+            export_row.addWidget(self.view_label, 1)
             for format_name in ("png", "svg"):
                 button = QPushButton()
                 button.clicked.connect(
@@ -318,7 +324,7 @@ class StructureViewerPage(QWidget):
             layout.addWidget(label, 0, column)
             field = QDoubleSpinBox()
             field.setRange(-360000.0, 360000.0)
-            field.setDecimals(3)
+            field.setDecimals(5)
             field.setSingleStep(1.0)
             field.setAlignment(Qt.AlignmentFlag.AlignCenter)
             _compact(field)
@@ -485,6 +491,7 @@ class StructureViewerPage(QWidget):
         self._loading_structure = False
         self._structure_error = None
         self.crystal = crystal
+        self._automatic_view = not np.array_equal(self.user_rotation, np.eye(3))
         self.geometry_scene = prepared.geometry
         self.scene = prepared.scene
         self._restore_controls()
@@ -525,6 +532,8 @@ class StructureViewerPage(QWidget):
         self.path_label.setText(tr("text.no_cif_loaded"))
         self.info_label.clear()
         self.orientation_info.clear()
+        if self.view_label is not None:
+            self.view_label.clear()
         self.atom_tree.clear()
         self.polyhedron_tree.clear()
         self.atom_component_rows.clear()
@@ -968,6 +977,15 @@ class StructureViewerPage(QWidget):
         else:
             text = tr("qt.orientation_direction_base", direction=self.view_name)
         self.orientation_info.setText(text)
+        self._update_view_label()
+
+    def _update_view_label(self):
+        if self.view_label is None or self.crystal is None:
+            return
+        tool = not self._automatic_view
+        explicit = self.center_hkl if tool and (self.view_name == 'hkl' or self.view_name.endswith('*')) else None
+        self.view_label.setText(view_caption(self.crystal, self.user_rotation @ self.base_rotation,
+                                             explicit=explicit, tool=tool))
 
     def apply_center(self) -> None:
         if self.crystal is None:
@@ -1021,6 +1039,8 @@ class StructureViewerPage(QWidget):
         self.redraw()
 
     def _update_angles(self) -> None:
+        self._automatic_view |= not np.array_equal(self.user_rotation, np.eye(3))
+        self._update_view_label()
         for field, angle in zip(self.absolute_inputs, matrix_to_euler(self.user_rotation)):
             field.blockSignals(True)
             field.setValue(0.0 if abs(angle) < 5e-10 else angle)
@@ -1028,6 +1048,7 @@ class StructureViewerPage(QWidget):
 
     def reset_rotation(self) -> None:
         self.user_rotation = np.eye(3)
+        self._automatic_view = False
         for field in self.relative_inputs:
             field.setValue(0.0)
         self._update_angles()
@@ -1037,6 +1058,9 @@ class StructureViewerPage(QWidget):
     def orientation_from_canvas(self, orientation: np.ndarray) -> None:
         if self.crystal is None:
             return
+        if np.array_equal(orientation, pole_display_orientation(self.user_rotation @ self.base_rotation)):
+            return
+        self._automatic_view = True
         self.user_rotation = user_rotation_from_display(
             orientation,
             self.base_rotation,

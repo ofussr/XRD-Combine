@@ -13,7 +13,7 @@ class FullPeakSearchDialog(QDialog):
     preview_changed = Signal()
 
     def __init__(self, dataset: str, axis_name: str, centers: list[float],
-                 heights: list[float], parent=None):
+                 heights: list[float], parent=None, *, lines: list[str] | None = None):
         super().__init__(parent)
         self.setWindowTitle(localised(
             "Peaks across the full scan", "Pics sur tout le balayage", "Пики по всему диапазону",
@@ -39,11 +39,12 @@ class FullPeakSearchDialog(QDialog):
         select_all.setTristate(False)
         select_all.setChecked(True)
         layout.addWidget(select_all)
-        table = self.table = QTableWidget(len(centers), 3)
+        table = self.table = QTableWidget(len(centers), 3 if lines is None else 4)
         table.setHorizontalHeaderLabels([
             tr("text.add"),
             f'{localised("Center", "Centre", "Положение")} ({axis_name})',
             localised("Estimated height", "Hauteur estimée", "Оценка высоты"),
+            *([] if lines is None else [tr("text.line")]),
         ])
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -60,6 +61,8 @@ class FullPeakSearchDialog(QDialog):
             table.setItem(row, 0, check)
             table.setItem(row, 1, QTableWidgetItem(locale.toString(center, "g", 8)))
             table.setItem(row, 2, QTableWidgetItem(locale.toString(height, "g", 5)))
+            if lines is not None:
+                table.setItem(row, 3, QTableWidgetItem(lines[row]))
         layout.addWidget(table)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         add = buttons.addButton(

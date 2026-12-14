@@ -90,12 +90,37 @@ def clone_scan(scan: Scan1D, *, name: str | None = None) -> Scan1D:
     )
 
 
-def assign_text_axis(scan: Scan1D, axis_name: str, *, assumed: bool = False) -> None:
-    """Assign a meaning to a text column without inventing extra coordinates."""
+def assign_text_axis(scan: Scan1D, axis_name: str, *, assumed: bool = False,
+                     wavelength: float | None = None) -> None:
+    """Assign a meaning to a text column.
+
+    An angle keeps the column as it is. θ and d also get the 2θ they stand
+    for (d with ``wavelength``, in Å), which becomes the active axis: the
+    Viewer works in 2θ and shows it as θ or d on request.
+    """
 
     if scan.metadata.get("format") != "XY":
         raise XRDDataError("scan_text_axis_only")
-    old_axis = scan.metadata["axes"][scan.axis_name]
-    scan.metadata["axes"] = {axis_name: old_axis.copy()}
+    axes = scan.metadata["axes"]
+    column = np.asarray(axes.get(scan.metadata.get("text_column_axis", scan.axis_name),
+                                 axes[scan.axis_name]), dtype=float).copy()
+    if axis_name == "d":
+        if wavelength is None or not (np.isfinite(wavelength) and wavelength > 0):
+            raise XRDDataError("scan_d_needs_wavelength")
+        argument = wavelength / (2.0 * column)
+        if np.any(~np.isfinite(argument) | (argument <= 0) | (argument >= 1)):
+            raise XRDDataError("scan_d_out_of_range", wavelength=f"{wavelength:g}")
+        two_theta = np.degrees(2.0 * np.arcsin(argument))
+        new_axes, active = {"d": column, "2Theta": two_theta}, "2Theta"
+    elif axis_name == "Theta":
+        new_axes, active = {"Theta": column, "2Theta": 2.0 * column}, "2Theta"
+    else:
+        new_axes, active = {axis_name: column}, axis_name
+    scan.metadata["axes"] = new_axes
+    scan.metadata["text_column_axis"] = axis_name
     scan.metadata["axis_assumed"] = assumed
-    scan.use_axis(axis_name)
+    if axis_name == "d":
+        scan.metadata["d_wavelength"] = float(wavelength)
+    else:
+        scan.metadata.pop("d_wavelength", None)
+    scan.use_axis(active)

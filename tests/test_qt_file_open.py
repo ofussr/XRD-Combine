@@ -59,7 +59,7 @@ def test_drop_rejects_sessions_directories_and_remote_urls(ui, invalid):
     if invalid == "folder":
         path.mkdir()
     else:
-        path.write_text("{}")
+        path.write_text("{}", encoding="utf-8")
     data = mime([path])
     if invalid == "remote":
         data.setUrls([QUrl("https://example.com/measurement.xy")])

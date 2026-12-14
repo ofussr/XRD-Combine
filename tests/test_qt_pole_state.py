@@ -1,7 +1,6 @@
-"""Recreate native pole adapters from project state in either renderer."""
+"""Recreate native pole adapters from project state."""
 import numpy as np
 import pytest
-from matplotlib.backend_bases import MouseEvent
 
 from qt_test_support import PYSIDE_AVAILABLE, QApplication
 from qt_workbench_harness import ui
@@ -29,8 +28,7 @@ def add_phase(ui, name):
 def recreate(ui):
     from xrd_workbench.ui_qt.pole_figures import PolesPage
     original = ui.window.pages[POLES]
-    fresh = PolesPage(ui.store, original.radiation_settings, original.file_service,
-                      plot_renderer_controller=ui.window.plot_renderer_controller)
+    fresh = PolesPage(ui.store, original.radiation_settings, original.file_service)
     fresh.resize(1180, 820)
     fresh.show()
     ui.app.processEvents()
@@ -45,11 +43,9 @@ def dispose(ui, page):
     ui.app.processEvents()
 
 
-@pytest.mark.parametrize('renderer', ['matplotlib', 'pyqtgraph'])
-def test_calculated_recreation_restores_geometry_styles_ranges_and_tab(ui, renderer):
+def test_calculated_recreation_restores_geometry_styles_ranges_and_tab(ui):
     first = add_phase(ui, 'primary')
     second = add_phase(ui, 'overlay')
-    ui.window.change_plot_renderer(renderer)
     workspace = ui.window.pages[POLES]
     page = workspace.calculated
     page.h_var.set('1'); page.k_var.set('1'); page.l_var.set('1')
@@ -102,11 +98,9 @@ def test_calculated_recreation_restores_geometry_styles_ranges_and_tab(ui, rende
         dispose(ui, fresh)
 
 
-@pytest.mark.parametrize('renderer', ['matplotlib', 'pyqtgraph'])
-def test_experimental_recreation_keeps_manual_angles_limits_samples_and_zoom(ui, renderer):
+def test_experimental_recreation_keeps_manual_angles_limits_samples_and_zoom(ui):
     raw = ui.store.add_pole_document('scan.raw', raw_fixture())
     ui.store.assign(raw.uid, POLES)
-    ui.window.change_plot_renderer(renderer)
     page = ui.window.pages[POLES].experimental
     page.first_angle.set('5'); page.angle_step.set('10')
     page.lower_limit.set('2'); page.upper_limit.set('18')
@@ -114,16 +108,10 @@ def test_experimental_recreation_keeps_manual_angles_limits_samples_and_zoom(ui,
     page.fill_colour.set('#cc5566')
     page.draw_pole_figure()
     measurement = page.measurement
-    if renderer == 'matplotlib':
-        x, y = page.plot_axis.transData.transform((0.3, 15))
-        page.on_plot_scroll(MouseEvent('scroll_event', page.canvas, x, y, button='up'))
-        expected_view = page.state.matplotlib_view
-        assert expected_view is not None
-    else:
-        page.pyqtgraph_plot.view_box.setRange(xRange=(-12, 12), yRange=(-12, 12), padding=0)
-        page.pyqtgraph_plot._report_zoom()
-        expected_view = page.state.pyqtgraph_view
-        assert expected_view is not None
+    page.pyqtgraph_plot.view_box.setRange(xRange=(-12, 12), yRange=(-12, 12), padding=0)
+    page.pyqtgraph_plot._report_zoom()
+    expected_view = page.state.pyqtgraph_view
+    assert expected_view is not None
     fresh = recreate(ui)
     try:
         restored = fresh.experimental
@@ -135,40 +123,22 @@ def test_experimental_recreation_keeps_manual_angles_limits_samples_and_zoom(ui,
         assert restored.fill_colour.get() == '#cc5566'
         np.testing.assert_array_equal(restored.displayed_radii, [5, 15, 25])
         np.testing.assert_array_equal(restored.displayed_scans[0][1], [1, 2, 3, 4])
-        if renderer == 'matplotlib':
-            assert restored.state.matplotlib_view == expected_view
-            base_x, base_y, base_w, base_h = restored.base_plot_position
-            position = restored.plot_axis.get_position(original=True).bounds
-            assert position == pytest.approx((base_x+expected_view[0]*base_w, base_y+expected_view[1]*base_h,
-                                              expected_view[2]*base_w, expected_view[3]*base_h))
-        else:
-            assert_aspect_locked_view(restored.pyqtgraph_plot.view_box.viewRange(), expected_view)
+        assert_aspect_locked_view(restored.pyqtgraph_plot.view_box.viewRange(), expected_view)
         assert fresh.tabs.currentIndex() == 0
     finally:
         dispose(ui, fresh)
 
 
-@pytest.mark.parametrize('renderer', ['matplotlib', 'pyqtgraph'])
-def test_calculated_navigation_survives_recreation(ui, renderer):
+def test_calculated_navigation_survives_recreation(ui):
     add_phase(ui, 'primary')
-    ui.window.change_plot_renderer(renderer)
     page = ui.window.pages[POLES].calculated
-    if renderer == 'matplotlib':
-        page.ax.set_xlim(-.4, .6); page.ax.set_ylim(-.3, .7)
-        expected = page.state.matplotlib_view
-    else:
-        page.pyqtgraph_plot.view_box.setRange(xRange=(-.4, .6), yRange=(-.3, .7), padding=0)
-        page.pyqtgraph_plot.view_box.sigRangeChangedManually.emit([True, True])
-        expected = page.state.pyqtgraph_view
+    page.pyqtgraph_plot.view_box.setRange(xRange=(-.4, .6), yRange=(-.3, .7), padding=0)
+    page.pyqtgraph_plot.view_box.sigRangeChangedManually.emit([True, True])
+    expected = page.state.pyqtgraph_view
     fresh = recreate(ui)
     try:
         restored = fresh.calculated
-        actual = ((restored.ax.get_xlim(), restored.ax.get_ylim()) if renderer == 'matplotlib'
-                  else restored.pyqtgraph_plot.view_box.viewRange())
-        if renderer == "matplotlib":
-            np.testing.assert_allclose(actual, expected)
-        else:
-            assert_aspect_locked_view(actual, expected)
+        assert_aspect_locked_view(restored.pyqtgraph_plot.view_box.viewRange(), expected)
     finally:
         dispose(ui, fresh)
 
@@ -251,3 +221,22 @@ def test_single_phase_color_mode_and_changed_radiation_restore_without_resetting
             assert reflection.two_theta == pytest.approx(fresh.crystal.two_theta(reflection.hkl, .8))
     finally:
         dispose(ui, fresh)
+
+
+def test_pole_tools_belong_to_one_tab_and_follow_phase_lifetime(ui):
+    from xrd_workbench.services.sessions import snapshot
+    from xrd_workbench.models.radiation import RadiationSettings
+    doc = add_phase(ui, 'sample')
+    page = ui.window.pages[POLES].calculated
+    page.set_axis(0, (1, 0, 0))
+    page.add_zone_pole(0, (1, 0, 0))
+    page.add_zone_pole(0, (0, 0, 1))
+    other = ui.window.create_workspace(POLES, duplicate=True)
+    other_page = ui.window.pages[other].calculated
+    assert other_page.rotation_axis is None and not other_page.zone_poles
+    assert page.rotation_axis and page.zone_check.isChecked()
+    saved = snapshot(ui.store, RadiationSettings(), ui.root / 'session.xrdproject')
+    assert all('rotation_axis' not in str(tab) and 'zone_poles' not in str(tab) for tab in saved['tabs'])
+    ui.store.remove(doc.uid)
+    assert page.rotation_axis is None and not page.zone_poles
+    assert page.view_label.isHidden()

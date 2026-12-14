@@ -61,6 +61,9 @@ def test_duplicate_and_new_preserve_distinct_owners(project, kind):
     elif kind == POLES:
         duplicate.state.calculated.user_rotation[0, 0] = 9
         assert original.state.calculated.user_rotation[0, 0] != 9
+    elif kind == 'rietveld':
+        duplicate.state.x_shift = .05
+        assert original.state.x_shift == 0.
     else:
         duplicate.state.calculated.targets['hkl'] = (3, 2, 1)
         assert original.state.calculated.targets['hkl'] != (3, 2, 1)
@@ -87,8 +90,8 @@ def test_local_replace_replay_reset_and_unassign(project, tmp_path):
     store.active_instance = third.uid
     path = tmp_path/'multiple.xrdproject'
     write_session(path, store, store.instance(VIEWER).radiation)
-    data = json.loads(path.read_text())
-    assert data['schema_version'] == 4
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data['schema_version'] == 8
     assert len({doc['uid'] for doc in data['documents']}) == len(store.documents)
     restored = load_session(path, service).store
     assert list(restored.instances) == list(store.instances)
@@ -144,7 +147,7 @@ def test_bad_instance_manifest_is_rejected_before_source_loading(project, tmp_pa
     else:
         data['tabs'][0]['radiation']['fields']['profile_key'] = 'invalid'
     path = tmp_path/'bad.xrdproject'
-    path.write_text(json.dumps(data))
+    path.write_text(json.dumps(data), encoding="utf-8")
     with pytest.raises(SessionFormatError):
         load_session(path, service)
 
@@ -153,7 +156,7 @@ def test_bad_instance_manifest_is_rejected_before_source_loading(project, tmp_pa
 def test_real_302_files_migrate_and_resave(tmp_path, name):
     root = Path(__file__).parent/'fixtures'/'sessions_v1'
     loaded = load_session(root/name, files())
-    assert len(loaded.store.instances) == 4
+    assert len(loaded.store.instances) == len(WORKSPACES)
     for instance in loaded.store.instances.values():
         assert instance.radiation.profile_key == 'co_ka12'
     loaded.store.instance(VIEWER).radiation.select_preset('cu_ka1')
@@ -161,7 +164,7 @@ def test_real_302_files_migrate_and_resave(tmp_path, name):
     target = tmp_path/name
     scope = 'project' if loaded.scope == 'project' else loaded.scope
     write_session(target, loaded.store, loaded.radiation, scope=scope)
-    assert json.loads(target.read_text())['schema_version'] == 4
+    assert json.loads(target.read_text(encoding="utf-8"))['schema_version'] == 8
     reopened = load_session(target, files())
     if scope == 'project':
         assert reopened.store.active_instance == POLES

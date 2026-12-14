@@ -11,10 +11,8 @@ if PYSIDE_AVAILABLE:
     from xrd_workbench.ui_qt.viewer_page import ViewerPage
 
 
-def recreate(ui, renderer):
-    page = ViewerPage(ui.store, ui.viewer.radiation_settings,
-                      plot_renderer_controller=ui.window.plot_renderer_controller)
-    page.set_plot_renderer(renderer)
+def recreate(ui):
+    page = ViewerPage(ui.store, ui.viewer.radiation_settings)
     page.show()
     ui.app.processEvents()
     return page
@@ -29,13 +27,11 @@ def dispose(ui, page):
     ui.app.processEvents()
 
 
-@pytest.mark.parametrize('renderer', ['matplotlib', 'pyqtgraph'])
-def test_recreated_viewer_restores_order_axis_selection_and_controls(ui, renderer):
+def test_recreated_viewer_restores_order_axis_selection_and_controls(ui):
     scale = "linear"
     a = add_scan(ui, name='first')
     b = add_scan(ui, name='second')
     viewer = ui.viewer
-    viewer.set_plot_renderer(renderer)
     state = ui.store.viewer
     state.items[a.uid].visible = False
     state.items[a.uid].colour = '#aa3366'
@@ -51,7 +47,7 @@ def test_recreated_viewer_restores_order_axis_selection_and_controls(ui, rendere
     viewer.replace_result_radio.setChecked(True)
     viewer._set_limits((44, 47), (2, 50))
     expected = state.plot.viewport
-    fresh = recreate(ui, renderer)
+    fresh = recreate(ui)
     try:
         assert fresh.viewer_state is state
         assert list(fresh.items) == [b.uid, a.uid]
@@ -72,16 +68,14 @@ def test_recreated_viewer_restores_order_axis_selection_and_controls(ui, rendere
         dispose(ui, fresh)
 
 
-@pytest.mark.parametrize('renderer', ['matplotlib', 'pyqtgraph'])
 @pytest.mark.parametrize('scale', ['linear', 'log', 'sqrt', 'square'])
-def test_recreated_viewport_preserves_display_coordinates_in_each_scale(ui, renderer, scale):
+def test_recreated_viewport_preserves_display_coordinates_in_each_scale(ui, scale):
     add_scan(ui)
     viewer = ui.viewer
-    viewer.set_plot_renderer(renderer)
     viewer.scale_combo.setCurrentIndex(viewer.scale_combo.findData(scale))
     viewer._set_limits((44, 47), (2, 50))
     expected = ui.store.viewer.plot.viewport
-    fresh = recreate(ui, renderer)
+    fresh = recreate(ui)
     try:
         assert fresh.scale_combo.currentData() == scale
         x, y = fresh._active_scan_limits()
@@ -91,14 +85,12 @@ def test_recreated_viewport_preserves_display_coordinates_in_each_scale(ui, rend
         dispose(ui, fresh)
 
 
-@pytest.mark.parametrize('renderer', ['matplotlib', 'pyqtgraph'])
-def test_recreated_phase_controls_use_model_ranges_orientation_and_reference(ui, renderer):
+def test_recreated_phase_controls_use_model_ranges_orientation_and_reference(ui):
     first = add_scan(ui, name='first')
     second = add_scan(ui, name='second')
     doc = add_phase(ui)
     settle(ui)
     viewer = ui.viewer
-    viewer.set_plot_renderer(renderer)
     controls = viewer.phase_scan_controls
     controls.reference_combo.setCurrentIndex(controls.reference_combo.findData(second.uid))
     controls.mode_combo.setCurrentIndex(controls.mode_combo.findData('phi'))
@@ -118,7 +110,7 @@ def test_recreated_phase_controls_use_model_ranges_orientation_and_reference(ui,
     viewer.x_max_edit.setText('180')
     viewer.apply_limits()
     expected = ui.store.viewer.plot.viewport
-    fresh = recreate(ui, renderer)
+    fresh = recreate(ui)
     try:
         geometry = fresh.phase_scan_controls.geometry()
         assert geometry.bounds('chi') == (44.5, 45.5)
@@ -147,7 +139,7 @@ def test_unfinished_and_invalid_inputs_do_not_overwrite_model(ui):
     assert ui.store.viewer.phase_scan.angles[key]['chi'] == accepted
     assert ui.store.viewer.phase_scan.orientation(phase.uid) == PhaseOrientation()
     assert not displayed_rows(ui, phase)
-    fresh = recreate(ui, ui.viewer.plot_renderer)
+    fresh = recreate(ui)
     try:
         assert fresh.phase_scan_controls.geometry().bounds('chi') == (accepted.low, accepted.high)
         assert fresh.phase_scan_controls.surface_edit.text() == '0 0 1'
@@ -155,8 +147,7 @@ def test_unfinished_and_invalid_inputs_do_not_overwrite_model(ui):
         dispose(ui, fresh)
 
 
-@pytest.mark.parametrize('renderer', ['matplotlib', 'pyqtgraph'])
-def test_independent_phase_panel_viewport_survives_recreation(ui, renderer):
+def test_independent_phase_panel_viewport_survives_recreation(ui):
     add_scan(ui, axis='2Theta', metadata=False)
     add_phase(ui)
     controls = ui.viewer.phase_scan_controls
@@ -165,12 +156,11 @@ def test_independent_phase_panel_viewport_survives_recreation(ui, renderer):
         set_angle(controls, key, value - .1, value + .1)
     settle(ui)
     viewer = ui.viewer
-    viewer.set_plot_renderer(renderer)
     assert not viewer._axes_linked
     viewer._set_limits((20, 40), (1, 10))
     viewer._set_phase_x_limits((50, 150))
     expected = ui.store.viewer.plot.phase_viewport
-    fresh = recreate(ui, renderer)
+    fresh = recreate(ui)
     try:
         assert fresh._active_scan_limits()[0] == pytest.approx((20, 40))
         assert fresh._active_phase_limits()[0] == pytest.approx(expected.x)
@@ -195,22 +185,16 @@ def test_replaced_inactive_measurement_does_not_keep_old_invalid_draft(ui):
     assert controls.geometry().bounds('chi') == pytest.approx((59.9, 60.1))
 
 
-@pytest.mark.parametrize('renderer', ['matplotlib', 'pyqtgraph'])
-def test_d_spacing_and_mouse_navigation_use_project_state(ui, renderer):
+def test_d_spacing_and_mouse_navigation_use_project_state(ui):
     add_scan(ui, axis='2Theta', metadata=False)
     viewer = ui.viewer
-    viewer.set_plot_renderer(renderer)
     viewer.x_display_combo.setCurrentIndex(viewer.x_display_combo.findData('d'))
     viewer.display_wavelength_combo.setCurrentIndex(2)
     wavelength = viewer.viewer_state.plot.display_wavelength
     # Direct range changes exercise the same callbacks as dragging/zooming.
-    if renderer == 'matplotlib':
-        viewer.scan_axis.set_xlim(1, 3)
-        viewer.scan_axis.set_ylim(1, 10)
-    else:
-        viewer.pyqtgraph_plot.set_scan_range((1, 3), (1, 10))
+    viewer.pyqtgraph_plot.set_scan_range((1, 3), (1, 10))
     assert viewer.viewer_state.plot.viewport.x == pytest.approx((1, 3))
-    fresh = recreate(ui, renderer)
+    fresh = recreate(ui)
     try:
         assert fresh.x_display_combo.currentData() == 'd'
         assert fresh.viewer_state.plot.display_wavelength == wavelength

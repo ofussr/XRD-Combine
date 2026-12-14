@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 import json
 from pathlib import Path
 import sys
@@ -28,13 +27,10 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
-from .plot_toolbar import PlotToolbar
 from .pyqtgraph_viewer import PyQtGraphViewerPlot
 from .plot_export import plot_image
-from matplotlib.figure import Figure
 
-from ..bruker_raw import read_bruker_raw
+from ..io.bruker_raw import read_bruker_raw
 from ..io import read_scan_file
 from ..localization import localised, tr
 from ..models.scan import Scan1D, clone_scan
@@ -103,30 +99,11 @@ class ComparisonPlotDialog(QDialog):
         self.resize(900, 650)
 
         root = QVBoxLayout(self)
-        self.figure = None
-        self.axis = None
-        self.canvas = None
-        self.toolbar = None
-        self.plot = None
-        if page.plot_renderer == "pyqtgraph":
-            self.plot = PyQtGraphViewerPlot(self)
-            self.plot.save_filename = "comparison.png"
-            self.plot.reset_requested.connect(self.reset_view)
-            self.plot.settings_changed.connect(self._redraw_pyqtgraph)
-            root.addWidget(self.plot, 1)
-        else:
-            self.figure = Figure(figsize=(6, 4), dpi=100)
-            self.figure.subplots_adjust(
-                left=0.1,
-                right=0.97,
-                top=0.96,
-                bottom=0.12,
-            )
-            self.axis = self.figure.add_subplot(111)
-            self.canvas = FigureCanvasQTAgg(self.figure)
-            root.addWidget(self.canvas, 1)
-            self.toolbar = PlotToolbar(self.canvas, self)
-            root.addWidget(self.toolbar)
+        self.plot = PyQtGraphViewerPlot(self)
+        self.plot.save_filename = "comparison.png"
+        self.plot.reset_requested.connect(self.reset_view)
+        self.plot.settings_changed.connect(self._redraw_pyqtgraph)
+        root.addWidget(self.plot, 1)
 
         controls = QHBoxLayout()
         self.x_min = QLineEdit()
@@ -155,21 +132,11 @@ class ComparisonPlotDialog(QDialog):
         root.addLayout(controls)
 
         self.y_mode = str(assembly.view.get("ymode", "log"))
-        if self.plot is not None:
-            self.page.plot_assembly_pyqtgraph(
-                self.plot,
-                assembly,
-                assembly.view,
-            )
-        else:
-            self.page.plot_assembly(self.axis, assembly, assembly.view)
-            self.canvas.draw_idle()
+        self.page.plot_assembly_pyqtgraph(self.plot, assembly, assembly.view)
         self._sync_limit_edits()
 
     def _current_limits(self) -> tuple[tuple[float, float], tuple[float, float]]:
-        if self.plot is not None:
-            return self.plot.physical_scan_limits()
-        return tuple(self.axis.get_xlim()), tuple(self.axis.get_ylim())
+        return self.plot.physical_scan_limits()
 
     def _sync_limit_edits(self) -> None:
         current_x, current_y = self._current_limits()
@@ -179,8 +146,6 @@ class ComparisonPlotDialog(QDialog):
         self.y_max.setText(f"{current_y[1]:.6g}")
 
     def _redraw_pyqtgraph(self) -> None:
-        if self.plot is None:
-            return
         x_limits, y_limits = self._current_limits()
         self.page.plot_assembly_pyqtgraph(
             self.plot,
@@ -194,8 +159,6 @@ class ComparisonPlotDialog(QDialog):
         )
 
     def reset_view(self) -> None:
-        if self.plot is None:
-            return
         self.page.plot_assembly_pyqtgraph(
             self.plot,
             self.assembly,
@@ -228,15 +191,7 @@ class ComparisonPlotDialog(QDialog):
                 ),
             )
             return
-        if self.plot is not None:
-            self.plot.set_scan_range(
-                (values[0], values[1]),
-                (values[2], values[3]),
-            )
-        else:
-            self.axis.set_xlim(values[0], values[1])
-            self.axis.set_ylim(values[2], values[3])
-            self.canvas.draw_idle()
+        self.plot.set_scan_range((values[0], values[1]), (values[2], values[3]))
 
     def toggle_y_mode(self) -> None:
         modes = ("linear", "log", "exp", "square")
@@ -248,11 +203,7 @@ class ComparisonPlotDialog(QDialog):
             "xlim": x_limits,
             "ylim": y_limits,
         }
-        if self.plot is not None:
-            self.page.plot_assembly_pyqtgraph(self.plot, self.assembly, view)
-        else:
-            self.page.plot_assembly(self.axis, self.assembly, view)
-            self.canvas.draw_idle()
+        self.page.plot_assembly_pyqtgraph(self.plot, self.assembly, view)
         self._sync_limit_edits()
 
     def save_and_close(self) -> None:
@@ -274,8 +225,6 @@ class ComparisonPlotDialog(QDialog):
         self.page.refresh_gallery()
 
     def closeEvent(self, event) -> None:
-        if self.figure is not None:
-            self.figure.clear()
         self.page.viewer_dialogs.discard(self)
         super().closeEvent(event)
 
@@ -289,17 +238,11 @@ class ComparisonPage(QWidget):
         *,
         on_send_viewer: Callable[[Scan1D], None] | None = None,
         on_send_correction: Callable[[Scan1D], None] | None = None,
-        plot_renderer_controller=None,
     ) -> None:
         super().__init__(parent)
         self.on_send_viewer = on_send_viewer
         self.on_send_correction = on_send_correction
-        self.plot_renderer_controller = plot_renderer_controller
-        self.plot_renderer = (
-            plot_renderer_controller.mode
-            if plot_renderer_controller is not None
-            else "matplotlib"
-        )
+        self.plot_renderer = "pyqtgraph"
         self.comparison_state = ComparisonWorkspace()
         self.items = self.comparison_state.items
         self.groups = self.comparison_state.groups
@@ -315,7 +258,6 @@ class ComparisonPage(QWidget):
         self.drag_start = None
         self.drag_moved = False
         self.reset_counter = 0
-        self.gallery_figures: list[Figure] = []
         self.gallery_plots: dict[int, PyQtGraphViewerPlot] = {}
         self.gallery_frames: list[QFrame] = []
         self.viewer_dialogs: set[ComparisonPlotDialog] = set()
@@ -331,19 +273,6 @@ class ComparisonPage(QWidget):
 
         self._build_ui()
         self._load_default_substrates()
-        if self.plot_renderer_controller is not None:
-            self.plot_renderer_controller.changed.connect(self.set_plot_renderer)
-
-    def set_plot_renderer(self, mode: str) -> None:
-        if mode not in {"matplotlib", "pyqtgraph"}:
-            raise ValueError(mode)
-        if mode == self.plot_renderer:
-            return
-        self.plot_renderer = mode
-        for dialog in tuple(self.viewer_dialogs):
-            dialog.close()
-        if self.tabs.currentIndex() == 1:
-            self.refresh_gallery()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -508,7 +437,7 @@ class ComparisonPage(QWidget):
     @staticmethod
     def _supported_filter() -> str:
         return (
-            "XRD (*.xrdml *.xml *.raw *.xy *.txt *.dat *.csv);;"
+            "XRD (*.xrdml *.xml *.raw *.xy *.txt *.dat *.csv *.cif *.pdcif);;CIF (*.cif *.pdcif);;"
             "XRDML (*.xrdml *.xml);;Bruker RAW (*.raw);;"
             "XY (*.xy *.txt *.dat *.csv);;All files (*)"
         )
@@ -750,9 +679,6 @@ class ComparisonPage(QWidget):
             self.refresh_gallery()
 
     def _clear_gallery(self) -> None:
-        for figure in self.gallery_figures:
-            figure.clear()
-        self.gallery_figures.clear()
         self.gallery_plots.clear()
         self.gallery_frames.clear()
         while self.gallery_layout.count():
@@ -783,45 +709,17 @@ class ComparisonPage(QWidget):
             title = QLabel(assembly.label[:65])
             title.setStyleSheet("font-weight: 600;")
             frame_layout.addWidget(title)
-            preview_plot = None
-            if self.plot_renderer == "pyqtgraph":
-                preview_plot = PyQtGraphViewerPlot(frame)
-                preview_plot.setFixedHeight(156)
-                preview_plot.legend_enabled = False
-                preview_plot.set_toolbar_visible(False)
-                preview_plot.set_navigation_enabled(False)
-                preview_plot.plot_clicked.connect(
-                    lambda _source, _x, _y, value=assembly: self.open_viewer(value)
-                )
-                self.plot_assembly_pyqtgraph(
-                    preview_plot,
-                    assembly,
-                    thumbnail=True,
-                )
-                frame_layout.addWidget(preview_plot)
-                self.gallery_plots[assembly.group_id] = preview_plot
-            else:
-                figure = Figure(figsize=(4, 2.2), dpi=80)
-                figure.subplots_adjust(
-                    left=0.12,
-                    right=0.96,
-                    top=0.94,
-                    bottom=0.18,
-                )
-                axis = figure.add_subplot(111)
-                self.plot_assembly(axis, assembly, thumbnail=True)
-                canvas = FigureCanvasQTAgg(figure)
-                canvas.setFixedHeight(156)
-                canvas.setSizePolicy(
-                    QSizePolicy.Policy.Expanding,
-                    QSizePolicy.Policy.Fixed,
-                )
-                canvas.mpl_connect(
-                    "button_press_event",
-                    lambda _event, value=assembly: self.open_viewer(value),
-                )
-                frame_layout.addWidget(canvas)
-                self.gallery_figures.append(figure)
+            preview_plot = PyQtGraphViewerPlot(frame)
+            preview_plot.setFixedHeight(156)
+            preview_plot.legend_enabled = False
+            preview_plot.set_toolbar_visible(False)
+            preview_plot.set_navigation_enabled(False)
+            preview_plot.plot_clicked.connect(
+                lambda _source, _x, _y, value=assembly: self.open_viewer(value)
+            )
+            self.plot_assembly_pyqtgraph(preview_plot, assembly, thumbnail=True)
+            frame_layout.addWidget(preview_plot)
+            self.gallery_plots[assembly.group_id] = preview_plot
             buttons = QHBoxLayout()
             buttons.addStretch(1)
             copy_button = QPushButton(tr("text.copy"))
@@ -863,41 +761,6 @@ class ComparisonPage(QWidget):
         super().resizeEvent(event)
         if hasattr(self, "gallery_layout"):
             QTimer.singleShot(0, self._reflow_gallery)
-
-    def plot_assembly(
-        self,
-        axis,
-        assembly: ComparisonAssembly,
-        view: dict[str, object] | None = None,
-        thumbnail: bool = False,
-    ) -> None:
-        plot_data = prepare_comparison_plot(
-            assembly,
-            self.presets,
-            view,
-            thumbnail=thumbnail,
-        )
-        axis.clear()
-        for series in plot_data.series:
-            axis.plot(
-                series.x,
-                series.y,
-                label=series.label,
-                color=series.colour,
-                linewidth=series.linewidth,
-                zorder=series.zorder,
-            )
-        if plot_data.uses_automatic_limits:
-            axis.autoscale(True, "both")
-        else:
-            axis.set_xlim(plot_data.x_limits)
-            axis.set_ylim(plot_data.y_limits)
-        axis.set_yscale(plot_data.y_scale)
-        axis.set_xlabel(plot_data.x_label or tr("text.scan_coordinate"))
-        axis.set_ylabel(tr("qt.viewer_intensity"))
-        axis.grid(True, alpha=0.2)
-        if not thumbnail:
-            axis.legend(loc="upper left")
 
     def plot_assembly_pyqtgraph(
         self,
@@ -950,22 +813,12 @@ class ComparisonPage(QWidget):
     def copy_to_clipboard(
         self,
         assembly: ComparisonAssembly,
-        source_plot: PyQtGraphViewerPlot | None = None,
+        source_plot: PyQtGraphViewerPlot,
     ) -> None:
-        if source_plot is not None:
-            try:
-                image = plot_image(source_plot.graphs)
-            except OSError:
-                image = QImage()
-        else:
-            buffer = io.BytesIO()
-            figure = Figure(figsize=(7, 4), dpi=150)
-            axis = figure.add_subplot(111)
-            figure.subplots_adjust(left=0.1, right=0.96, top=0.96, bottom=0.15)
-            self.plot_assembly(axis, assembly, assembly.view)
-            figure.savefig(buffer, format="png", dpi=150)
-            figure.clear()
-            image = QImage.fromData(buffer.getvalue(), "PNG")
+        try:
+            image = plot_image(source_plot.graphs)
+        except OSError:
+            image = QImage()
         if image.isNull():
             QMessageBox.critical(
                 self,
@@ -1057,7 +910,6 @@ class ComparisonDialog(QDialog):
         *,
         on_send_viewer: Callable[[Scan1D], None] | None = None,
         on_send_correction: Callable[[Scan1D], None] | None = None,
-        plot_renderer_controller=None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(tr("text.substrate_comparison"))
@@ -1072,7 +924,6 @@ class ComparisonDialog(QDialog):
             self,
             on_send_viewer=on_send_viewer,
             on_send_correction=on_send_correction,
-            plot_renderer_controller=plot_renderer_controller,
         )
         layout.addWidget(self.page)
         for scan in scans:

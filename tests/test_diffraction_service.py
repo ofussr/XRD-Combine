@@ -50,6 +50,7 @@ class DiffractionServiceTests(unittest.TestCase):
             5.0,
             120.0,
             0.1,
+            anomalous=False,  # the pinned values predate f′ and f″
         )
 
         self.assertEqual(len(rows), 32)
@@ -68,6 +69,7 @@ class DiffractionServiceTests(unittest.TestCase):
                 ("Cu Kα1", 1.54056, 1.0),
                 ("Cu Kα2", 1.54443, 0.5),
             ],
+            anomalous=False,  # the pinned values predate f′ and f″
         )
 
         self.assertEqual(len(rows), 64)

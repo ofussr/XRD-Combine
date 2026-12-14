@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
-from matplotlib.backend_bases import MouseEvent
+from pyqtgraph import ScatterPlotItem
 
 from xrd_workbench.cif_document import load_cif_document
 from xrd_workbench.models.project import POLES, POLE_DATA, ProjectStore
@@ -39,18 +39,16 @@ class ExperimentalMigrationTests(unittest.TestCase):
         np.testing.assert_array_equal(measurement.scans[0][0], [0., 90., 180., 270.])
         np.testing.assert_array_equal(measurement.scans[0][1], [1., 2., 3., 4.])
         self.assertEqual(len(split_continuous_segments(*measurement.scans[2])), 2)
-        # One low-Chi mesh, no mesh at the empty ring, two separated high-Chi meshes.
-        self.assertEqual(len(self.page.plot_axis.collections), 3)
-        self.assertEqual(sum(mesh.get_array().size for mesh in self.page.plot_axis.collections), 10)
+        # Ten measured cells; the empty Chi ring and the Phi gap stay empty.
+        self.assertEqual(self.page.pyqtgraph_plot.cell_count, 10)
         self.assertEqual(self.page.angle_step.get(), tr('text.variable'))
         self.assertTrue(self.page.save_button.enabled)
 
     def test_click_reports_measured_intensity_and_leaves_gap_unmeasured(self):
         self.page.load_measurement(load_experimental_pole('scan.raw', raw_fixture()))
         for phi, expected in [(1., '12'), (6., None)]:
-            x, y = self.page.plot_axis.transData.transform((math.radians(phi), 40.))
-            event = MouseEvent('button_press_event', self.page.canvas, x, y, button=1)
-            self.page.on_plot_click(event)
+            angle = math.radians(phi)
+            self.page.pyqtgraph_plot._cartesian_clicked(40. * math.sin(angle), 40. * math.cos(angle))
             message = self.page.cursor_text.get()
             if expected:
                 self.assertIn('Intensity: ' + expected, message)
@@ -64,12 +62,13 @@ class ExperimentalMigrationTests(unittest.TestCase):
         self.page.draw_pole_figure()
         np.testing.assert_array_equal(self.page.displayed_radii, [5., 15., 25.])
         before = self.page.displayed_radii.copy()
-        limits = self.page.plot_axis.get_ylim()
-        x, y = self.page.plot_axis.transData.transform((0.5, 15.))
-        event = MouseEvent('scroll_event', self.page.canvas, x, y, button='up', step=1)
-        self.page.on_plot_scroll(event)
+        plot = self.page.pyqtgraph_plot
+        radius = plot.radius_max
+        plot.view_box.setRange(xRange=(-20., 20.), yRange=(-20., 20.), padding=0)
+        plot._report_zoom()
         self.assertGreater(self.page.zoom_factor, 1)
-        self.assertEqual(self.page.plot_axis.get_ylim(), limits)
+        self.assertTrue(self.page.reset_zoom_button.enabled)
+        self.assertEqual(plot.radius_max, radius)
         np.testing.assert_array_equal(self.page.displayed_radii, before)
         self.page.reset_zoom()
         self.assertEqual(self.page.zoom_factor, 1)
@@ -79,7 +78,7 @@ class ExperimentalMigrationTests(unittest.TestCase):
             source = Path(folder) / 'sample.raw'
             source.write_bytes(b'bad raw')
             for number in (1, 0):
-                source.with_name(f'sample_exported_{number}.xy').write_text(f'0 {number+1}\n1 {number+2}\n9 {number+3}\n')
+                source.with_name(f'sample_exported_{number}.xy').write_text(f'0 {number+1}\n1 {number+2}\n9 {number+3}\n', encoding="utf-8")
             measurement = load_experimental_pole(source)
             self.assertIsNone(measurement.radii)
             self.assertEqual(measurement.scans[0][1][0], 1)
@@ -100,16 +99,16 @@ class ExperimentalMigrationTests(unittest.TestCase):
             self.page.on_scale_mode_changed()
             self.page.draw_pole_figure()
             self.assertTrue(self.page.save_button.enabled)
-            self.assertEqual(len(self.page.figure.axes), 2)
+            self.assertFalse(self.page.pyqtgraph_plot.colour_scale.isHidden())
         self.page.display_mode.set('solid')
         self.page.on_display_mode_changed()
         self.page.lower_limit.set('12')
         self.page.upper_limit.set('14')
         self.page.draw_pole_figure()
-        self.assertEqual(len(self.page.figure.axes), 1)
-        self.assertEqual(sum(mesh.get_array().count() for mesh in self.page.plot_axis.collections), 3)
+        self.assertTrue(self.page.pyqtgraph_plot.colour_scale.isHidden())
+        self.assertEqual(self.page.pyqtgraph_plot.cell_count, 3)
         self.page.clear_data()
-        self.assertIsNone(self.page.plot_axis)
+        self.assertFalse(self.page.pyqtgraph_plot.mesh_items)
         self.assertFalse(self.page.save_button.enabled)
 
     def test_empty_and_duplicate_chi_fail_before_ui_state_changes(self):
@@ -138,7 +137,9 @@ class CalculatedMigrationTests(unittest.TestCase):
                 euler_matrix(20., -30., 42.) @ self.page.base_rotation, projection)
             self.assertEqual([p.hkl for p in self.page.points], [p.hkl for p in expected])
             np.testing.assert_allclose([[p.x, p.y] for p in self.page.points], [[p.x, p.y] for p in expected], atol=1e-12)
-            displayed = self.page.ax.collections[0].get_offsets()
+            scatter = next(item for item in self.page.pyqtgraph_plot.plot_item.items
+                           if isinstance(item, ScatterPlotItem))
+            displayed = np.column_stack(scatter.getData())
             np.testing.assert_allclose(displayed, [pole_display_position(group[0]) for group in self.page.point_groups], atol=1e-12)
 
     def test_overlay_orientation_coupling_selection_and_promotion(self):
@@ -178,35 +179,30 @@ class CalculatedMigrationTests(unittest.TestCase):
             self.assertLess(point.two_theta, old_angles[point.hkl])
 
     def test_mouse_rotation_and_disabled_overlay_drag(self):
-        self.page.canvas.draw()
-        def event(name, x, y):
-            px, py = self.page.ax.transData.transform((x, y))
-            return MouseEvent(name, self.page.canvas, px, py, button=1)
+        plot = self.page.pyqtgraph_plot
+        def drag():
+            plot.drag_started.emit(.2, .2)
+            plot.drag_moved.emit(.4, .3)
+            plot.drag_finished.emit(.4, .3)
         original = self.page.user_rotation.copy()
-        self.page.on_press(event('button_press_event', .2, .2))
-        self.page.on_motion(event('motion_notify_event', .4, .3))
-        self.page.on_release(event('button_release_event', .4, .3))
+        drag()
         self.assertFalse(np.allclose(self.page.user_rotation, original))
         self.page.load_overlay_document(phase('other'))
         original = self.page.user_rotation.copy()
-        self.page.on_press(event('button_press_event', .2, .2))
-        self.page.on_motion(event('motion_notify_event', .4, .3))
-        self.page.on_release(event('button_release_event', .4, .3))
+        drag()
         np.testing.assert_array_equal(self.page.user_rotation, original)
 
-    def test_translated_title_fits_canvas(self):
+    def test_translated_title_wraps_inside_the_plot(self):
         set_language('ru')
         self.page.redraw()
-        self.page.canvas.draw()
-        box = self.page.ax.title.get_window_extent(self.page.canvas.get_renderer())
-        self.assertGreaterEqual(box.x0, 0.)
-        self.assertLessEqual(box.x1, self.page.figure.bbox.width)
-        self.assertLessEqual(box.y1, self.page.figure.bbox.height)
+        title = self.page.pyqtgraph_plot.title_label
+        self.assertEqual(title.text(), self.page._plot_title())
+        self.assertTrue(title.wordWrap())
 
     def test_labels_colour_intensity_and_optional_structure(self):
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / 'si.cif'
-            source.write_text(CIF_TEXT)
+            source.write_text(CIF_TEXT, encoding="utf-8")
             self.page.load_document(load_cif_document(source))
             self.page.labels_var.set(True)
             self.page.label_leaders_var.set(True)
@@ -215,13 +211,11 @@ class CalculatedMigrationTests(unittest.TestCase):
             for mode in ('d', 'intensity', 'uniform'):
                 self.page.color_mode_var.set(mode)
                 self.page.change_colour_mode()
-                self.page.canvas.draw()
                 self.assertTrue(self.page.points)
             self.assertTrue(self.page.intensity_by_spacing)
             self.page.labels_var.set(False)
             self.page.show_structure_var.set(True)
             self.page.structure_visibility_changed()
-            self.page.canvas.draw()
             self.assertIs(self.page.structure_viewer.document, self.page.cif_document)
             self.assertTrue(self.page.structure_viewer.visible)
             self.page.show_structure_var.set(False)
@@ -358,7 +352,6 @@ class PoleQtIntegrationTests(unittest.TestCase):
         page.resize(1100, 760)
         page.show()
         try:
-            page.set_plot_renderer('pyqtgraph')
             page.load_measurement(load_experimental_pole('scan.raw', raw_fixture()))
             app.processEvents()
             plot = page.pyqtgraph_plot
@@ -468,3 +461,87 @@ class PoleQtIntegrationTests(unittest.TestCase):
             page.close()
             app.setPalette(original_palette)
             set_language('en')
+
+
+def test_unreadable_pole_measurement_keeps_both_causes_translatable(tmp_path):
+    import pytest
+    from xrd_workbench.localization import data_error_text
+    from xrd_workbench.models.data_errors import XRDDataError
+    from xrd_workbench.services.experimental_pole import load_experimental_pole
+    path = tmp_path / 'broken.raw'
+    path.write_bytes(b'RAW')
+    with pytest.raises(XRDDataError) as caught:
+        load_experimental_pole(path)
+    error = caught.value
+    assert error.code == 'pole_unreadable'
+    assert 'too short' in data_error_text(error, 'en')
+    assert 'слишком короткий' in data_error_text(error, 'ru')
+
+
+@unittest.skipUnless(PYSIDE_AVAILABLE, 'PySide6 QtWidgets runtime is unavailable')
+class BelowRangeColourTests(unittest.TestCase):
+    def test_lower_limit_takes_the_first_scale_colour_and_below_follows_the_choice(self):
+        from xrd_workbench.ui_qt.pyqtgraph_experimental import (
+            FIRST_SCALE_POSITION, normalised_intensity)
+        values = [0.5, 1.0, 2.0, 3.0, np.nan]
+        for mode in ('linear', 'square', 'log'):
+            background = normalised_intensity(values, 1.0, 3.0, mode)
+            scale = normalised_intensity(values, 1.0, 3.0, mode, below='scale')
+            self.assertEqual(background[1], FIRST_SCALE_POSITION)
+            self.assertEqual(scale[1], FIRST_SCALE_POSITION)
+            self.assertEqual(background[0], 0.0)
+            self.assertEqual(scale[0], FIRST_SCALE_POSITION)
+            self.assertEqual(background[3], 1.0)
+            self.assertEqual(scale[3], 1.0)
+            self.assertTrue(np.isnan(background[4]) and np.isnan(scale[4]))
+        # Zero and negative counts lie below any logarithmic lower limit.
+        np.testing.assert_array_equal(
+            normalised_intensity([0.0, -1.0], 1.0, 3.0, 'log', below='scale'),
+            [FIRST_SCALE_POSITION, FIRST_SCALE_POSITION])
+        np.testing.assert_array_equal(
+            normalised_intensity([0.0, -1.0], 1.0, 3.0, 'log'), [0.0, 0.0])
+        with self.assertRaises(ValueError):
+            normalised_intensity(values, 1.0, 3.0, 'linear', below='grey')
+
+    def test_page_radio_buttons_choose_the_below_range_colour(self):
+        from xrd_workbench.ui_qt.experimental_pole import ExperimentalPolePage
+        from xrd_workbench.ui_qt.pyqtgraph_experimental import FIRST_SCALE_POSITION
+        app = QApplication.instance() or QApplication([])
+        page = ExperimentalPolePage()
+        page.resize(1100, 760)
+        page.show()
+        try:
+            page.load_measurement(load_experimental_pole('scan.raw', raw_fixture()))
+            app.processEvents()
+            self.assertEqual(page.state.below_range, 'background')
+            background, scale = page.below_buttons
+            self.assertTrue(background.isChecked() and not scale.isChecked())
+
+            def cell_values():
+                return np.concatenate([np.ravel(mesh.z) for mesh in page.pyqtgraph_plot.mesh_items])
+
+            values = cell_values()
+            finite = values[np.isfinite(values)]
+            # Default limits are the data range: the minimum is coloured.
+            self.assertEqual(finite.min(), FIRST_SCALE_POSITION)
+            minimum = float(np.min(np.concatenate([i[np.isfinite(i)] for _p, i in page.scans])))
+            page.lower_limit.set(str(minimum + 0.5))
+            page.draw_pole_figure()
+            values = cell_values()
+            self.assertIn(0.0, values)
+            scale.click()
+            app.processEvents()
+            page.draw_pole_figure()
+            self.assertEqual(page.state.below_range, 'scale')
+            values = cell_values()
+            self.assertNotIn(0.0, values)
+            self.assertEqual(np.nanmin(values), FIRST_SCALE_POSITION)
+
+            page.display_mode.set('solid')
+            page.on_display_mode_changed()
+            self.assertFalse(background.isEnabled() or scale.isEnabled())
+            page.display_mode.set('colour')
+            page.on_display_mode_changed()
+            self.assertTrue(background.isEnabled() and scale.isEnabled())
+        finally:
+            page.close()

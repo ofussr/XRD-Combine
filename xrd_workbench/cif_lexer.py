@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections.abc import Iterable, Iterator
 
 
 @dataclass(frozen=True)
@@ -55,14 +56,10 @@ def _line_tokens(line: str, line_number: int) -> list[CifToken]:
         if quote is None:
             start = index
             while index < length and not line[index].isspace():
-                if line[index] == "#":
-                    break
                 index += 1
             token = line[start:index]
             if token:
                 tokens.append(CifToken(token, line_number))
-            if index < length and line[index] == "#":
-                break
             continue
 
         index += 1
@@ -91,29 +88,26 @@ def _line_tokens(line: str, line_number: int) -> list[CifToken]:
     return tokens
 
 
+def iter_cif_tokens(lines: Iterable[str]) -> Iterator[CifToken]:
+    """Stream physical lines. A hash within an unquoted block ID is data."""
+    numbered = enumerate(lines, 1)
+    for number, line in numbered:
+        if not line.startswith(";"):
+            yield from _line_tokens(line.rstrip("\r\n"), number)
+            continue
+        block = [line[1:].rstrip("\r\n")]
+        for _, line in numbered:
+            if line.startswith(";"):
+                break
+            block.append(line.rstrip("\r\n"))
+        else:
+            raise CifLexError(number, "unclosed_multiline")
+        yield CifToken("\n".join(block).strip(), number, quoted=True)
+
+
 def lex_cif_text(text: str) -> list[CifToken]:
     """Retain the category, source line and quoting of CIF tokens."""
-
-    tokens: list[CifToken] = []
-    lines = text.splitlines()
-    index = 0
-    while index < len(lines):
-        line = lines[index]
-        if line.startswith(";"):
-            block = [line[1:]]
-            start_line = index + 1
-            index += 1
-            while index < len(lines) and not lines[index].startswith(";"):
-                block.append(lines[index])
-                index += 1
-            if index >= len(lines):
-                raise CifLexError(start_line, "unclosed_multiline")
-            tokens.append(CifToken("\n".join(block).strip(), start_line, quoted=True))
-            index += 1
-            continue
-        tokens.extend(_line_tokens(line, index + 1))
-        index += 1
-    return tokens
+    return list(iter_cif_tokens(text.splitlines()))
 
 
 def tokenize_cif_text(text: str) -> list[str]:

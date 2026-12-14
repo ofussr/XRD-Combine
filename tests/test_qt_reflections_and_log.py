@@ -25,9 +25,9 @@ def test_pattern_and_table_share_reflections_when_inputs_match(ui, monkeypatch):
     real = module.calculate_reflections
     calls = []
 
-    def count(*args):
+    def count(*args, **kwargs):
         calls.append(args[2:])
-        return real(*args)
+        return real(*args, **kwargs)
 
     monkeypatch.setattr(module, "calculate_reflections", count)
     workspace = load_structure(ui)
@@ -95,13 +95,11 @@ def test_reflection_menu_prefills_clicked_row_without_saving(ui, monkeypatch):
     dialog.reject()
 
 
-@pytest.mark.parametrize("renderer", ["matplotlib", "pyqtgraph"])
-def test_log_curve_runs_out_of_view_and_has_no_floor_inside_plot(ui, renderer):
+def test_log_curve_runs_out_of_view_and_has_no_floor_inside_plot(ui):
     x = np.arange(20., 25.)
     y = np.array([4.0, -2.0, 0.0, 30.0, 40.0])
     scan = ui.store.add_scan(Scan1D("signed", x, y.copy(), ui.root / "signed.xy"))
     ui.store.assign(scan.uid, VIEWER, True)
-    ui.window.change_plot_renderer(renderer)
     viewer = ui.viewer
     viewer.scale_combo.setCurrentIndex(viewer.scale_combo.findData("log"))
     viewer.reset_limits()
@@ -109,19 +107,11 @@ def test_log_curve_runs_out_of_view_and_has_no_floor_inside_plot(ui, renderer):
 
     for lower in (1.0, 0.001):
         viewer._set_limits((19.0, 26.0), (lower, 100.0))
-        if renderer == "matplotlib":
-            axis = viewer.scan_axis
-            line = next(line for line in axis.lines if line.get_label() == "signed")
-            assert line.get_clip_on()
-            np.testing.assert_array_equal(line.get_ydata(), y)
-            display = line.get_transform().transform_path(line.get_path()).vertices[:, 1]
-            edge = axis.bbox.ymin
-        else:
-            plot = viewer.pyqtgraph_plot
-            curve = next(curve for curve in plot.scan_plot_item.listDataItems()
-                         if curve.name() == "signed")
-            _x, display = curve.getData()
-            edge = plot.scan_view_box.viewRange()[1][0]
+        plot = viewer.pyqtgraph_plot
+        curve = next(curve for curve in plot.scan_plot_item.listDataItems()
+                     if curve.name() == "signed")
+        _x, display = curve.getData()
+        edge = plot.scan_view_box.viewRange()[1][0]
         assert np.isfinite(display[1:3]).all()
         assert (display[1:3] < edge).all()
         assert display[0] > edge and display[3] > edge

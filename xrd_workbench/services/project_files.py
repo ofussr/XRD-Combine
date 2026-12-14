@@ -10,7 +10,7 @@ from ..io.source_snapshot import source_snapshot
 
 
 SUPPORTED_SUFFIXES = frozenset({".xrdml", ".xml", ".raw", ".xy", ".txt",
-                              ".dat", ".csv", ".cif"})
+                              ".dat", ".csv", ".cif", ".pdcif"})
 
 try:
     from ..models.project import CIF, POLE_DATA, RSM_DATA
@@ -55,8 +55,8 @@ class ProjectFileService:
 
     def load_path(self, store: Any, path: str | Path) -> list[Any]:
         source = Path(path)
-        if source.suffix.lower() == '.cif':
-            return [self.load_cif(store, source)]
+        if source.suffix.lower() in {'.cif', '.pdcif'}:
+            return self._load_blocks(store, source)
         existing_uids = set(store.documents)
         raw, parent_kind = None, None
         with source_snapshot(source) as snapshot:
@@ -84,10 +84,31 @@ class ProjectFileService:
             documents.extend(store.add_scan(scan) for scan in scans)
         return self._stamp(snapshot.digest, documents, existing_uids=existing_uids)
 
+    def _load_blocks(self, store, source):
+        from ..cif_document import load_cif_document, read_cif_source
+        if self._load_cif_document is not load_cif_document or not source.is_file():
+            return [self.load_cif(store, source)]
+        existing = set(store.documents)
+        with source_snapshot(source) as snapshot:
+            phases, scans = read_cif_source(snapshot.path, source)
+            self._scan_source(scans, source, snapshot.digest)
+        # Preserve source identity across reimports and never partially replace a series.
+        for doc in store.documents.values():
+            if (doc.uid in existing and doc.source and Path(doc.source).resolve() == source.resolve()
+                    and doc.source_digest and doc.source_digest != snapshot.digest):
+                from ..models.data_errors import XRDDataError
+                raise XRDDataError("source_changed", source_name=source.name)
+        docs = [store.add_cif_document(source, phase) for phase in phases]
+        docs.extend(store.add_scan(scan) for scan in scans)
+        return self._stamp(snapshot.digest, docs, existing_uids=existing)
+
     def load_cif(self, store: Any, path: str | Path) -> Any:
         source = Path(path)
         existing = store.source_document(CIF, source)
         if existing is not None:
+            if getattr(existing.payload, "block_id", "") and store.source_document(CIF, source, 1):
+                from ..models.data_errors import XRDDataError
+                raise XRDDataError("cif_multiple_blocks")
             return existing
         with source_snapshot(source) as snapshot:
             payload = self._load_cif_document(snapshot.path)

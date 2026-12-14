@@ -42,6 +42,19 @@ def apply_correction(
                 else:
                     axes[axis_name] = values + request.x_shift / 2.0
 
+    pd = metadata.get("pdcif")
+    if pd:
+        if pd["sigma"] is None and (request.y_factor != 1 or request.y_shift != 0):
+            pd["sigma"] = np.sqrt(np.maximum(1., base_y))
+        if pd["sigma"] is not None:
+            pd["sigma"] *= request.y_factor
+        for column in ("background", "calculated"):
+            if column in pd:
+                pd[column] = pd[column]*request.y_factor + request.y_shift
+        if "difference" in pd:
+            pd["difference"] *= request.y_factor
+        for reflection in pd["reflections"]:
+            reflection["angle"] = reflection["angle"]*request.x_scale + request.x_shift
     metadata["axes"] = axes
     previous_scale = float(metadata.get("x_scale", 1.0))
     previous_shift = float(metadata.get("shift", 0.0))

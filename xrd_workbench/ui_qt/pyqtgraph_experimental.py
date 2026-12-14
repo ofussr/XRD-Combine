@@ -36,12 +36,17 @@ EXPERIMENTAL_COLOUR_STOPS = (
 )
 
 
+# Position of the first colour of the scale; 0 is the under (background) colour.
+FIRST_SCALE_POSITION = EXPERIMENTAL_COLOUR_STOPS[1][0]
+BELOW_RANGE_CHOICES = ("background", "scale")
+
+
 def experimental_colour_stops(under_colour: str = "#ffffff"):
     return ((0.0, under_colour), *EXPERIMENTAL_COLOUR_STOPS[1:])
 
 
 def intensity_colours(under_colour: str = "#ffffff") -> pg.ColorMap:
-    """Return the background-to-viridis map used by the Matplotlib renderer."""
+    """Return the background-to-viridis map."""
     stops = experimental_colour_stops(under_colour)
     return pg.ColorMap(
         np.asarray([position for position, _colour in stops]),
@@ -59,25 +64,32 @@ def normalised_intensity(
     lower: float,
     upper: float,
     scale_mode: str,
+    below: str = "background",
 ) -> np.ndarray:
-    """Apply the same linear, logarithmic or square mapping as Matplotlib."""
+    """Map intensities to colour-map positions in [0, 1]; NaN stays empty.
+
+    Values from the lower limit up take the scale, starting at its first
+    colour. Values strictly below it (in log mode also zero and negative
+    counts) take the background colour (0) or, with ``below="scale"``, the
+    first colour of the scale.
+    """
+    if below not in BELOW_RANGE_CHOICES:
+        raise ValueError(f"Unknown below-range colour: {below!r}")
     source = np.asarray(values, dtype=float)
     result = np.full(source.shape, np.nan, dtype=float)
     finite = np.isfinite(source)
+    if upper <= lower or (scale_mode == "log" and lower <= 0.0):
+        return result
+    under = finite & (source < lower)
+    inside = finite & ~under
     if scale_mode == "log":
-        finite &= source > 0.0
-        if lower <= 0.0 or upper <= lower:
-            return result
-        result[finite] = (
-            np.log(source[finite]) - math.log(lower)
-        ) / (math.log(upper) - math.log(lower))
+        scaled = (np.log(source[inside]) - math.log(lower)) / (math.log(upper) - math.log(lower))
     else:
-        if upper <= lower:
-            return result
-        result[finite] = (source[finite] - lower) / (upper - lower)
+        scaled = (source[inside] - lower) / (upper - lower)
         if scale_mode == "square":
-            result[finite] = np.square(np.clip(result[finite], 0.0, 1.0))
-    result[finite] = np.clip(result[finite], 0.0, 1.0)
+            scaled = np.square(np.clip(scaled, 0.0, 1.0))
+    result[inside] = np.clip(scaled, FIRST_SCALE_POSITION, 1.0)
+    result[under] = FIRST_SCALE_POSITION if below == "scale" else 0.0
     return result
 
 

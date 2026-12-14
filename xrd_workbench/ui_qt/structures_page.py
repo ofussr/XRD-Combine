@@ -22,7 +22,6 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QRadioButton,
-    QSizePolicy,
     QStackedWidget,
     QTabWidget,
     QTreeWidget,
@@ -30,10 +29,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
-from .plot_toolbar import PlotToolbar
 from .pyqtgraph_viewer import PyQtGraphViewerPlot
-from matplotlib.figure import Figure
 
 from ..io.reflections import (
     read_scattering_factors,
@@ -41,13 +37,14 @@ from ..io.reflections import (
     write_reflection_csv,
 )
 from ..localization import localised, tr
+from .anomalous_scattering import AnomalousCheckBox, AnomalousScatteringSetting
 from ..models.data_errors import XRDDataError
 from ..models.diffraction import DiffractionStructure, ReflectionRow, validate_intensity_threshold
 from ..models.project import CELL_PHASE, CIF, STRUCTURES
 from ..models.radiation import RadiationSettings
 from ..models.structures_state import StructureCalculationState
 from ..services.diffraction import calculate_reflections, gaussian_powder_profile
-from .radiation import RadiationSelector
+from .radiation import RadiationSelector, RadiationSelectorGroup
 from .reference_peaks import ReferencePeaksDialog
 from .structure_viewer import StructureViewerPage
 from .pole_state_binding import state_property
@@ -167,10 +164,11 @@ class ReflectionTreeItem(QTreeWidgetItem):
 class _ReflectionResults:
     """Share recent powder results between the two pages of one workspace."""
 
-    def __init__(self) -> None:
+    def __init__(self, anomalous_setting=None) -> None:
         self._structure = None
         self._factors = None
         self._results = OrderedDict()
+        self.anomalous_setting = anomalous_setting
 
     def clear(self) -> None:
         self._structure = None
@@ -181,17 +179,19 @@ class _ReflectionResults:
             self.clear()
             self._structure = structure
         radiations = tuple(radiations)
+        anomalous = self.anomalous_setting is None or self.anomalous_setting.enabled
         # The document is normally replaced as a unit. Include its calculation
         # inputs as well so in-place edits cannot resurrect old rows.
         key = (tuple(structure.cell), tuple(structure.atoms),
                tuple(structure.symmetry_operations), structure.cell_only,
-               structure.space_group, radiations, minimum, maximum, threshold)
+               structure.space_group, radiations, minimum, maximum, threshold, anomalous)
         if key not in self._results:
             if not structure.cell_only and self._factors is None:
                 self._factors = read_scattering_factors(scattering_factor_path())
             factors = {} if structure.cell_only else self._factors
             result = calculate_reflections(
-                structure, factors, radiations, minimum, maximum, threshold
+                structure, factors, radiations, minimum, maximum, threshold,
+                anomalous=anomalous,
             )
             self._results[key] = tuple(result)
             if len(self._results) > 4:
@@ -218,6 +218,15 @@ class CalculationPage(QWidget):
         self.structure: DiffractionStructure | None = None
         self._reflection_results = reflection_results if reflection_results is not None else _ReflectionResults()
 
+    def add_radiation_controls(self, *widgets) -> None:
+        """Put the shared radiation controls on a row below the settings."""
+        grid = self.settings_group.layout()
+        line = QHBoxLayout()
+        line.setContentsMargins(0, 0, 0, 0)
+        for widget in widgets:
+            line.addWidget(widget, 1 if isinstance(widget, RadiationSelector) else 0)
+        grid.addLayout(line, grid.rowCount(), 0, 1, grid.columnCount())
+
     @staticmethod
     def _number(field: QLineEdit) -> float:
         return float(field.text().strip().replace(",", "."))
@@ -235,24 +244,18 @@ class CalculatedPatternPage(CalculationPage):
         radiations_provider,
         parent=None,
         *,
-        plot_renderer_controller=None,
         state=None,
         reflection_results=None,
     ) -> None:
         super().__init__(radiations_provider, parent, state=state, reflection_results=reflection_results)
-        self.plot_renderer_controller = plot_renderer_controller
-        self.plot_renderer = "matplotlib"
-        self.pyqtgraph_plot: PyQtGraphViewerPlot | None = None
+        self.plot_renderer = "pyqtgraph"
         self._build_ui()
         self._restore_parameters()
         self.profile_radio.setChecked(self.state.style == 'profile')
         self.sticks_radio.setChecked(self.state.style == 'sticks')
         self._restoring_state = False
-        if self.plot_renderer_controller is not None:
-            self.set_plot_renderer(self.plot_renderer_controller.mode)
-            self.plot_renderer_controller.changed.connect(self.set_plot_renderer)
         self.retranslate()
-        self.canvas.mpl_connect('button_release_event', lambda _event: self._remember_view())
+        self.redraw()
 
     def _restore_parameters(self):
         for field, name in ((self.minimum_edit, 'minimum'), (self.maximum_edit, 'maximum'),
@@ -262,7 +265,7 @@ class CalculatedPatternPage(CalculationPage):
     def _remember_view(self, *_args):
         if self._drawing or self._restoring_state or self.structure is None:
             return
-        self.state.viewport = (tuple(self.axis.get_xlim()), tuple(self.axis.get_ylim())) if self.plot_renderer == 'matplotlib' else self.pyqtgraph_plot.scan_limits()
+        self.state.viewport = self.pyqtgraph_plot.scan_limits()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -317,48 +320,17 @@ class CalculatedPatternPage(CalculationPage):
         settings.setColumnStretch(11, 1)
         root.addWidget(self.settings_group)
 
-        self.figure = Figure(figsize=(9, 5), dpi=100, constrained_layout=True)
-        self.axis = self.figure.add_subplot(111)
-        self.canvas = FigureCanvasQTAgg(self.figure)
-        self.canvas.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Expanding,
-        )
-        self.matplotlib_plot = QWidget()
-        matplotlib_layout = QVBoxLayout(self.matplotlib_plot)
-        matplotlib_layout.setContentsMargins(0, 0, 0, 0)
-        matplotlib_layout.addWidget(self.canvas)
+        self.pyqtgraph_plot = PyQtGraphViewerPlot(self, appearance=self.state.appearance)
+        self.pyqtgraph_plot.range_changed.connect(self._remember_view)
+        self.pyqtgraph_plot.save_filename = "calculated-pattern.png"
+        self.pyqtgraph_plot.reset_requested.connect(self.reset_view)
+        self.pyqtgraph_plot.settings_changed.connect(self.redraw)
         self.plot_stack = QStackedWidget()
-        self.plot_stack.addWidget(self.matplotlib_plot)
+        self.plot_stack.addWidget(self.pyqtgraph_plot)
         root.addWidget(self.plot_stack, 1)
-        toolbar_row = QHBoxLayout()
-        self.toolbar = PlotToolbar(self.canvas, self)
         self.status_label = QLabel()
         self.status_label.setWordWrap(True)
-        toolbar_row.addWidget(self.toolbar)
-        toolbar_row.addWidget(self.status_label, 1)
-        root.addLayout(toolbar_row)
-
-    def set_plot_renderer(self, mode: str) -> None:
-        if mode not in {"matplotlib", "pyqtgraph"}:
-            raise ValueError(mode)
-        if mode == "pyqtgraph":
-            if self.pyqtgraph_plot is None:
-                self.pyqtgraph_plot = PyQtGraphViewerPlot(self, appearance=self.state.appearance)
-                self.pyqtgraph_plot.range_changed.connect(self._remember_view)
-                self.pyqtgraph_plot.save_filename = "calculated-pattern.png"
-                self.pyqtgraph_plot.reset_requested.connect(self.reset_view)
-                self.pyqtgraph_plot.settings_changed.connect(self.redraw)
-                self.plot_stack.addWidget(self.pyqtgraph_plot)
-            self.plot_stack.setCurrentWidget(self.pyqtgraph_plot)
-            self.toolbar.hide()
-        else:
-            self.plot_stack.setCurrentWidget(self.matplotlib_plot)
-            self.toolbar.show()
-        changed = mode != self.plot_renderer
-        self.plot_renderer = mode
-        if changed:
-            self.redraw()
+        root.addWidget(self.status_label)
 
     def reset_view(self) -> None:
         self.state.viewport = None
@@ -489,112 +461,12 @@ class CalculatedPatternPage(CalculationPage):
             self._draw_pattern()
             if self.structure is not None and self.state.viewport is not None:
                 x, y = self.state.viewport
-                if self.plot_renderer == 'matplotlib':
-                    self.axis.set_xlim(x); self.axis.set_ylim(y)
-                    self.canvas.draw_idle()
-                else:
-                    self.pyqtgraph_plot.set_scan_range(x, y)
-            if self.plot_renderer == 'matplotlib':
-                self.axis.callbacks.connect('xlim_changed', self._remember_view)
-                self.axis.callbacks.connect('ylim_changed', self._remember_view)
+                self.pyqtgraph_plot.set_scan_range(x, y)
         finally:
             self._drawing = False
 
     def _draw_pattern(self) -> None:
-        if self.plot_renderer == "pyqtgraph":
-            self._redraw_pyqtgraph()
-            return
-        self.axis.clear()
-        self.axis.set_xlabel("2θ, °")
-        cell_only = bool(self.structure is not None and self.structure.cell_only)
-        self.axis.set_ylabel(
-            localised(
-                "Reference positions",
-                "Positions de référence",
-                "Положения отражений",
-            )
-            if cell_only
-            else localised(
-                "Relative intensity, %",
-                "Intensité relative, %",
-                "Относительная интенсивность, %",
-            )
-        )
-        self.axis.grid(True, alpha=0.2)
-        if self.structure is None:
-            self.axis.text(
-                0.5,
-                0.5,
-                localised(
-                    "Open a CIF file.",
-                    "Ouvrez un fichier CIF.",
-                    "Откройте CIF-файл.",
-                ),
-                transform=self.axis.transAxes,
-                ha="center",
-                va="center",
-            )
-            self.canvas.draw_idle()
-            return
-        minimum, maximum, fwhm = self.state.minimum, self.state.maximum, self.state.fwhm
-        self.axis.set_xlim(minimum, maximum)
-        self.axis.set_ylim(0, 105)
-        grouped: dict[str, list[ReflectionRow]] = defaultdict(list)
-        for row in self.rows:
-            grouped[row.radiation].append(row)
-        if self.rows and (self.sticks_radio.isChecked() or cell_only):
-            for radiation, rows in grouped.items():
-                x_values = [row.two_theta for row in rows]
-                y_values = [
-                    100.0 if row.intensity is None else row.intensity for row in rows
-                ]
-                self.axis.vlines(
-                    x_values,
-                    0,
-                    y_values,
-                    linewidth=1.2,
-                    label=radiation,
-                )
-        elif self.rows:
-            try:
-                profile = gaussian_powder_profile(
-                    self.rows,
-                    minimum,
-                    maximum,
-                    fwhm,
-                    point_count=5000,
-                    normalize_to=100.0,
-                )
-            except XRDDataError:
-                self.canvas.draw_idle()
-                return
-            if len(profile.components) > 1:
-                for radiation, component in profile.components.items():
-                    self.axis.plot(
-                        profile.x,
-                        component,
-                        linewidth=0.8,
-                        linestyle="--",
-                        alpha=0.55,
-                        label=radiation,
-                    )
-                self.axis.plot(
-                    profile.x,
-                    profile.total,
-                    color="#202020",
-                    linewidth=1.4,
-                    label=localised("Total", "Somme", "Сумма"),
-                )
-            else:
-                self.axis.plot(profile.x, profile.total, linewidth=1.3)
-        if len(grouped) > 1:
-            self.axis.legend(loc="upper right")
-        self.canvas.draw_idle()
-
-    def _redraw_pyqtgraph(self) -> None:
         plot = self.pyqtgraph_plot
-        if plot is None:
-            return
         cell_only = bool(self.structure is not None and self.structure.cell_only)
         y_label = (
             localised(
@@ -807,7 +679,7 @@ class ReflectionTablePage(CalculationPage):
             self,
             tr("text.open_cif"),
             "",
-            f"CIF (*.cif);;{tr('qt.all_files')} (*)",
+            f"CIF (*.cif *.pdcif);;{tr('qt.all_files')} (*)",
         )
         if path and self.on_import_paths is not None:
             self.on_import_paths([path])
@@ -1069,24 +941,28 @@ class StructuresPage(QWidget):
         parent=None,
         *,
         on_import_paths=None,
-        plot_renderer_controller=None,
         scene_preparer=None,
+        anomalous_setting=None,
     ) -> None:
         super().__init__(parent)
         self.workspace = STRUCTURES
+        self.anomalous_setting = (anomalous_setting if anomalous_setting is not None
+                                  else AnomalousScatteringSetting(parent=self))
         self.store = store
         self.radiation_settings = radiation_settings
         self.active_uid: str | None = None
         self.active_payload = None
         self._radiation_signature = tuple(radiation_settings.lines())
-        self._reflection_results = _ReflectionResults()
+        self._reflection_results = _ReflectionResults(self.anomalous_setting)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
         root.setSpacing(7)
-        self.radiation_selector = RadiationSelector(radiation_settings)
+        # Radiation and f′/f″ matter only to the calculated tabs; each shows
+        # its own copy of the shared controls.
+        self.radiation_selector = RadiationSelectorGroup(radiation_settings, self)
         self.radiation_selector.radiation_changed.connect(self.radiation_changed)
-        root.addWidget(self.radiation_selector)
+        self.anomalous_setting.changed.connect(lambda _enabled: self.radiation_changed())
 
         self.tabs = QTabWidget()
         self.structure_viewer = StructureViewerPage(
@@ -1096,7 +972,6 @@ class StructuresPage(QWidget):
         )
         self.calculated_pattern = CalculatedPatternPage(
             radiation_settings.lines,
-            plot_renderer_controller=plot_renderer_controller,
             state=store.structures.pattern,
             reflection_results=self._reflection_results,
         )
@@ -1106,6 +981,11 @@ class StructuresPage(QWidget):
             state=store.structures.table,
             reflection_results=self._reflection_results,
         )
+        self.anomalous_checks = []
+        for tab in (self.calculated_pattern, self.reflection_table):
+            check = AnomalousCheckBox(self.anomalous_setting)
+            self.anomalous_checks.append(check)
+            tab.add_radiation_controls(self.radiation_selector.create(), check)
         self.tabs.addTab(self.structure_viewer, "")
         self.tabs.addTab(self.calculated_pattern, "")
         self.tabs.addTab(self.reflection_table, "")
@@ -1118,6 +998,8 @@ class StructuresPage(QWidget):
 
     def retranslate(self) -> None:
         self.radiation_selector.retranslate()
+        for check in self.anomalous_checks:
+            check.retranslate()
         self.tabs.setTabText(0, tr("text.structure_viewer"))
         self.tabs.setTabText(1, tr("text.calculated_graph"))
         self.tabs.setTabText(2, tr("text.reflection_table_2"))

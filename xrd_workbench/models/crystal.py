@@ -13,7 +13,10 @@ from typing import Sequence
 import numpy as np
 
 from .cif_symmetry import HM_TAGS, HALL_TAGS, cif_symmetry
+from .structure_factors import is_absent
 from .data_errors import XRDDataError
+from .elements import ELEMENTS
+from .displacement import EIGHT_PI2, components, matrix, factors, stabilize
 
 
 FLOAT_RE = re.compile(
@@ -32,6 +35,7 @@ class CifData:
     source: Path
     values: dict[str, str]
     loops: list[CifLoop]
+    block_name: str = ""
 
     def get(self, *names: str, default: str | None = None) -> str | None:
         for name in names:
@@ -191,25 +195,130 @@ class CrystalAtom:
     fractional: np.ndarray
     occupancy: float
     b_iso: float = 0.0
+    u_star: tuple[float, ...] | None = None
 
 
-def _element_symbol(value: str) -> str:
-    match = re.match(r"\s*([A-Z][a-z]?)", value)
-    if not match:
-        match = re.match(r"\s*([A-Za-z])", value)
-    if not match:
+# Images of one site closer than this are the same atom (Å). CIF coordinates
+# are rounded (0.3333 for 1/3), so exact comparison would multiply atoms on
+# special positions; real split sites are much further apart.
+SITE_TOLERANCE = 0.02
+# Without a cell, the same test in fractional units.
+FRACTIONAL_TOLERANCE = 2e-3
+_FRACTION_RE = re.compile(r"^([+-]?\d+)/(\d+)$")
+_DUMMY_FLAGS = {"dum", "dummy"}
+
+
+def _element_symbol(value: str, preferred: frozenset[str] | set[str] = frozenset()) -> str:
+    """Element of a CIF type symbol or atom label.
+
+    'Fe3+', 'O2-' and 'Ca1' read naturally. An upper-case label such as
+    'CA1' is ambiguous: an element of the declared formula is preferred, then
+    a valid two-letter symbol.
+    """
+    letters = re.match(r"\s*([A-Za-z]{1,2})", value)
+    if not letters:
         return "X"
-    symbol = match.group(1)
-    return symbol[0].upper() + symbol[1:].lower()
+    text = letters.group(1)
+    one = text[0].upper()
+    two = one + text[1:].lower() if len(text) == 2 else None
+    if two is not None and text[1].islower() and two in ELEMENTS:
+        return two
+    if two is not None and text[1].isupper():
+        if two in preferred and one not in preferred:
+            return two
+        if one in preferred and two not in preferred:
+            return one
+        if two in ELEMENTS:
+            return two
+    return one
+
+
+def formula_elements(cif: CifData) -> dict[str, float]:
+    """Element counts of _chemical_formula_sum (empty when absent or unreadable)."""
+    text = cif.get("_chemical_formula_sum") or ""
+    if text.strip() in {"", "?", "."}:
+        return {}
+    counts: dict[str, float] = {}
+    for token in text.replace("'", " ").replace('"', " ").split():
+        match = re.fullmatch(r"([A-Z][a-z]?)(\d*\.?\d*)", token)
+        if not match or match.group(1) not in ELEMENTS:
+            return {}
+        number = match.group(2)
+        counts[match.group(1)] = counts.get(match.group(1), 0.0) + (float(number) if number else 1.0)
+    return counts
+
+
+def _coordinate(value: str) -> float:
+    """Fractional coordinate; a plain fraction such as 1/3 is accepted."""
+    match = _FRACTION_RE.match(value.strip())
+    if match and int(match.group(2)) != 0:
+        return int(match.group(1)) / int(match.group(2))
+    return cif_number(value)
+
+
+def _defined(row: list[str], column: int | None) -> bool:
+    return column is not None and row[column] not in {".", "?"}
+
+
+def _anisotropic(cif: CifData, direct: np.ndarray | None):
+    """B equivalent to the anisotropic U_ij or B_ij of each labelled site.
+
+    Ueq = 1/3 Σ U_ij a*_i a*_j (a_i·a_j) (Fischer & Tillmanns, 1988);
+    B = 8π² Ueq. Without a cell, the mean of the diagonal is used.
+    """
+    result, tensors = {}, {}
+    metric = reciprocal_lengths = None
+    if direct is not None:
+        metric = direct.T @ direct
+        reciprocal_lengths = np.linalg.norm(np.linalg.inv(direct), axis=1)
+    for loop in cif.loops:
+        tags = [tag.lower() for tag in loop.tags]
+        if "_atom_site_aniso_label" not in tags:
+            continue
+        for kind, scale in (("u", 8.0 * math.pi * math.pi), ("b", 1.0)):
+            names = [f"_atom_site_aniso_{kind}_{i}{j}" for i, j in
+                     ((1, 1), (2, 2), (3, 3), (1, 2), (1, 3), (2, 3))]
+            if not all(name in tags for name in names[:3]):
+                continue
+            columns = [tags.index(name) if name in tags else None for name in names]
+            label_column = tags.index("_atom_site_aniso_label")
+            for row in loop.rows:
+                try:
+                    values = [cif_number(row[c]) if _defined(row, c) else 0.0 for c in columns]
+                except XRDDataError:
+                    continue
+                tensor = np.array([[values[0], values[3], values[4]],
+                                   [values[3], values[1], values[5]],
+                                   [values[4], values[5], values[2]]])
+                if metric is None:
+                    equivalent = float(np.trace(tensor)) / 3.0
+                else:
+                    scaled = tensor * np.outer(reciprocal_lengths, reciprocal_lengths)
+                    equivalent = float(np.sum(scaled * metric)) / 3.0
+                label = row[label_column]
+                result[label] = scale * equivalent
+                # A partial loop supplies an equivalent B only. Never infer
+                # zero covariances from absent or unknown CIF fields.
+                if direct is not None and all(_defined(row, c) for c in columns):
+                    tensors[label] = matrix(np.asarray(values)*factors(direct)*(scale/EIGHT_PI2))
+            break
+    return result, tensors
 
 
 def expanded_atoms(
     cif: CifData,
     symmetry: Sequence[tuple[np.ndarray, np.ndarray]],
+    direct: np.ndarray | None = None,
 ) -> list[CrystalAtom]:
-    """Expand the asymmetric unit with explicit CIF symmetry operations."""
+    """Expand the asymmetric unit with explicit CIF symmetry operations.
+
+    ``direct`` (basis vectors as columns) lets coincident images be detected
+    in Å; without it a fractional tolerance is used.
+    """
 
     asymmetric: list[CrystalAtom] = []
+    preferred = set(formula_elements(cif))
+    anisotropic, tensors = _anisotropic(cif, direct)
     for loop in cif.loops:
         tags = [tag.lower() for tag in loop.tags]
         required = (
@@ -220,56 +329,37 @@ def expanded_atoms(
         if not all(name in tags for name in required):
             continue
         x_column, y_column, z_column = (tags.index(name) for name in required)
-        label_column = tags.index("_atom_site_label") if "_atom_site_label" in tags else None
-        element_column = (
-            tags.index("_atom_site_type_symbol")
-            if "_atom_site_type_symbol" in tags
-            else label_column
-        )
-        occupancy_column = (
-            tags.index("_atom_site_occupancy")
-            if "_atom_site_occupancy" in tags
-            else None
-        )
-        b_iso_column = (
-            tags.index("_atom_site_b_iso_or_equiv")
-            if "_atom_site_b_iso_or_equiv" in tags
-            else None
-        )
-        u_iso_column = (
-            tags.index("_atom_site_u_iso_or_equiv")
-            if "_atom_site_u_iso_or_equiv" in tags
-            else None
-        )
+
+        def column(name: str) -> int | None:
+            return tags.index(name) if name in tags else None
+
+        label_column = column("_atom_site_label")
+        element_column = column("_atom_site_type_symbol")
+        if element_column is None:
+            element_column = label_column
+        occupancy_column = column("_atom_site_occupancy")
+        b_iso_column = column("_atom_site_b_iso_or_equiv")
+        u_iso_column = column("_atom_site_u_iso_or_equiv")
+        flag_column = column("_atom_site_calc_flag")
         for number, row in enumerate(loop.rows, start=1):
+            if _defined(row, flag_column) and row[flag_column].lower() in _DUMMY_FLAGS:
+                continue  # residual peaks and other dummy sites carry no scattering
             label = row[label_column] if label_column is not None else f"A{number}"
             raw_element = row[element_column] if element_column is not None else label
-            occupancy = (
-                cif_number(row[occupancy_column])
-                if occupancy_column is not None and row[occupancy_column] not in {".", "?"}
-                else 1.0
-            )
-            b_iso = (
-                cif_number(row[b_iso_column])
-                if b_iso_column is not None and row[b_iso_column] not in {".", "?"}
-                else 0.0
-            )
-            if (
-                b_iso_column is None
-                and u_iso_column is not None
-                and row[u_iso_column] not in {".", "?"}
-            ):
+            occupancy = cif_number(row[occupancy_column]) if _defined(row, occupancy_column) else 1.0
+            if _defined(row, b_iso_column):
+                b_iso = cif_number(row[b_iso_column])
+            elif _defined(row, u_iso_column):
                 b_iso = 8.0 * math.pi * math.pi * cif_number(row[u_iso_column])
+            else:
+                b_iso = anisotropic.get(label, 0.0)
             asymmetric.append(
                 CrystalAtom(
                     label=label,
-                    element=_element_symbol(raw_element),
+                    element=_element_symbol(raw_element, preferred),
                     fractional=np.array(
-                        [
-                            cif_number(row[x_column]),
-                            cif_number(row[y_column]),
-                            cif_number(row[z_column]),
-                        ],
+                        [_coordinate(row[x_column]), _coordinate(row[y_column]),
+                         _coordinate(row[z_column])],
                         dtype=float,
                     ),
                     occupancy=occupancy,
@@ -278,34 +368,82 @@ def expanded_atoms(
             )
         break
 
+    def same(difference: np.ndarray) -> bool:
+        difference = difference - np.rint(difference)
+        if direct is None:
+            return float(np.linalg.norm(difference)) < FRACTIONAL_TOLERANCE
+        return float(np.linalg.norm(direct @ difference)) < SITE_TOLERANCE
+
     result: list[CrystalAtom] = []
     for atom in asymmetric:
         # Remove repeated images of this source site only. Independent disorder
         # components retain their own occupancy and displacement parameters.
         images: list[np.ndarray] = []
+        tensor = tensors.get(atom.label)
+        if tensor is not None:
+            rotations = [r for r, t in symmetry
+                         if same(r @ atom.fractional + t - atom.fractional)]
+            if rotations:
+                tensor = stabilize(tensor, rotations)
         for matrix, translation in symmetry:
             fractional = matrix @ atom.fractional + translation
             fractional = fractional - np.floor(fractional)
             fractional[np.isclose(fractional, 1.0, rtol=0., atol=1e-9)] = 0.0
-            duplicate = False
-            for existing in images:
-                difference = fractional - existing
-                difference -= np.rint(difference)
-                if np.linalg.norm(difference) < 1e-7:
-                    duplicate = True
-                    break
-            if not duplicate:
-                images.append(fractional)
-                result.append(
-                    CrystalAtom(
-                        label=atom.label,
-                        element=atom.element,
-                        fractional=fractional,
-                        occupancy=atom.occupancy,
-                        b_iso=atom.b_iso,
-                    )
+            if any(same(fractional - existing) for existing in images):
+                continue
+            images.append(fractional)
+            result.append(
+                CrystalAtom(
+                    label=atom.label,
+                    element=atom.element,
+                    fractional=fractional,
+                    occupancy=atom.occupancy,
+                    b_iso=atom.b_iso,
+                    u_star=components(matrix @ tensor @ matrix.T) if tensor is not None else None,
                 )
+            )
     return result
+
+
+def composition_issues(cif: CifData, atoms: Sequence[CrystalAtom],
+                       *, relative: float = 0.02) -> tuple[dict, ...]:
+    """Disagreements between the expanded cell and _chemical_formula_sum × Z.
+
+    Each issue is a dict with ``code`` and context. Without Z only the
+    proportions are compared.
+    """
+    formula = formula_elements(cif)
+    if not formula or not atoms:
+        return ()
+    found: dict[str, float] = {}
+    for atom in atoms:
+        found[atom.element] = found.get(atom.element, 0.0) + atom.occupancy
+    z_text = cif.get("_cell_formula_units_z") or ""
+    try:
+        z = cif_number(z_text) if z_text.strip() not in {"", "?", "."} else None
+    except XRDDataError:
+        z = None
+    if z is not None and z <= 0:
+        z = None
+    if z is None:
+        # The ratio found/formula must be the same for every element.
+        ratios = [found.get(element, 0.0) / count for element, count in formula.items() if count > 0]
+        z = sum(ratios) / len(ratios) if ratios else 0.0
+        if z <= 0:
+            return ({"code": "composition", "found": found, "expected": formula, "z": None},)
+        estimated = True
+    else:
+        estimated = False
+    expected = {element: count * z for element, count in formula.items()}
+    mismatched = any(
+        abs(found.get(element, 0.0) - expected.get(element, 0.0))
+        > max(relative * expected.get(element, 0.0), 0.05)
+        for element in set(found) | set(expected)
+    )
+    if not mismatched:
+        return ()
+    return ({"code": "composition", "found": found, "expected": expected,
+             "z": None if estimated else z},)
 
 
 @dataclass
@@ -324,6 +462,8 @@ class CrystalStructure:
     space_group: str
     formula: str
     symmetry_expressions: tuple[str, ...] = ()
+    # Non-fatal problems found while reading (see composition_issues).
+    issues: tuple[dict, ...] = ()
 
     @classmethod
     def from_cif(cls, cif: CifData) -> "CrystalStructure":
@@ -350,7 +490,7 @@ class CrystalStructure:
             "not specified",
         )
         expressions, symmetry = cif_symmetry(cif, direct.T @ direct)
-        atoms = expanded_atoms(cif, symmetry)
+        atoms = expanded_atoms(cif, symmetry, direct)
         formula = cif.get("_chemical_formula_sum", default="not specified") or "not specified"
         return cls(
             cif,
@@ -367,6 +507,7 @@ class CrystalStructure:
             space_group,
             formula,
             expressions,
+            composition_issues(cif, atoms),
         )
 
     def reciprocal_vector(self, hkl: Sequence[int]) -> np.ndarray:
@@ -401,16 +542,7 @@ class CrystalStructure:
         return sorted(result)
 
     def is_systematically_absent(self, hkl: Sequence[int]) -> bool:
-        h = np.asarray(hkl, dtype=float)
-        coefficients: dict[tuple[int, int, int], complex] = {}
-        for matrix, translation in self.symmetry:
-            q = matrix.T @ h
-            q_int = tuple(int(value) for value in np.rint(q))
-            phase = np.exp(2j * np.pi * float(np.dot(h, translation)))
-            coefficients[q_int] = coefficients.get(q_int, 0j) + phase
-        return bool(coefficients) and all(
-            abs(value) < 1e-7 for value in coefficients.values()
-        )
+        return is_absent(hkl, self.symmetry)
 
 
 @dataclass(frozen=True)
@@ -459,7 +591,9 @@ __all__ = [
     "DisplayAtom",
     "cif_number",
     "direct_basis",
+    "composition_issues",
     "expanded_atoms",
+    "formula_elements",
     "parse_symmetry_operation",
     "unit_cell_display_atoms",
 ]

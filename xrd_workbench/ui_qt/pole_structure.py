@@ -1,10 +1,7 @@
 """Embed the shared Qt structure viewer beside a calculated pole figure."""
 
-from copy import deepcopy
-
 import numpy as np
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QImage, QPainter
 from PySide6.QtWidgets import QSplitter
 
 from ..localization import tr
@@ -58,32 +55,3 @@ class PoleStructureView(StructureViewerPage):
     def retranslate(self):
         super().retranslate()
         self.display_section.set_title(tr("qt.structure_display"))
-
-    def figure_for_export(self, figure):
-        """Include the visible native drawing without changing the live figure."""
-        if self.isHidden() or self.canvas.scene is None:
-            return figure
-        result = deepcopy(figure)
-        width, height = figure.get_size_inches()
-        result.set_size_inches(2 * width, height)
-        for axes in result.axes:
-            left, bottom, w, h = axes.get_position(original=True).bounds
-            axes.set_position([left / 2, bottom, w / 2, h])
-        # Render the same painter at higher resolution, keeping pan, zoom,
-        # occupancy sectors, hatching and all visibility settings intact.
-        scale = 3
-        image = QImage(self.canvas.width() * scale, self.canvas.height() * scale,
-                       QImage.Format.Format_RGBA8888)
-        image.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(image)
-        try:
-            painter.scale(scale, scale)
-            self.canvas.render(painter, self.canvas.rect().topLeft())
-        finally:
-            painter.end()
-        pixels = np.frombuffer(image.constBits(), dtype=np.uint8).reshape(
-            image.height(), image.width(), 4).copy()
-        axes = result.add_axes([.5, 0, .5, 1])
-        axes.imshow(pixels)
-        axes.set_axis_off()
-        return result

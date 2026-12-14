@@ -20,9 +20,12 @@ from ..models.scan import Scan1D
 from .background_steps import StepCandidate, detect_steps
 from .joint_fit import (
     ComponentSeed, FitCancelled, FittedComponent, JointFitError, JointFitProgress,
-    JointFitResult, LevelHint, joint_fit, shape, voigt_fwhm, widths_for_fwhm,
+    JointFitResult, LevelHint, joint_fit, line_shape, shape, voigt_fwhm, widths_for_fwhm,
 )
-from .peak_fitting import companion_two_theta
+from .smoothing import smooth
+from .spectral_lines import (
+    Companion, companion_slope, is_two_theta_axis, pair_by_position,
+)
 
 ASYMMETRY_EVIDENCE = 3.0   # antisymmetric residual needed to try a split profile, in σ
 ASYMMETRY_SIGNIFICANCE = 3.0  # |ratio − 1| needed to keep it, in its standard error
@@ -91,7 +94,9 @@ def suggest_steps(scan: Scan1D, settings: BackgroundSettings, *,
     if x.size < 50 or np.any(np.diff(x) <= 0):
         return []
     angular = scan.axis_name.lower().replace(" ", "") in {"2theta", "2θ", "twotheta"}
-    found = detect_steps(x, y, wavelength=wavelength if angular else None,
+    from .detector_noise import detector_noise
+    signal = detector_noise(x, y, scan.metadata.get("powder_optics"), scan.axis_name)
+    found = detect_steps(x, y, period=signal.period if signal else None, wavelength=wavelength if angular else None,
                          ignored=settings.ignored)
     known = [p for p, _w in settings.steps] + list(settings.rejected_steps)
     return [c for c in found if all(abs(c.position - p) > 0.05 for p in known)
@@ -104,7 +109,8 @@ def _inside(position: float, intervals) -> bool:
 
 # -------------------------------------------------------------------- fit
 
-def _seed(peak: SessionPeak, *, asymmetric: bool) -> ComponentSeed:
+def _seed(peak: SessionPeak, *, asymmetric: bool,
+          companion: Companion | None = None) -> ComponentSeed:
     sigma, gamma = peak.source_sigma, peak.source_gamma
     if not (sigma > 0 and gamma > 0):
         sigma, gamma = widths_for_fwhm(max(float(peak.source_fwhm), 1e-6))
@@ -117,7 +123,7 @@ def _seed(peak: SessionPeak, *, asymmetric: bool) -> ComponentSeed:
         sigma, gamma = sigma * scale, gamma * scale
     return ComponentSeed(float(peak.source_center), max(float(peak.source_height), 1e-12),
                          float(sigma), float(gamma), peak.number, ratio,
-                         width_limit(peak) / 3.0)
+                         width_limit(peak) / 3.0, companion)
 
 
 def width_limit(peak: SessionPeak) -> float:
@@ -162,7 +168,10 @@ def _asymmetry_evidence(x, y, result: JointFitResult, component: FittedComponent
     and width, so a large projection on the asymmetry direction means the
     extra parameter would explain real structure, in standard deviations.
     """
-    window = np.abs(x - component.center) <= 4.0 * component.fwhm
+    low = high = component.center
+    if component.companion is not None and np.isfinite(component.companion_center):
+        low, high = sorted((component.center, component.companion_center))
+    window = (x >= low - 4.0 * component.fwhm) & (x <= high + 4.0 * component.fwhm)
     if np.count_nonzero(window) < 8:
         return 0.0
     xs = x[window]
@@ -170,14 +179,15 @@ def _asymmetry_evidence(x, y, result: JointFitResult, component: FittedComponent
     a, k = result.noise
     weight = 1.0 / np.maximum(a + k * np.maximum(model, 0.0), 1e-300)
     c, sigma, gamma, h = component.center, component.sigma, component.gamma, component.height
-    base = shape(xs, c, sigma, gamma, 1.0)
+    companion = component.companion
+    base = line_shape(xs, c, sigma, gamma, 1.0, companion)
 
     def derivative(**change):
         values = dict(center=c, sigma=sigma, gamma=gamma, ratio=1.0)
         name, delta = next(iter(change.items()))
         values[name] = values[name] + delta
-        return h * (shape(xs, values["center"], values["sigma"], values["gamma"],
-                          values["ratio"]) - base) / delta
+        return h * (line_shape(xs, values["center"], values["sigma"], values["gamma"],
+                               values["ratio"], companion) - base) / delta
 
     direction = derivative(ratio=1e-4)
     # Remove what a shift, width change, height or local background could explain.
@@ -203,7 +213,8 @@ def _significant(component: FittedComponent) -> bool:
     return inside and abs(component.asymmetry - 1.0) >= ASYMMETRY_SIGNIFICANCE * error
 
 
-def _refine(x, y, peaks, settings, hints, background, cancelled=None, progress=None):
+def _refine(x, y, peaks, settings, hints, background, cancelled=None, progress=None,
+            companion: Companion | None = None):
     """Joint fit with automatic choice of split profiles; returns the result.
 
     Peaks keep their current profile type in the first pass. A split profile
@@ -212,7 +223,8 @@ def _refine(x, y, peaks, settings, hints, background, cancelled=None, progress=N
     Do Fit on unchanged data therefore needs a single pass.
     """
     fixed = {p.number for p in peaks if p.symmetric_only}
-    seeds = [_seed(p, asymmetric=p.asymmetry is not None and p.number not in fixed)
+    seeds = [_seed(p, asymmetric=p.asymmetry is not None and p.number not in fixed,
+                   companion=companion if p.kind == "primary" else None)
              for p in peaks]
     last_progress = None
 
@@ -277,7 +289,8 @@ def _refine(x, y, peaks, settings, hints, background, cancelled=None, progress=N
 def _symmetric_seed(component: FittedComponent) -> ComponentSeed:
     scale = (1.0 + (component.asymmetry or 1.0)) / 2.0
     return ComponentSeed(component.center, component.height, component.sigma * scale,
-                         component.gamma * scale, component.key, None)
+                         component.gamma * scale, component.key, None,
+                         companion=component.companion)
 
 
 def _stored_peak(peak: SessionPeak, component: FittedComponent, x: np.ndarray,
@@ -306,6 +319,39 @@ def _stored_peak(peak: SessionPeak, component: FittedComponent, x: np.ndarray,
     )
 
 
+def _linked_values(parent: SessionPeak, component: FittedComponent, x: np.ndarray,
+                   result: JointFitResult) -> dict | None:
+    """Fields of the Kα2 line of a fitted doublet, or None when it is not diffracted."""
+    companion = component.companion
+    center = component.companion_center
+    if companion is None or center is None or not np.isfinite(center):
+        return None
+    ratio = component.asymmetry or 1.0
+    right = component.fwhm * 2.0 / (1.0 + ratio)
+    step = float(np.median(np.diff(x)))
+    low = center - max(PROFILE_REACH * right * ratio, 15 * step)
+    high = center + max(PROFILE_REACH * right, 15 * step)
+    window = x[(x >= low) & (x <= high)]
+    if window.size < 2:
+        window = np.array([max(low, x[0]), min(high, x[-1])])
+    scale = companion.intensity_ratio
+    slope = companion_slope(component.center, companion.wavelength_ratio)
+    errors = {}
+    for name, factor in (("center", slope), ("height", scale), ("area", scale), ("fwhm", 1.0)):
+        value = component.errors.get(name)
+        if value is not None and np.isfinite(value):
+            errors[name] = float(abs(factor) * value)
+    height = scale * component.height
+    return dict(
+        source_center=float(center), source_x=window, source_background=result.background(window),
+        source_profile=height * shape(window, center, component.sigma, component.gamma, ratio),
+        source_height=float(height), source_area=float(scale * component.area),
+        source_fwhm=float(component.fwhm), source_sigma=float(component.sigma),
+        source_gamma=float(component.gamma), refined=True, errors=errors,
+        asymmetry=component.asymmetry, kind="ka2", parent_number=parent.number,
+        linked=True, filled=parent.filled)
+
+
 def _arrays(scan: Scan1D):
     x = np.asarray(scan.x, dtype=float)
     y = np.asarray(scan.y, dtype=float)
@@ -323,12 +369,12 @@ _FIT_FIELDS = ("source_center", "source_height", "source_fwhm", "source_sigma",
                "max_fwhm")
 _RESULT_FIELDS = ("source_center", "source_x", "source_background", "source_profile",
                   "source_height", "source_area", "source_fwhm", "source_sigma",
-                  "source_gamma", "refined", "errors", "asymmetry", "max_fwhm")
+                  "source_gamma", "refined", "errors", "asymmetry", "max_fwhm", "smoothed")
 
 
-def _fit_signature(peaks, background) -> tuple:
+def _fit_signature(peaks, background, smoothing=None) -> tuple:
     return (tuple((p.number, *(getattr(p, name) for name in _FIT_FIELDS)) for p in peaks),
-            id(background))
+            id(background), smoothing)
 
 
 @dataclass(frozen=True)
@@ -343,6 +389,14 @@ class FitJob:
     settings: BackgroundSettings
     start: np.ndarray | None
     signature: tuple
+    # Kα2 of every primary peak (doublets); None: single lines.
+    companion: Companion | None = None
+    # Linked Kα2 rows (and free Kα2 rows to link) by parent number.
+    linked: tuple[tuple[int, int], ...] = ()
+    # Linked rows no longer modelled: removed at commit.
+    stale_linked: tuple[int, ...] = ()
+    # ``y`` is the smoothed curve (SmoothingSettings.fit): results are marked.
+    smoothed: bool = False
 
 
 @dataclass(frozen=True)
@@ -351,24 +405,58 @@ class FitOutcome:
     result: JointFitResult
     background: FittedBackground
     peaks: tuple[SessionPeak, ...]
+    # Kα2 lines of the doublets: (row number, fields) to update, fields of
+    # new rows, and linked row numbers to remove.
+    linked: tuple[tuple[int, dict], ...] = ()
+    added: tuple[dict, ...] = ()
+    removed: tuple[int, ...] = ()
 
 
 def prepare_fit(analysis: MeasurementAnalysis, uid: str, scan: Scan1D, *,
                 settings: BackgroundSettings, restart: bool = False,
-                require_peaks: bool = False) -> FitJob:
-    """Snapshot the inputs of a refinement (call in the owning thread)."""
-    peaks = tuple(sorted(analysis.peaks_for(uid, scan.axis_name),
-                         key=lambda p: p.source_center))
+                require_peaks: bool = False, companion: Companion | None = None) -> FitJob:
+    """Snapshot the inputs of a refinement (call in the owning thread).
+
+    With ``companion`` every primary peak is a Kα1 + Kα2 doublet: its Kα2
+    row (an existing linked row, else a free Kα2 row with that parent, else a
+    new row) is recomputed from it. Without, linked rows are removed.
+    """
+    if not is_two_theta_axis(scan.axis_name):
+        companion = None
+    current_peaks = tuple(sorted(analysis.peaks_for(uid, scan.axis_name),
+                                 key=lambda p: p.source_center))
+    primaries = {p.number for p in current_peaks if p.kind == "primary"}
+    linked: dict[int, int] = {}
+    stale: list[int] = []
+    for peak in current_peaks:
+        if peak.linked:
+            if companion is not None and peak.parent_number in primaries \
+                    and peak.parent_number not in linked:
+                linked[peak.parent_number] = peak.number
+            else:
+                stale.append(peak.number)
+    if companion is not None:
+        for peak in current_peaks:
+            if (peak.kind == "ka2" and not peak.linked and peak.parent_number in primaries
+                    and peak.parent_number not in linked):
+                linked[peak.parent_number] = peak.number
+    modelled = set(linked.values()) | set(stale)
+    peaks = tuple(p for p in current_peaks if p.number not in modelled)
     if require_peaks and not peaks:
         raise AnalysisFitError("no_peaks")
     x, y = _arrays(scan)
+    smoothing = analysis.smoothing_for(uid, scan.axis_name)
+    smoothing = smoothing if smoothing is not None and smoothing.fit else None
+    if smoothing is not None:
+        y = smooth(y, smoothing)
     current = analysis.background_for(uid, scan.axis_name)
     start = None
     if (not restart and isinstance(current, FittedBackground)
             and settings_for(current, settings.spacing) == settings):
         start = current.values(x)
     return FitJob(uid, scan.axis_name, x, y, peaks, settings, start,
-                  _fit_signature(peaks, current))
+                  _fit_signature(current_peaks, current, smoothing), companion,
+                  tuple(sorted(linked.items())), tuple(stale), smoothing is not None)
 
 
 def run_fit(job: FitJob, *, cancelled=None, progress=None) -> FitOutcome:
@@ -378,17 +466,36 @@ def run_fit(job: FitJob, *, cancelled=None, progress=None) -> FitOutcome:
     raised when it returns True.
     """
     result = _refine(job.x, job.y, list(job.peaks), job.settings, _hints(job.peaks),
-                     job.start, cancelled, progress)
+                     job.start, cancelled, progress, job.companion)
     settings = job.settings
     background = FittedBackground(
         job.axis_name, float(settings.spacing), result.knots, result.coefficients,
         result.steps, tuple(settings.rejected_steps), tuple(settings.excluded),
         tuple(settings.ignored))
     by_key = {c.key: c for c in result.components}
-    peaks = tuple(_stored_peak(p, by_key[p.number], job.x, result) for p in job.peaks)
+    smoothed = job.smoothed
+    peaks = tuple(replace(_stored_peak(p, by_key[p.number], job.x, result), smoothed=smoothed)
+                  for p in job.peaks)
+    rows = dict(job.linked)
+    linked, added, removed = [], [], list(job.stale_linked)
+    for peak in job.peaks:
+        if job.companion is None or peak.kind != "primary":
+            continue
+        values = _linked_values(peak, by_key[peak.number], job.x, result)
+        if values is not None:
+            values["smoothed"] = smoothed
+        number = rows.get(peak.number)
+        if values is None:
+            if number is not None:
+                removed.append(number)
+        elif number is None:
+            added.append(values)
+        else:
+            linked.append((number, values))
     if progress is not None:
         progress(FitProgress(99, "apply"))
-    return FitOutcome(job, result, background, peaks)
+    return FitOutcome(job, result, background, peaks, tuple(linked), tuple(added),
+                      tuple(removed))
 
 
 def commit_fit(analysis: MeasurementAnalysis, outcome: FitOutcome) -> None:
@@ -402,62 +509,80 @@ def commit_fit(analysis: MeasurementAnalysis, outcome: FitOutcome) -> None:
     current_peaks = tuple(sorted(analysis.peaks_for(job.uid, job.axis_name),
                                  key=lambda p: p.source_center))
     current_background = analysis.background_for(job.uid, job.axis_name)
-    if _fit_signature(current_peaks, current_background) != job.signature:
+    smoothing = analysis.smoothing_for(job.uid, job.axis_name)
+    smoothing = smoothing if smoothing is not None and smoothing.fit else None
+    if _fit_signature(current_peaks, current_background, smoothing) != job.signature:
         raise AnalysisFitError("stale")
     by_number = {p.number: p for p in current_peaks}
     updated = [replace(by_number[p.number], **{name: getattr(p, name) for name in _RESULT_FIELDS})
                for p in outcome.peaks]
+    # A row converted to a linked Kα2 keeps its fill and hkl; a row that was
+    # linked (and was removed meanwhile, unlikely) is skipped.
+    removed = set(outcome.removed)
+    for number, values in outcome.linked:
+        if number in by_number:
+            updated.append(replace(by_number[number], max_fwhm=None, **values))
+        else:
+            removed.discard(number)
     analysis.commit_fit(updated, scan_uid=job.uid, axis_name=job.axis_name,
-                        background=outcome.background)
+                        background=outcome.background, added=outcome.added,
+                        removed=tuple(sorted(removed)))
 
 
 def fit_measurement(analysis: MeasurementAnalysis, uid: str, scan: Scan1D, *,
-                    settings: BackgroundSettings, restart: bool = False) -> JointFitResult:
+                    settings: BackgroundSettings, restart: bool = False,
+                    companion: Companion | None = None) -> JointFitResult:
     """Refine the background and every accepted peak of ``scan``'s active axis.
 
     ``restart`` starts from a fresh background estimate (background
     recalculation); otherwise the current refined background is the start.
     Commits the result once; raises AnalysisFitError without changing anything.
     """
-    outcome = run_fit(prepare_fit(analysis, uid, scan, settings=settings, restart=restart))
+    outcome = run_fit(prepare_fit(analysis, uid, scan, settings=settings, restart=restart,
+                                  companion=companion))
     commit_fit(analysis, outcome)
     return outcome.result
 
 
 def prepare_refit(analysis: MeasurementAnalysis, uid: str, scan: Scan1D, *,
-                  spacing: float, settings: BackgroundSettings | None = None) -> FitJob:
+                  spacing: float, settings: BackgroundSettings | None = None,
+                  companion: Companion | None = None) -> FitJob:
     """Prepare Do Fit (requires accepted peaks)."""
     if settings is None:
         settings = settings_for(analysis.background_for(uid, scan.axis_name), spacing)
-    return prepare_fit(analysis, uid, scan, settings=settings, require_peaks=True)
+    return prepare_fit(analysis, uid, scan, settings=settings, require_peaks=True,
+                       companion=companion)
 
 
 def prepare_background(analysis: MeasurementAnalysis, uid: str, scan: Scan1D,
-                       spacing: float, settings: BackgroundSettings | None = None) -> FitJob:
+                       spacing: float, settings: BackgroundSettings | None = None,
+                       companion: Companion | None = None) -> FitJob:
     """Prepare a background recalculation from a fresh first estimate."""
     if settings is None:
         settings = settings_for(analysis.background_for(uid, scan.axis_name), spacing)
     return prepare_fit(analysis, uid, scan, settings=replace(settings, spacing=float(spacing)),
-                       restart=True)
+                       restart=True, companion=companion)
 
 
 def refit_analysis(analysis: MeasurementAnalysis, uid: str, scan: Scan1D, *,
-                   spacing: float, settings: BackgroundSettings | None = None) -> JointFitResult:
+                   spacing: float, settings: BackgroundSettings | None = None,
+                   companion: Companion | None = None) -> JointFitResult:
     """Do Fit: refine the accepted peaks together with the background."""
-    outcome = run_fit(prepare_refit(analysis, uid, scan, spacing=spacing, settings=settings))
+    outcome = run_fit(prepare_refit(analysis, uid, scan, spacing=spacing, settings=settings,
+                                    companion=companion))
     commit_fit(analysis, outcome)
     return outcome.result
 
 
 def recalculate_background(analysis: MeasurementAnalysis, uid: str, scan: Scan1D,
-                           spacing: float, settings: BackgroundSettings | None = None
-                           ) -> JointFitResult:
+                           spacing: float, settings: BackgroundSettings | None = None,
+                           companion: Companion | None = None) -> JointFitResult:
     """Fresh background estimate from the data minus accepted peaks, then refine.
 
     User intent (drawn levels, steps, intervals) is kept; accepted peaks are
     refined with the background, so a broad assigned peak is not absorbed.
     """
-    outcome = run_fit(prepare_background(analysis, uid, scan, spacing, settings))
+    outcome = run_fit(prepare_background(analysis, uid, scan, spacing, settings, companion))
     commit_fit(analysis, outcome)
     return outcome.result
 
@@ -468,37 +593,15 @@ def find_companion_pairs(table_peaks: tuple[SessionPeak, ...], kind: str, *,
     """Suggest non-conflicting positional matches between already accepted peaks."""
     primary = [peak for peak in table_peaks if peak.kind == "primary"]
     linked_parents = {peak.parent_number for peak in table_peaks if peak.kind == kind}
-    possible: list[tuple[float, CompanionProposal]] = []
-    for peak in primary:
-        if peak.number in linked_parents:
-            continue
-        center = peak.source_center * x_scale + x_shift
-        predicted = companion_two_theta(center, primary_wavelength, wavelength)
-        if not np.isfinite(predicted):
-            continue
-        distance = abs(predicted - center)
-        for candidate in primary:
-            if candidate.number == peak.number:
-                continue
-            measured = candidate.source_center * x_scale + x_shift
-            width = max(peak.source_fwhm, candidate.source_fwhm) * abs(x_scale)
-            tolerance = min(max(0.02, 0.35 * width), 0.45 * distance)
-            error = abs(measured - predicted)
-            if error <= tolerance:
-                possible.append((error / tolerance, CompanionProposal(
-                    peak.number, center, predicted, measured, candidate.number,
-                )))
-    # The best positional match wins; a table row participates in at most
-    # one new pair per search. No spectra are fitted or added here.
-    possible.sort(key=lambda entry: entry[0])
-    used: set[int] = set()
-    proposals: list[CompanionProposal] = []
-    for _score, proposal in possible:
-        if proposal.parent_number in used or proposal.existing_number in used:
-            continue
-        proposals.append(proposal)
-        used.update((proposal.parent_number, proposal.existing_number))
-    return proposals
+    centers = {peak.number: peak.source_center * x_scale + x_shift for peak in primary}
+    items = [(peak.number, centers[peak.number], peak.source_fwhm * abs(x_scale))
+             for peak in primary]
+    # A row that already has this companion is no parent, but may still be
+    # another row's companion. No spectra are fitted or added here.
+    pairs = pair_by_position(items, wavelength / primary_wavelength,
+                             parents=set(centers) - linked_parents)
+    return [CompanionProposal(pair.parent, centers[pair.parent], pair.predicted, pair.measured,
+                              pair.child) for pair in pairs]
 
 
 __all__ = ["AnalysisFitError", "BackgroundSettings", "FitJob", "FitOutcome",

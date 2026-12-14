@@ -22,6 +22,9 @@ def read_scan_file(
 
     source = Path(path)
     suffix = source.suffix.lower()
+    if suffix in {".cif", ".pdcif"}:
+        from .pdcif import read_pdcif
+        return read_pdcif(source, scan_factory=scan_factory)
     if suffix in {".xrdml", ".xml"}:
         return read_xrdml(source, scan_factory=scan_factory)
     if suffix == ".raw":

@@ -106,6 +106,6 @@ def test_debug_switch_controls_actual_search_and_worker_capture(ui, monkeypatch)
         return QDialog.DialogCode.Rejected
 
     monkeypatch.setattr(QDialog, "exec", check_report)
-    debug = DebugDialog(ui.window.plot_renderer_controller, timings=recorder)
+    debug = DebugDialog(ui.window, timings=recorder)
     debug._show_timings()
     debug.close()

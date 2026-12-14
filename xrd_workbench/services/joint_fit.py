@@ -23,6 +23,7 @@ from scipy.sparse.linalg import spsolve
 from scipy.special import erf, erfcx, voigt_profile, wofz
 
 from .background import estimate_background, estimate_search_background
+from .spectral_lines import Companion, companion_center, companion_slope
 from .timings import timed_stage, stage
 
 KAPPA = 4.0            # minimum background bend, in FWHM of a nearby component
@@ -71,6 +72,9 @@ class ComponentSeed:
     # seed's FWHM. A caller refining in several rounds passes the limit of
     # the first round, so the widths cannot grow without bound.
     widest: float | None = None
+    # A second spectral line (Kα2) with the same widths, at the position and
+    # area ratio the Companion gives; height, centre and widths are Kα1's.
+    companion: Companion | None = None
 
 
 @dataclass(frozen=True)
@@ -92,14 +96,26 @@ class FittedComponent:
     area: float
     errors: dict[str, float] = field(default_factory=dict)
     asymmetry: float | None = None   # left/right width ratio of a split Voigt
+    # Kα1 + Kα2 doublet: the other fields describe Kα1 alone.
+    companion: Companion | None = None
+
+    @property
+    def companion_center(self) -> float | None:
+        if self.companion is None:
+            return None
+        return companion_center(self.center, self.companion.wavelength_ratio)
+
+    @property
+    def companion_area(self) -> float | None:
+        return None if self.companion is None else self.companion.intensity_ratio * self.area
 
     def seed(self) -> ComponentSeed:
         return ComponentSeed(self.center, self.height, self.sigma, self.gamma, self.key,
-                             self.asymmetry)
+                             self.asymmetry, companion=self.companion)
 
     def values(self, x: np.ndarray) -> np.ndarray:
-        return self.height * shape(np.asarray(x, dtype=float), self.center, self.sigma,
-                                   self.gamma, self.asymmetry or 1.0)
+        return self.height * line_shape(np.asarray(x, dtype=float), self.center, self.sigma,
+                                        self.gamma, self.asymmetry or 1.0, self.companion)
 
 
 @dataclass(frozen=True)
@@ -150,6 +166,21 @@ def shape(x: np.ndarray, center: float, sigma: float, gamma: float,
     values = voigt(x, 1.0, center, sigma, gamma)
     left = x < center
     values[left] = voigt(x[left], 1.0, center, sigma * ratio, gamma * ratio)
+    return values
+
+
+def line_shape(x: np.ndarray, center: float, sigma: float, gamma: float,
+               ratio: float = 1.0, companion: Companion | None = None) -> np.ndarray:
+    """Unit-height first line plus, for a doublet, its second line.
+
+    The second line has the same widths and asymmetry; its height is the
+    intensity ratio (equal widths: the area ratio too).
+    """
+    values = shape(x, center, sigma, gamma, ratio)
+    if companion is not None:
+        second = companion_center(center, companion.wavelength_ratio)
+        if np.isfinite(second):
+            values = values + companion.intensity_ratio * shape(x, second, sigma, gamma, ratio)
     return values
 
 
@@ -207,6 +238,22 @@ def _shape_derivatives(x, center, sigma, gamma, ratio=1., *, asymmetric=False):
     if asymmetric:
         columns += (np.where(left, -u * slope_u, 0.),)
     return columns
+
+
+def _line_derivatives(x, center, sigma, gamma, ratio=1., companion=None, *,
+                      asymmetric=False):
+    """Derivatives of line_shape: the second line moves with dc₂/dc₁."""
+    columns = _shape_derivatives(x, center, sigma, gamma, ratio, asymmetric=asymmetric)
+    if companion is None:
+        return columns
+    second = companion_center(center, companion.wavelength_ratio)
+    if not np.isfinite(second):
+        return columns
+    extra = _shape_derivatives(x, second, sigma, gamma, ratio, asymmetric=asymmetric)
+    slope = companion_slope(center, companion.wavelength_ratio)
+    scale = companion.intensity_ratio
+    return tuple(own + scale * (other * slope if j == 0 else other)
+                 for j, (own, other) in enumerate(zip(columns, extra)))
 
 
 def split_fwhm(sigma: float, gamma: float, ratio: float = 1.0) -> float:
@@ -365,8 +412,8 @@ def initial_background(x: np.ndarray, y: np.ndarray, seeds, *, spacing: float,
     """First estimate from the measurement minus the prepared components."""
     remainder = np.asarray(y, dtype=float).copy()
     for seed in seeds:
-        remainder -= seed.height * shape(x, seed.center, seed.sigma, seed.gamma,
-                                         seed.asymmetry or 1.0)
+        remainder -= seed.height * line_shape(x, seed.center, seed.sigma, seed.gamma,
+                                              seed.asymmetry or 1.0, seed.companion)
     estimate = estimate_background(x, remainder, axis_name="", spacing=spacing,
                                    excluded=tuple(excluded),
                                    steps=tuple(float(p) for p in steps))
@@ -418,7 +465,7 @@ class _Problem:
         self.m = design.shape[1]
         # Lower bounds of the linear unknowns: background free, heights ≥ 0.
         self.lower = np.r_[np.full(self.m, -np.inf), np.zeros(len(layout))]
-        self.layout = layout            # (offset, asymmetric) per component
+        self.layout = layout            # (offset, asymmetric, companion) per component
         self.count = len(layout)
         self.step = float(np.median(np.diff(x)))
         self.hints = hints
@@ -449,28 +496,37 @@ class _Problem:
     def shapes(self, nonlinear):
         """(center, sigma, gamma, ratio) of each component."""
         result = []
-        for offset, asymmetric in self.layout:
+        for offset, asymmetric, _companion in self.layout:
             center, sigma, gamma = nonlinear[offset:offset + 3]
             ratio = float(np.exp(nonlinear[offset + 3])) if asymmetric else 1.0
             result.append((center, sigma, gamma, ratio))
         return result
 
-    def window(self, center, sigma, gamma, ratio):
+    def window(self, center, sigma, gamma, ratio, companion=None):
         fwhm = voigt_fwhm(sigma, gamma)
         left = max(PROFILE_WINDOW * fwhm * ratio, 50.0 * self.step)
         right = max(PROFILE_WINDOW * fwhm, 50.0 * self.step)
-        return (int(np.searchsorted(self.x, center - left)),
-                int(np.searchsorted(self.x, center + right, side="right")))
+        low = high = center
+        if companion is not None:
+            second = companion_center(center, companion.wavelength_ratio)
+            if np.isfinite(second):
+                low, high = min(center, second), max(center, second)
+        return (int(np.searchsorted(self.x, low - left)),
+                int(np.searchsorted(self.x, high + right, side="right")))
+
+    def companions(self):
+        return [companion for _offset, _asymmetric, companion in self.layout]
 
     @timed_stage("fit.profiles")
     def profiles(self, nonlinear):
         """Unit-height profiles as a sparse (points × components) matrix."""
         rows, cols, values = [], [], []
-        for i, parameters in enumerate(self.shapes(nonlinear)):
-            a, b = self.window(*parameters)
+        for i, (parameters, companion) in enumerate(zip(self.shapes(nonlinear),
+                                                        self.companions())):
+            a, b = self.window(*parameters, companion)
             rows.append(np.arange(a, b))
             cols.append(np.full(b - a, i))
-            values.append(shape(self.x[a:b], *parameters))
+            values.append(line_shape(self.x[a:b], *parameters, companion))
         if not rows:
             return sparse.csc_matrix((self.x.size, 0))
         return sparse.csc_matrix((np.concatenate(values),
@@ -600,19 +656,19 @@ class _Problem:
     def _directions(self, nonlinear, heights):
         """Assemble weighted profile derivative columns in sparse CSC order."""
         rows, values, bounds = [], [], [0]
-        for (_, asymmetric), height, parameters in zip(self.layout, heights,
-                                                       self.shapes(nonlinear), strict=True):
+        for (_, asymmetric, companion), height, parameters in zip(
+                self.layout, heights, self.shapes(nonlinear), strict=True):
             count = 4 if asymmetric else 3
             if height == 0.:
                 bounds.extend([bounds[-1]] * count)
                 continue
-            first, last = self.window(*parameters)
+            first, last = self.window(*parameters, companion)
             offset, length = bounds[-1], last - first
             bounds.extend(offset + j * length for j in range(1, count + 1))
             rows.extend([np.arange(first, last, dtype=np.int32)] * count)
             weight = self.omega[first:last] * height
-            values.extend(weight * column for column in _shape_derivatives(
-                self.x[first:last], *parameters, asymmetric=asymmetric))
+            values.extend(weight * column for column in _line_derivatives(
+                self.x[first:last], *parameters, companion, asymmetric=asymmetric))
         shape = (self.x.size, np.asarray(nonlinear).size)
         if not values:
             return sparse.csc_matrix(shape)
@@ -627,12 +683,12 @@ class _Problem:
         gamma and, for a split Voigt, the logarithm of its width ratio.
         """
         data = [self.weighted_design.toarray()]
-        for height, (offset, asymmetric) in zip(heights, self.layout):
+        for height, (offset, asymmetric, companion) in zip(heights, self.layout):
             size = 4 if asymmetric else 3
             own = np.array(nonlinear[offset:offset + size], dtype=float)
             def unit(values):
                 ratio = float(np.exp(values[3])) if asymmetric else 1.0
-                return shape(self.x, values[0], values[1], values[2], ratio)
+                return line_shape(self.x, values[0], values[1], values[2], ratio, companion)
             base = unit(own)
             fwhm = voigt_fwhm(own[1], own[2])
             block = np.empty((self.x.size, size + 1))
@@ -724,7 +780,7 @@ def joint_fit(x: np.ndarray, y: np.ndarray, seeds, *, spacing: float,
         reach = max(width, 5.0 * step)
         widest = (min(max(5.0 * width, 4.0 * step), span) if seed.widest is None
                   else min(max(float(seed.widest), 4.0 * step), span))
-        layout.append((len(start), seed.asymmetry is not None))
+        layout.append((len(start), seed.asymmetry is not None, seed.companion))
         start += [seed.center, min(sigma, widest * .99), min(gamma, widest * .99)]
         lower += [max(x[0], seed.center - reach), minimum, minimum]
         upper += [min(x[-1], seed.center + reach), widest, widest]
@@ -744,7 +800,8 @@ def joint_fit(x: np.ndarray, y: np.ndarray, seeds, *, spacing: float,
         background = initial_background(x, y, seeds, spacing=spacing, excluded=excluded,
                                         steps=[position for position, _width in steps])
     model = np.asarray(background, dtype=float) + sum(
-        s.height * shape(x, s.center, s.sigma, s.gamma, s.asymmetry or 1.0) for s in seeds)
+        s.height * line_shape(x, s.center, s.sigma, s.gamma, s.asymmetry or 1.0, s.companion)
+        for s in seeds)
     problem = _Problem(x, y, design, knots, hints,
                        np.array([h.level for h in hints]), layout, steps)
     problem.cancelled = cancelled
@@ -757,9 +814,16 @@ def joint_fit(x: np.ndarray, y: np.ndarray, seeds, *, spacing: float,
     previous = None
     robust = np.ones_like(x)
     def component_widths(values):
-        return np.array([(center, voigt_fwhm(sigma, gamma) * ratio, voigt_fwhm(sigma, gamma))
-                         for center, sigma, gamma, ratio in problem.shapes(values)]
-                        ).reshape(-1, 3)
+        rows = []
+        for (center, sigma, gamma, ratio), companion in zip(problem.shapes(values),
+                                                            problem.companions()):
+            width = voigt_fwhm(sigma, gamma)
+            rows.append((center, width * ratio, width))
+            if companion is not None:
+                second = companion_center(center, companion.wavelength_ratio)
+                if np.isfinite(second):
+                    rows.append((second, width * ratio, width))
+        return np.array(rows).reshape(-1, 3)
 
     # The weights, the noise law and the stiff zones of each pass follow a
     # reference model: normally the last solution. The weights depend on the
@@ -876,7 +940,7 @@ def joint_fit(x: np.ndarray, y: np.ndarray, seeds, *, spacing: float,
     covariance = _covariance(problem.full_jacobian(heights, nonlinear, minimum), reduced)
     components = []
     offset = m
-    for index, (height, (start_index, asymmetric)) in enumerate(zip(heights, layout)):
+    for index, (height, (start_index, asymmetric, _companion)) in enumerate(zip(heights, layout)):
         size = 5 if asymmetric else 4
         block = covariance[offset:offset + size, offset:offset + size]
         offset += size
@@ -896,7 +960,7 @@ def joint_fit(x: np.ndarray, y: np.ndarray, seeds, *, spacing: float,
         components.append(FittedComponent(
             seeds[index].key, float(center), float(height), float(sigma), float(gamma),
             split_fwhm(sigma, gamma, ratio), split_area(height, sigma, gamma, ratio), errors,
-            ratio if asymmetric else None))
+            ratio if asymmetric else None, seeds[index].companion))
     return JointFitResult(status, message, tuple(components), knots,
                           np.asarray(c[:spline_size], dtype=float), noise, reduced, evaluations,
                           tuple((position, sharpness, float(height)) for (position, sharpness), height
@@ -967,5 +1031,5 @@ __all__ = [
     "joint_fit", "seed_from_gesture", "estimate_noise", "initial_background",
     "locate_step", "filter_edge_angle", "step_width",
     "voigt", "voigt_fwhm", "voigt_area", "widths_for_fwhm",
-    "shape", "split_fwhm", "split_area",
+    "shape", "line_shape", "split_fwhm", "split_area",
 ]

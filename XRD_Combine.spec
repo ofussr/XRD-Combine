@@ -25,6 +25,10 @@ datas += [
     (str(project / "LICENSE"), "."),
     (str(project / "THIRD_PARTY_NOTICES.txt"), "."),
 ]
+# The workflow may also build an older source tag without the examples.
+examples = resources / "examples"
+if examples.is_dir():
+    datas += [(str(examples), "examples")]
 binaries = []
 hiddenimports = []
 for package in ("unit_cell_gui", "pyqtgraph", "spglib"):

@@ -10,9 +10,11 @@ import uuid
 import copy
 
 from .analysis import MeasurementAnalysis
+from .session_data import SessionData
 from .viewer import ViewerState
 from .pole_state import PolesState
 from .rsm_state import RSMState
+from .rietveld_state import RietveldState
 from .structures_state import StructuresState
 from .radiation import RadiationSettings
 
@@ -21,7 +23,8 @@ VIEWER = "viewer"
 STRUCTURES = "structures"
 POLES = "poles"
 RSM = "rsm"
-WORKSPACES = (VIEWER, STRUCTURES, POLES, RSM)
+RIETVELD = "rietveld"
+WORKSPACES = (VIEWER, STRUCTURES, POLES, RSM, RIETVELD)
 
 SCAN = "scan"
 CIF = "cif"
@@ -47,7 +50,7 @@ ProjectListener = Callable[[str, ProjectDocument | None, str | None], None]
 
 def workspace_state(kind):
     return {VIEWER: ViewerState, STRUCTURES: StructuresState,
-            POLES: PolesState, RSM: RSMState}[kind]()
+            POLES: PolesState, RSM: RSMState, RIETVELD: RietveldState}[kind]()
 
 
 @dataclass
@@ -59,6 +62,16 @@ class WorkspaceInstance:
     radiation: RadiationSettings = field(default_factory=RadiationSettings)
     analysis: MeasurementAnalysis = field(default_factory=MeasurementAnalysis)
     overrides: dict[str, ProjectDocument] = field(default_factory=dict)
+    session_fields: dict = field(default_factory=dict)
+    file_fields: dict = field(default_factory=dict)
+    opaque: dict | None = None
+
+    def detach(self, uid):
+        if self.kind == RIETVELD:
+            self.state.remove(uid, assigned=self.assigned)
+        else:
+            self.state.remove(uid)
+        self.overrides.pop(uid, None)
 
 
 def copy_instance(instance, documents, *, uid=None):
@@ -75,11 +88,18 @@ def copy_instance(instance, documents, *, uid=None):
         memo[id(document.payload)] = overrides[key].payload
     result = WorkspaceInstance(uid or instance.uid, instance.kind,
         copy.deepcopy(instance.state, memo), instance.assigned.copy(),
-        copy.deepcopy(instance.radiation), overrides=overrides)
+        copy.deepcopy(instance.radiation), overrides=overrides,
+        session_fields=copy.deepcopy(instance.session_fields),
+        file_fields=copy.deepcopy(instance.file_fields),
+        opaque=copy.deepcopy(instance.opaque))
     for peak in instance.analysis.peaks:
         result.analysis.put_peak(peak)
     for source, background in instance.analysis.backgrounds:
         result.analysis.set_background(source, background)
+    for source, axis, settings in instance.analysis.line_settings:
+        result.analysis.set_line_settings(source, axis, settings)
+    for source, axis, smoothing in instance.analysis.smoothings:
+        result.analysis.set_smoothing(source, axis, smoothing)
     result.analysis.reserve_peak_numbers(instance.analysis.next_peak_number)
     return result
 
@@ -151,6 +171,7 @@ class ProjectStore:
         self.instances = OrderedDict((kind, WorkspaceInstance(kind, kind, workspace_state(kind)))
                                      for kind in WORKSPACES)
         self.active_instance = VIEWER
+        self.session = SessionData()
         self.documents: OrderedDict[str, ProjectDocument] = OrderedDict()
         self._source_keys: dict[tuple[str, str, int], str] = {}
         self._listeners: list[ProjectListener] = []
@@ -183,6 +204,8 @@ class ProjectStore:
                           lambda self, value: setattr(self.instance(STRUCTURES), 'state', value))
     poles = property(lambda self: self.instance(POLES).state,
                      lambda self, value: setattr(self.instance(POLES), 'state', value))
+    rietveld = property(lambda self: self.instance(RIETVELD).state,
+                        lambda self, value: setattr(self.instance(RIETVELD), 'state', value))
     rsm = property(lambda self: self.instance(RSM).state,
                    lambda self, value: setattr(self.instance(RSM), 'state', value))
 
@@ -190,6 +213,8 @@ class ProjectStore:
         if len(self.instances) >= 256:
             raise ValueError('A project supports at most 256 workspace instances')
         previous = self.instance(source)
+        if previous.opaque is not None:
+            raise ValueError('This tab requires a newer version of XRD Combine')
         uid = uuid.uuid4().hex
         item = (copy_instance(previous, self.documents, uid=uid) if duplicate else
                 WorkspaceInstance(uid, previous.kind, workspace_state(previous.kind)))
@@ -213,7 +238,7 @@ class ProjectStore:
 
     def can_close_instance(self, uid):
         item = self.instances[uid]
-        return sum(other.kind == item.kind for other in self.instances.values()) > 1
+        return item.opaque is None and sum(other.kind == item.kind for other in self.instances.values()) > 1
 
     def close_instance(self, uid):
         """Discard one workspace, retaining a creation entry point for each kind."""
@@ -255,6 +280,7 @@ class ProjectStore:
             STRUCTURES: {CIF, CELL_PHASE},
             POLES: {CIF, CELL_PHASE, POLE_DATA, SCAN},
             RSM: {CIF, SCAN, RSM_DATA},
+            RIETVELD: {SCAN, CIF, CELL_PHASE},
         }.get(workspace, set())
 
     def assignment_error(self, uid, workspace):
@@ -325,7 +351,7 @@ class ProjectStore:
 
     def add_cif_document(self, source: str | Path, payload: Any) -> ProjectDocument:
         source = Path(source)
-        key = (CIF, str(source.resolve()), 0)
+        key = (CIF, str(source.resolve()), getattr(payload, "block_index", 0))
         return self._add(
             kind=CIF,
             name=payload.name,
@@ -443,6 +469,8 @@ class ProjectStore:
                     exclusive_kinds = {CIF, CELL_PHASE}
             elif workspace == POLES and document.kind in {POLE_DATA, SCAN}:
                 exclusive_kinds = {POLE_DATA, SCAN} if document.kind == POLE_DATA else {POLE_DATA}
+            elif workspace == RIETVELD and document.kind == SCAN and not additive:
+                exclusive_kinds = {SCAN}
             elif workspace == RSM and document.kind in {SCAN, RSM_DATA}:
                 from .phase_scan import angular_axis
                 rocking = document.kind == SCAN and angular_axis(document.payload.axis_name) == 'omega'
@@ -455,6 +483,12 @@ class ProjectStore:
                         assigned.remove(other_uid)
                         item.state.remove(other_uid)
                         self._emit('unassigned', other, workspace_id)
+            if (workspace == RIETVELD and SCAN in exclusive_kinds
+                    and uid not in assigned and item.state.patterns):
+                # A new replacement scan starts with the whole phase catalogue.
+                item.state.patterns.clear()
+                item.state.series_options.clear()
+                item.state.clear_scan()
             for other_uid in tuple(assigned):
                 other = self.documents.get(other_uid)
                 if (
@@ -463,16 +497,18 @@ class ProjectStore:
                     and other.kind in exclusive_kinds
                 ):
                     assigned.remove(other_uid)
-                    item.state.remove(other_uid)
+                    item.detach(other_uid)
                     self._emit("unassigned", other, workspace_id)
             if uid not in assigned:
                 assigned.add(uid)
-                item.state.sync_document(document)
+                if workspace == RIETVELD and additive and document.kind == SCAN:
+                    item.state.add_scan(uid)
+                else:
+                    item.state.sync_document(document)
                 changed = True
         elif uid in assigned:
             assigned.remove(uid)
-            item.state.remove(uid)
-            item.overrides.pop(uid, None)
+            item.detach(uid)
             if workspace == VIEWER and document.kind == SCAN:
                 item.analysis.invalidate_measurement(uid)
             changed = True
@@ -528,16 +564,23 @@ class ProjectStore:
         self._emit("renamed", document)
         return document
 
+    def referenced_by_saved_data(self, uid):
+        return uid in self.session.dependencies(self.instances.values())
+
     def remove(self, uid: str) -> None:
+        if self.referenced_by_saved_data(uid):
+            raise ValueError('This source is referenced by saved data')
         document = self.documents.pop(uid)
+        self.session.document_fields.pop(uid, None)
         # Derived curves keep their own payload and replayable recipe; their
         # provenance must not point at a document that no longer exists.
         for child in self.documents.values():
             if child.parent_uid == uid:
                 child.parent_uid = None
         for item in self.instances.values():
-            item.state.remove(uid)
-            item.overrides.pop(uid, None)
+            if item.opaque is not None:
+                continue
+            item.detach(uid)
             if item.kind == RSM:
                 item.state.invalidate_phase(uid, removed=True)
             item.analysis.invalidate_document(uid)
@@ -551,5 +594,7 @@ class ProjectStore:
         self._emit("removed", document)
 
     def clear(self) -> None:
+        if any(self.referenced_by_saved_data(uid) for uid in self.documents):
+            raise ValueError("This project contains referenced sources")
         for uid in tuple(self.documents):
             self.remove(uid)

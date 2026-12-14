@@ -1,4 +1,4 @@
-"""Angular phases in both renderers, fixed-angle editing and asynchronous updates."""
+"""Angular phases, fixed-angle editing and asynchronous updates."""
 
 import math
 import time
@@ -16,11 +16,9 @@ from xrd_workbench.models.project import VIEWER
 pytestmark = pytest.mark.skipif(not PYSIDE_AVAILABLE, reason='PySide6 is unavailable')
 
 
-@pytest.mark.parametrize('renderer', ['pyqtgraph', 'matplotlib'])
-def test_phi_autofill_overlay_and_selection_preserve_real_bragg_angle(ui, renderer):
+def test_phi_autofill_overlay_and_selection_preserve_real_bragg_angle(ui):
     add_scan(ui)
     doc = add_phase(ui)
-    ui.window.change_plot_renderer(renderer)
     settle(ui)
     viewer = ui.viewer
     controls = viewer.phase_scan_controls
@@ -145,7 +143,7 @@ def test_replacing_cell_invalidates_reflections_from_previous_payload(ui):
 @pytest.mark.parametrize('offset', [0,17])
 def test_calculation_leaves_event_loop_live_and_discards_previous_geometry(ui, monkeypatch, offset):
     from PySide6.QtCore import QTimer
-    import xrd_workbench.ui_qt.viewer_page as module
+    from xrd_workbench.ui_qt.viewer import workers as module
     original = module.calculate_scan_reflections
     started, release, timer_ran = Event(), Event(), Event()
 
@@ -178,14 +176,15 @@ def test_calculation_leaves_event_loop_live_and_discards_previous_geometry(ui, m
 
 
 def test_phi_slider_and_number_are_linked_and_reuse_reflections(ui, monkeypatch):
-    import xrd_workbench.ui_qt.viewer_page as module
+    from xrd_workbench.ui_qt.viewer import phases, workers
     add_scan(ui)
     doc = add_phase(ui)
     settle(ui)
     original = ui.viewer._row_cache[doc.uid]
     def unexpected(*_args,**_kwargs):
         pytest.fail('Changing phi shift must not recalculate reflections.')
-    monkeypatch.setattr(module,'calculate_scan_reflections',unexpected)
+    for module in (phases, workers):
+        monkeypatch.setattr(module,'calculate_scan_reflections',unexpected)
     controls = ui.viewer.phase_scan_controls
     controls.phi_zero_slider.setValue(125)
     assert controls.phi_zero_spin.value() == 12.5
@@ -212,34 +211,23 @@ def test_inverted_range_is_reported_and_missing_bounds_stay_blank(ui):
     assert displayed_rows(ui,doc)
 
 
-@pytest.mark.parametrize('renderer',['pyqtgraph','matplotlib'])
-def test_cursor_coordinates_keep_counts_and_match_log_axis(ui,renderer):
+def test_cursor_coordinates_keep_counts_and_match_log_axis(ui):
     add_scan(ui,axis='2Theta',metadata=False)
-    ui.window.change_plot_renderer(renderer)
     viewer = ui.viewer
     viewer._set_limits((0,100),(1,1000))
     ui.app.processEvents()
     counts = viewer.status.text()
-    if renderer == 'pyqtgraph':
-        from PySide6.QtCore import QPointF
-        scene = viewer.pyqtgraph_plot.scan_plot_widget.scene()
-        point = viewer.pyqtgraph_plot.scan_view_box.mapViewToScene(QPointF(40,2))
-        scene.sigMouseMoved.emit(point)
-        viewer.pyqtgraph_plot.cursor_moved.emit('',None,None)
-        assert not viewer.cursor_position.text()
-        scene.sigMouseMoved.emit(point)
-    else:
-        from matplotlib.backend_bases import MouseEvent
-        px,py = viewer.scan_axis.transData.transform((40,100))
-        event = MouseEvent('motion_notify_event',viewer.canvas,px,py)
-        viewer.canvas.callbacks.process('motion_notify_event',event)
+    from PySide6.QtCore import QPointF
+    scene = viewer.pyqtgraph_plot.scan_plot_widget.scene()
+    point = viewer.pyqtgraph_plot.scan_view_box.mapViewToScene(QPointF(40,2))
+    scene.sigMouseMoved.emit(point)
+    viewer.pyqtgraph_plot.cursor_moved.emit('',None,None)
+    assert not viewer.cursor_position.text()
+    scene.sigMouseMoved.emit(point)
     assert '2θ = 40.00000°' in viewer.cursor_position.text()
     assert 'Y = 100' in viewer.cursor_position.text()
     assert viewer.status.text() == counts
     assert viewer._selected_point is None
-    if renderer == 'matplotlib':
-        viewer.canvas.callbacks.process('figure_leave_event',SimpleNamespace())
-        assert not viewer.cursor_position.text()
 
 
 @pytest.mark.parametrize('scale,coordinate,expected',[('sqrt',10,'100'),('square',100,'10')])

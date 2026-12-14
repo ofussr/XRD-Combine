@@ -1,4 +1,4 @@
-"""Experimental PyQtGraph surface for calculated pole figures."""
+"""PyQtGraph surface for calculated pole figures."""
 
 from __future__ import annotations
 
@@ -51,6 +51,7 @@ class PoleViewBox(pg.ViewBox):
     drag_moved = Signal(float, float)
     drag_finished = Signal(float, float)
     plot_clicked = Signal(float, float)
+    context_requested = Signal(float, float)
 
     def _view_position(self, event):
         point = self.mapToView(event.pos())
@@ -60,7 +61,9 @@ class PoleViewBox(pg.ViewBox):
         if event.button() == Qt.MouseButton.LeftButton:
             x, y = self._view_position(event)
             if event.isStart():
-                self.drag_started.emit(x, y)
+                start = self.mapToView(event.buttonDownPos())
+                self.drag_started.emit(float(start.x()), float(start.y()))
+                self.drag_moved.emit(x, y)
             elif event.isFinish():
                 self.drag_finished.emit(x, y)
             else:
@@ -77,11 +80,15 @@ class PoleViewBox(pg.ViewBox):
             self.plot_clicked.emit(x, y)
             event.accept()
             return
+        if event.button() == Qt.MouseButton.RightButton:
+            self.context_requested.emit(*self._view_position(event))
+            event.accept()
+            return
         super().mouseClickEvent(event)
 
 
 class ColourScale(QWidget):
-    """Small Qt-painted colour scale independent of Matplotlib."""
+    """Small Qt-painted colour scale."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -159,12 +166,13 @@ def colour_values(
 
 
 class PyQtGraphPolePlot(QWidget):
-    """Qt-native interactive surface used by the test renderer."""
+    """Qt-native interactive surface for calculated poles."""
 
     drag_started = Signal(float, float)
     drag_moved = Signal(float, float)
     drag_finished = Signal(float, float)
     plot_clicked = Signal(float, float)
+    context_requested = Signal(float, float)
     palette_changed = Signal()
 
     def __init__(self, parent=None, *, initial_view=None):
@@ -178,6 +186,11 @@ class PyQtGraphPolePlot(QWidget):
         self.plot_item.setMouseEnabled(x=True, y=True)
         self._legend = None
         self._labels = []
+        self._leaders = []
+        self._grid = []
+        self._grid_key = self._scale_key = self._legend_key = None
+        self._batches = {}
+        self._trace = None
 
         self.colour_scale = ColourScale()
         self.colour_scale.hide()
@@ -214,6 +227,7 @@ class PyQtGraphPolePlot(QWidget):
         self.view_box.drag_moved.connect(self.drag_moved.emit)
         self.view_box.drag_finished.connect(self.drag_finished.emit)
         self.view_box.plot_clicked.connect(self.plot_clicked.emit)
+        self.view_box.context_requested.connect(self.context_requested.emit)
         self.retranslate()
         self.reset_view()
         self._initial_view = QTimer(self)
@@ -251,21 +265,55 @@ class PyQtGraphPolePlot(QWidget):
     def save_image(self) -> None:
         save_plot_dialog(self.graphics, "pole_figure.png", parent=self)
 
-    def begin_frame(self, *, projection: str, angle_labels: bool, title: str) -> None:
-        if self._legend is not None:
-            scene = self._legend.scene()
-            if scene is not None:
-                scene.removeItem(self._legend)
-            self._legend = None
-        self.plot_item.clear()
-        self._labels.clear()
-        self.colour_scale.hide()
+    def hide_annotations(self):
+        for item in self._labels + self._leaders:
+            item.hide()
+
+    def begin_frame(self, *, projection: str, angle_labels: bool, title: str, preview=False) -> None:
+        self._used = set()
+        self._show_scale = self._show_legend = self._show_trace = False
+        if not preview:
+            for item in self._labels + self._leaders:
+                self.plot_item.removeItem(item)
+            self._labels.clear()
+            self._leaders.clear()
+        elif self._labels and self._labels[0].isVisible():
+            self.hide_annotations()
+        if self.title_label.text() != title:
+            self.title_label.setText(title)
         base = self.palette().color(QPalette.ColorRole.Base)
         foreground = self.palette().color(QPalette.ColorRole.Text)
+        key = (projection, angle_labels, base.rgba(), foreground.rgba())
+        if self._grid_key == key:
+            return
+        for item in self._grid:
+            self.plot_item.removeItem(item)
+        self._grid_key = key
         self.plot_widget.setBackground(base)
-        self.plot_item.setTitle("")
-        self.title_label.setText(title)
+        start = len(self.plot_item.items)
+        self._draw_grid(projection, angle_labels, foreground)
+        self._grid = self.plot_item.items[start:]
 
+    def finish_frame(self):
+        for key in self._batches.keys() - self._used:
+            self.plot_item.removeItem(self._batches.pop(key))
+        if not self._show_scale:
+            self.colour_scale.hide()
+        if not self._show_legend and self._legend is not None:
+            self._legend.hide()
+        if not self._show_trace and self._trace is not None:
+            self._trace.hide()
+
+    def set_trace(self, points):
+        self._show_trace = True
+        if self._trace is None:
+            self._trace = pg.PlotCurveItem(pen=pg.mkPen('#df8300', width=2))
+            self._trace.setZValue(2.)
+            self.plot_item.addItem(self._trace)
+        self._trace.setData(x=points[:, 0], y=points[:, 1])
+        self._trace.show()
+
+    def _draw_grid(self, projection, angle_labels, foreground):
         theta = np.linspace(0.0, 2.0 * math.pi, 361)
         self.plot_item.plot(
             np.cos(theta), np.sin(theta),
@@ -287,7 +335,7 @@ class PyQtGraphPolePlot(QWidget):
                 pen=pg.mkPen(grid_colour, width=0.7),
             )
             if angle_labels:
-                self.add_label((radius + 0.012, 0.012), f"{chi}°", grid_colour)
+                self._text_item((radius + 0.012, 0.012), f"{chi}°", grid_colour)
         radial_colour = QColor(foreground)
         radial_colour.setAlpha(58)
         for phi in range(0, 360, 10):
@@ -297,8 +345,8 @@ class PyQtGraphPolePlot(QWidget):
                 [0.0, math.sin(angle)],
                 pen=pg.mkPen(radial_colour, width=0.6),
             )
-        self.add_label((1.045, 0.0), "X", foreground, anchor=(0.5, 0.5))
-        self.add_label((0.0, 1.055), "Y", foreground, anchor=(0.5, 0.5))
+        self._text_item((1.045, 0.0), "X", foreground, anchor=(0.5, 0.5))
+        self._text_item((0.0, 1.055), "Y", foreground, anchor=(0.5, 0.5))
 
     def _scatter_clicked(self, _item, points, _event) -> None:
         """Forward clicks captured by a marker to the shared pole selector."""
@@ -306,6 +354,16 @@ class PyQtGraphPolePlot(QWidget):
             return
         position = points[0].pos()
         self.plot_clicked.emit(float(position.x()), float(position.y()))
+
+    def _batch(self, z):
+        self._used.add(z)
+        if z not in self._batches:
+            item = pg.ScatterPlotItem(pxMode=True)
+            item.setZValue(z)
+            item.sigClicked.connect(self._scatter_clicked)
+            self.plot_item.addItem(item)
+            self._batches[z] = item
+        return self._batches[z]
 
     def add_scatter(
         self,
@@ -330,7 +388,8 @@ class PyQtGraphPolePlot(QWidget):
         else:
             brushes = [pg.mkBrush(item) for item in colours]
         pen = pg.mkPen("#ffffff", width=0.8) if outlined else None
-        item = pg.ScatterPlotItem(
+        item = self._batch(z)
+        item.setData(
             x=x,
             y=y,
             size=diameters,
@@ -338,9 +397,6 @@ class PyQtGraphPolePlot(QWidget):
             brush=brushes,
             pxMode=True,
         )
-        item.setZValue(z)
-        item.sigClicked.connect(self._scatter_clicked)
-        self.plot_item.addItem(item)
         return item
 
     def add_rings(
@@ -355,7 +411,8 @@ class PyQtGraphPolePlot(QWidget):
     ) -> None:
         if not positions:
             return
-        item = pg.ScatterPlotItem(
+        item = self._batch(z)
+        item.setData(
             x=[point[0] for point in positions],
             y=[point[1] for point in positions],
             size=np.sqrt(np.asarray(sizes, dtype=float)) + extra,
@@ -363,16 +420,16 @@ class PyQtGraphPolePlot(QWidget):
             brush=None,
             pxMode=True,
         )
-        item.setZValue(z)
-        item.sigClicked.connect(self._scatter_clicked)
-        self.plot_item.addItem(item)
 
     def add_label(self, position, text: str, colour, *, anchor=(0.0, 1.0)) -> None:
+        self._labels.append(self._text_item(position, text, colour, anchor=anchor))
+
+    def _text_item(self, position, text, colour, *, anchor=(0.0, 1.0)):
         item = pg.TextItem(text=str(text), color=colour, anchor=anchor)
         item.setPos(float(position[0]), float(position[1]))
         item.setZValue(5.0)
         self.plot_item.addItem(item)
-        self._labels.append(item)
+        return item
 
     def add_leader(self, start, end, colour) -> None:
         item = pg.PlotCurveItem(
@@ -380,18 +437,33 @@ class PyQtGraphPolePlot(QWidget):
             y=[float(start[1]), float(end[1])],
             pen=pg.mkPen(colour, width=0.55),
         )
+        self._leaders.append(item)
         item.setZValue(4.5)
         self.plot_item.addItem(item)
 
     def set_colour_scale(self, stops, minimum: float, maximum: float, label: str) -> None:
-        self.colour_scale.set_scale(stops, minimum, maximum, label)
+        self._show_scale = True
+        key = (stops, minimum, maximum, label)
+        if key != self._scale_key:
+            self._scale_key = key
+            self.colour_scale.set_scale(*key)
         self.colour_scale.show()
 
     def set_legend(self, entries: Sequence[tuple[str, str, float]]) -> None:
         if not entries:
             return
-        legend = pg.LegendItem(offset=(-8, 8))
-        legend.setParentItem(self.plot_item.graphicsItem())
+        self._show_legend = True
+        if self._legend is None:
+            self._legend = pg.LegendItem(offset=(-8, 8))
+            self._legend.setParentItem(self.plot_item.graphicsItem())
+        legend = self._legend
+        legend.show()
+        key = tuple(entries), self.palette().text().color().rgba()
+        if self._legend_key == key:
+            return
+        self._legend_key = key
+        legend.clear()
+        legend.setLabelTextColor(self.palette().text().color())
         for label, colour, opacity in entries:
             fill = QColor(colour)
             fill.setAlpha(round(255 * min(1.0, max(0.0, opacity))))

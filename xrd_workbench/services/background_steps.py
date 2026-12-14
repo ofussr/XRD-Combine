@@ -17,7 +17,7 @@ transition. Results are suggestions for the user to confirm. No Qt imports.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy.ndimage import median_filter
@@ -191,7 +191,7 @@ def _is_step(candidate: StepCandidate | None, *, sharpness: float, significance:
 def detect_steps(x: np.ndarray, y: np.ndarray, *, wavelength: float | None = 1.54056,
                  reflections: list[float] | None = None,
                  ignored=(), data_significance: float = 10.0,
-                 edge_significance: float = 5.0) -> list[StepCandidate]:
+                 edge_significance: float = 5.0, period: float | None = None) -> list[StepCandidate]:
     """Suggest background steps, strongest evidence first within each source.
 
     ``reflections`` are positions of strong reflections whose filter edges are
@@ -207,6 +207,53 @@ def detect_steps(x: np.ndarray, y: np.ndarray, *, wavelength: float | None = 1.5
     sharpness = max(0.035, 4.0 * step)
     found: list[StepCandidate] = []
 
+    cycles = []
+    if period and abs(round(period) - period) <= .25 and 4 <= period <= 32:
+        size = round(period)
+        for offset in (0, size // 2):
+            end = offset + ((len(x)-offset)//size)*size
+            cycles.append((x[offset:end].reshape(-1, size).mean(axis=1),
+                           y[offset:end].reshape(-1, size).sum(axis=1)))
+
+    def check(near, significance, chi, window=WINDOW, freedom=.06, rising=False):
+        def accepted(c):
+            return (_is_step(c, sharpness=sharpness, significance=significance,
+                             chi_max=chi, persistence=.5) and (not rising or c.height > 0))
+
+        direct = examine_step(x, y, near, window=window, freedom=freedom)
+        if accepted(direct):
+            return direct
+        if not cycles:
+            return None
+        # Retry with independent cycle totals. Repeat on a shifted grid to
+        # rule out steps arising from a particular choice of bin edges.
+        results = []
+        for cx, cy in cycles:
+            c = examine_step(cx, cy, near, window=window, freedom=freedom)
+            if c is None:
+                return None
+            # Measure local second differences on each side separately.
+            # Four window lengths give enough cycles for a robust scatter.
+            d = np.concatenate([
+                np.diff(2*np.sqrt(np.maximum(cy[(side*(cx-near) >= window*.3)
+                    & (side*(cx-near) < 4*WINDOW)], 0.)+.375), n=2)
+                for side in (-1, 1)])
+            if d.size < 8:
+                return None
+            scatter = 1.4826 * np.median(np.abs(d-np.median(d))) / np.sqrt(6.)
+            variance = float(np.clip(scatter, 1., 2.))**2
+            chi2 = c.reduced_chi2 / variance
+            penalty = np.sqrt(max(variance, c.reduced_chi2) / max(1., c.reduced_chi2))
+            c = replace(c, height=c.height/size, reduced_chi2=chi2,
+                        significance=c.significance/penalty)
+            if not accepted(c):
+                return None
+            results.append(c)
+        a, b = results
+        if a.height*b.height <= 0 or abs(a.position-b.position) > size*step:
+            return None
+        return a
+
     def taken(position):
         return any(abs(position - item.position) < WINDOW for item in found)
 
@@ -220,11 +267,8 @@ def detect_steps(x: np.ndarray, y: np.ndarray, *, wavelength: float | None = 1.5
                 continue
             # A narrower window copes with the curved tail of the parent itself.
             for window in (WINDOW, 0.6 * WINDOW):
-                candidate = examine_step(x, y, predicted, window=window, freedom=0.1)
-                if (candidate is not None and candidate.height > 0
-                        and _is_step(candidate, sharpness=sharpness,
-                                     significance=edge_significance, chi_max=3.0,
-                                     persistence=0.5)):
+                candidate = check(predicted, edge_significance, 3., window, .1, rising=True)
+                if candidate is not None:
                     break
             else:
                 continue
@@ -246,9 +290,8 @@ def detect_steps(x: np.ndarray, y: np.ndarray, *, wavelength: float | None = 1.5
     for index in indices[np.argsort(strength[indices])[::-1]]:
         if taken(positions[index]):
             continue
-        candidate = examine_step(x, y, float(positions[index]))
-        if _is_step(candidate, sharpness=sharpness, significance=data_significance,
-                    chi_max=2.0, persistence=0.5) and not taken(candidate.position):
+        candidate = check(float(positions[index]), data_significance, 2.)
+        if candidate is not None and not taken(candidate.position):
             found.append(candidate)
     return sorted(found, key=lambda item: item.position)
 

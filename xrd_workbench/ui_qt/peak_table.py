@@ -91,6 +91,7 @@ class PeakTableDialog(QDialog):
     symmetric_changed = Signal(int, bool)
     clear_hkl_requested = Signal(int)
     index_requested = Signal()
+    assign_phases_requested = Signal()
 
     def __init__(self, scan_uid: str, parent=None) -> None:
         super().__init__(parent)
@@ -120,8 +121,13 @@ class PeakTableDialog(QDialog):
         self.index_button = QPushButton()
         self.index_button.clicked.connect(self.index_requested.emit)
         self.index_button.setEnabled(False)
+        self.phases_button = QPushButton()
+        self.phases_button.clicked.connect(self.assign_phases_requested.emit)
+        self.phases_button.setEnabled(False)
+        self._all_refined = False
         index_actions = QHBoxLayout()
         index_actions.addWidget(self.index_button)
+        index_actions.addWidget(self.phases_button)
         index_actions.addStretch(1)
         layout.addLayout(index_actions)
         actions = QHBoxLayout()
@@ -170,7 +176,7 @@ class PeakTableDialog(QDialog):
         ))
         self.table.setHorizontalHeaderLabels((
             localised("No.", "N°", "№"),
-            localised("Axis", "Axe", "Ось"),
+            tr("qt.axis_name"),
             localised("Position", "Position", "Положение"),
             localised("Height", "Hauteur", "Высота"),
             localised("FWHM", "L.M.H.", "ПШПВ"),
@@ -207,6 +213,15 @@ class PeakTableDialog(QDialog):
             "Search unit cells for the primary peaks of this measurement (Kα2 and Kβ companions are left out)",
             "Chercher des mailles pour les pics principaux de cette mesure (compagnons Kα2 et Kβ exclus)",
             "Поиск элементарных ячеек по основным пикам этого измерения (спутники Kα2 и Kβ не используются)"))
+        self.phases_button.setText(localised(
+            "Assign to phases…", "Répartir par phases…", "Распределить по фазам…"))
+        self.phases_button.setToolTip(localised(
+            "Compare the refined primary peaks with the phases shown on the plot (Kα1 only). "
+            "Available after Do Fit.",
+            "Comparer les pics principaux ajustés aux phases affichées (Kα1 seulement). "
+            "Disponible après Do Fit.",
+            "Сравнить уточнённые основные пики с фазами на графике (только Kα1). "
+            "Доступно после Do Fit."))
         self.fit_button.setToolTip(localised(
             "Refine all accepted peaks together against the shared background",
             "Réajuster ensemble tous les pics validés sur le fond commun",
@@ -244,6 +259,7 @@ class PeakTableDialog(QDialog):
             button.setEnabled(not busy)
         self.table.setEnabled(not busy)
         self.index_button.setEnabled(not busy and self._has_primary)
+        self.phases_button.setEnabled(not busy and self._has_primary and self._all_refined)
         self._selection_changed()
 
     def _selection_changed(self) -> None:
@@ -299,8 +315,9 @@ class PeakTableDialog(QDialog):
                                        f"лев./прав. {peak.asymmetry:.2f}")
             else:
                 shape_text = ""
+            smoothed_fit = peak.refined and peak.smoothed
             values = (
-                str(row + 1), peak.axis_name, centre_text,
+                f"{row + 1} ≈" if smoothed_fit else str(row + 1), peak.axis_name, centre_text,
                 with_error(peak.source_height * item.y_factor, scaled("height", y_factor)),
                 with_error(peak.source_fwhm * x_factor, scaled("fwhm", x_factor)),
                 with_error(peak.source_area * item.y_factor * x_factor,
@@ -327,7 +344,12 @@ class PeakTableDialog(QDialog):
                         "Not refined yet: press Do Fit.",
                         "Pas encore ajusté : cliquez sur Do Fit.",
                         "Ещё не уточнён: нажмите Do Fit."))
-                elif peak.kind != "primary":
+                elif smoothed_fit and column == 0:
+                    cell.setToolTip(localised(
+                        "Fitted on the smoothed curve: the errors are understated.",
+                        "Ajusté sur la courbe lissée : les erreurs sont sous-estimées.",
+                        "Подогнан по сглаженной кривой: погрешности занижены."))
+                if peak.refined and peak.kind != "primary":
                     colour = QColor(PEAK_COLOURS[peak.kind])
                     tint = QColor(colour)
                     tint.setAlpha(35)
@@ -355,6 +377,8 @@ class PeakTableDialog(QDialog):
         self.remove_button.setEnabled(bool(own_peaks))
         self._has_primary = any(peak.kind == "primary" for peak in own_peaks)
         self.index_button.setEnabled(not self._busy and self._has_primary)
+        self._all_refined = all(peak.refined for peak in own_peaks if peak.kind == "primary")
+        self.phases_button.setEnabled(not self._busy and self._has_primary and self._all_refined)
         self.assign_button.setEnabled(bool(own_peaks) and bool(self.phases))
         self.clear_hkl_button.setEnabled(bool(own_peaks))
         self.show_sum_check.setEnabled(bool(own_peaks))

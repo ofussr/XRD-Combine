@@ -25,7 +25,7 @@ def write_xrdml(path, axis='Phi', fixed=None):
     positions = f'<positions axis="{axis}"><startPosition>0</startPosition><endPosition>90</endPosition></positions>'
     positions += ''.join(f'<positions axis="{name}"><commonPosition>{value}</commonPosition></positions>' for name, value in fixed.items())
     path.write_text('<xrdMeasurements><xrdMeasurement><scan><dataPoints>'+positions+
-        '<intensities>1 2 3 4 5 6 7</intensities></dataPoints></scan></xrdMeasurement></xrdMeasurements>')
+        '<intensities>1 2 3 4 5 6 7</intensities></dataPoints></scan></xrdMeasurement></xrdMeasurements>', encoding="utf-8")
 
 
 @pytest.mark.parametrize('axis,workspace,fixed', [
@@ -125,9 +125,9 @@ def test_unsupported_saved_rsm_assignment_keeps_document_and_loads_other_workspa
         manifest['assignments'][RSM]=[doc.uid]  # Allowed by the 3.0.1 project tree.
     else:
         write_session(saved,store,RadiationSettings())
-        manifest=json.loads(saved.read_text())
+        manifest=json.loads(saved.read_text(encoding="utf-8"))
         manifest['tabs'][3]['assignments']=[doc.uid]
-    saved.write_text(json.dumps(manifest))
+    saved.write_text(json.dumps(manifest), encoding="utf-8")
     loaded=load_session(saved,service)
     assert loaded.store.is_assigned(doc.uid,VIEWER)
     assert not loaded.store.is_assigned(doc.uid,RSM)

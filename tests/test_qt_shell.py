@@ -209,7 +209,7 @@ class QtWindowTests(unittest.TestCase):
 
         viewer.select_uid(documents[0].uid)
         with patch(
-            "xrd_workbench.ui_qt.viewer_page.QInputDialog.getText",
+            "xrd_workbench.ui_qt.viewer.documents.QInputDialog.getText",
             return_value=("renamed scan", True),
         ):
             viewer.rename_selected()

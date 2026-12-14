@@ -44,7 +44,7 @@ class CorrectionServiceTests(unittest.TestCase):
         self.folder.cleanup()
 
     def test_failed_xy_and_xrdml_exports_preserve_previous_file_and_clean_temporary_output(self) -> None:
-        source = self.path/'source.xrdml'; source.write_text(XRDML)
+        source = self.path/'source.xrdml'; source.write_text(XRDML, encoding="utf-8")
         scan = read_xrdml(source)[0]
         previous = b'PREVIOUS COMPLETE EXPORT\n'
         for suffix in ('xy', 'xrdml'):

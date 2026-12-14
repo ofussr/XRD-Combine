@@ -8,6 +8,7 @@ from functools import lru_cache
 import numpy as np
 
 from ..models.data_errors import XRDDataError
+from .joint_fit import widths_for_fwhm
 from .timings import timed_stage
 
 try:
@@ -88,16 +89,121 @@ class VoigtRegionFit:
     fitted: np.ndarray
     background: np.ndarray
     peaks: tuple[VoigtPeak, ...]
+    # Each peak is the first line of a doublet with this second line.
+    companion: object | None = None
+
+
+@dataclass(frozen=True)
+class VoigtSeed:
+    center: float
+    height: float
+    sigma: float
+    gamma: float
+    fwhm: float
+    center_bounds: tuple[float, float]
+    # A second line (Kα2) with the same widths moves with the centre.
+    companion: object | None = None
 
 
 MAX_MANUAL_PEAKS = 6
+
+
+def _component(values, height, center, sigma, gamma):
+    return height * voigt_profile(values - center, sigma, gamma) / voigt_profile(
+        0.0, sigma, gamma
+    )
+
+
+def _line(values, height, center, sigma, gamma, companion=None):
+    """One component, plus its second line for a doublet."""
+    total = _component(values, height, center, sigma, gamma)
+    if companion is not None:
+        from .spectral_lines import companion_center
+        second = companion_center(center, companion.wavelength_ratio)
+        if np.isfinite(second):
+            total = total + _component(values, companion.intensity_ratio * height, second,
+                                       sigma, gamma)
+    return total
+
+
+def supported_region(result, peaks):
+    """Rebuild the preview after rejecting unsupported components, including Kα2."""
+    fitted = result.background.copy()
+    for p in peaks:
+        fitted += _line(result.x, p.height, p.center, p.sigma, p.gamma, result.companion)
+    return VoigtRegionFit(result.x, fitted, result.background, tuple(peaks), result.companion)
+
+
+def _region_least_squares(x, signal, guess, lower, upper, *, offset=0, midpoint=0.,
+                          max_nfev=120, companions=None):
+    def residual(parameters):
+        baseline = (parameters[0] + parameters[1] * (x - midpoint)) if offset else 0.
+        lines = companions or [None] * ((len(parameters) - offset) // 4)
+        return (baseline + sum(_line(x, *parameters[i:i+4], companion)
+                              for i, companion in zip(range(offset, len(parameters), 4), lines))
+                - signal)
+
+    return least_squares(residual, guess, bounds=(lower, upper), x_scale="jac",
+                         max_nfev=max_nfev)
+
+
+def _voigt_peak(x, parameters):
+    height, center, sigma, gamma = map(float, parameters)
+    maximum = voigt_profile(0.0, sigma, gamma)
+    half_width = brentq(
+        lambda dx: voigt_profile(dx, sigma, gamma) - maximum / 2.0,
+        0.0, 10.0 * (sigma + gamma),
+    )
+    return VoigtPeak(center, height, height / maximum, sigma, gamma, 2.0 * half_width,
+                     _component(x, height, center, sigma, gamma))
+
+
+@timed_stage("peaks.voigt_region")
+def refine_voigt_region(x: np.ndarray, y: np.ndarray, background: np.ndarray,
+                        seeds: tuple[VoigtSeed, ...]) -> tuple[VoigtPeak, ...] | None:
+    """Fit the supplied maxima with the regional Voigt model and fixed background.
+
+    The caller supplies sorted, finite samples and disjoint centre bounds.
+    No maxima are added or removed. If a local fit is unusable, its caller
+    can keep the original estimates.
+    """
+    if least_squares is None or not seeds or x.size < max(12, 4 * len(seeds) + 1):
+        return None
+    step = float(np.median(np.diff(x)))
+    span = float(x[-1] - x[0])
+    minimum = max(step / 5.0, span * 1e-7)
+    guess, lower, upper = [], [], []
+    for seed in seeds:
+        lo, hi = max(seed.center_bounds[0], x[0]), min(seed.center_bounds[1], x[-1])
+        # Bound both widths so an uncertain initial maximum cannot grow into
+        # a wide component that absorbs its neighbours or the baseline.
+        max_sigma, max_gamma = widths_for_fwhm(min(span, 3.0 * seed.fwhm))
+        if not lo < seed.center < hi or min(max_sigma, max_gamma) <= minimum:
+            return None
+        guess.extend((seed.height, seed.center, float(np.clip(seed.sigma, minimum, max_sigma)),
+                      float(np.clip(seed.gamma, minimum, max_gamma))))
+        lower.extend((0., lo, minimum, minimum))
+        upper.extend((np.inf, hi, max_sigma, max_gamma))
+
+    try:
+        result = _region_least_squares(x, y - background, guess, lower, upper,
+                                       companions=[seed.companion for seed in seeds])
+        if not result.success or not np.all(np.isfinite(result.x)):
+            return None
+        peaks = tuple(_voigt_peak(x, result.x[i:i+4]) for i in range(0, len(guess), 4))
+    except (ValueError, RuntimeError, np.linalg.LinAlgError, FloatingPointError):
+        return None
+    if any(p.height < 0.1 * s.height for p, s in zip(peaks, seeds)):
+        return None
+    return peaks
 
 
 @timed_stage("peaks.voigt_region")
 def fit_voigt_region(coordinates: np.ndarray, intensities: np.ndarray,
                      background: np.ndarray | None = None, *,
                      search_bounds: tuple[float, float] | None = None,
-                     allow_local_background: bool = False) -> VoigtRegionFit:
+                     allow_local_background: bool = False,
+                     companion=None, smoothed: np.ndarray | None = None) -> VoigtRegionFit:
     """Fit up to six resolved maxima with Voigt profiles.
 
     Search bounds limit which peak centres may be proposed; all supplied
@@ -108,6 +214,11 @@ def fit_voigt_region(coordinates: np.ndarray, intensities: np.ndarray,
     With one, keep it fixed unless the caller allows a local correction and
     the supplied level prevents detection of a prominent maximum. The line
     is then added to the supplied shape, preserving its curvature and steps.
+    With ``companion`` (a 2θ axis), each peak is a Kα1 + Kα2 doublet and a
+    maximum at the Kα2 position of a stronger one is not a peak of its own.
+    ``smoothed`` (values on ``coordinates``) is where maxima are looked for,
+    with the threshold scaled to the noise left on it; profiles are fitted
+    to the measured points.
     """
     if least_squares is None:
         raise XRDDataError("peak_fit_scipy")
@@ -120,12 +231,18 @@ def fit_voigt_region(coordinates: np.ndarray, intensities: np.ndarray,
             raise ValueError("Background must match scan coordinates")
     else:
         base = np.zeros_like(y)
+    detect = None if smoothed is None else np.asarray(smoothed, dtype=float)
     valid = np.isfinite(x) & np.isfinite(y) & np.isfinite(base)
+    if detect is not None:
+        valid &= np.isfinite(detect)
+        detect = detect[valid]
     x, y, base = x[valid], y[valid], base[valid]
     if x.size < 12:
         raise XRDDataError("peak_find_points", count=int(x.size))
     order = np.argsort(x)
     x, y, base = x[order], y[order], base[order]
+    if detect is not None:
+        detect = detect[order]
     if np.any(np.diff(x) <= 0.0):
         raise XRDDataError("peak_fit_axis")
     if search_bounds is not None:
@@ -169,7 +286,15 @@ def fit_voigt_region(coordinates: np.ndarray, intensities: np.ndarray,
 
     baseline = (np.zeros_like(x) if fixed_background else
                 left + (right - left) * (x - x[0]) / spread)
-    smoothed = gaussian_filter1d(residual_y - baseline, 1.1)
+    if detect is None:
+        smoothed = gaussian_filter1d(residual_y - baseline, 1.1)
+    else:
+        smoothed = detect - base - baseline
+        scatter = 1.4826 * float(np.median(np.abs(smoothed - np.median(smoothed))))
+        if noise > 0:
+            # 5 σ of the noise left on the smoothed curve (see full_peak_search).
+            threshold = max(5.0 * noise * min(1.0, scatter / noise), 1e-6 * signal)
+            peak_height_floor = min(peak_height_floor, threshold)
     # After an offset correction, height is only a sanity check; prominence
     # from the nearest valleys still has to meet the original threshold.
     corrected = background is not None and not fixed_background
@@ -179,7 +304,15 @@ def fit_voigt_region(coordinates: np.ndarray, intensities: np.ndarray,
     )
     maxima = in_search(maxima)
     if corrected and maxima.size <= fixed_count:
-        return fit_voigt_region(x, y, base, search_bounds=search_bounds)
+        return fit_voigt_region(x, y, base, search_bounds=search_bounds, companion=companion,
+                                smoothed=detect)
+    if maxima.size and companion is not None:
+        from .spectral_lines import pair_by_position
+        widths = peak_widths(smoothed, maxima, rel_height=0.5)[0] * step
+        drop = {pair.child for pair in pair_by_position(
+            ((int(i), float(x[i]), float(w)) for i, w in zip(maxima, widths)),
+            companion.wavelength_ratio) if smoothed[pair.child] < smoothed[pair.parent]}
+        maxima = np.asarray([i for i in maxima if int(i) not in drop], dtype=int)
     if maxima.size == 0:
         raise XRDDataError("peak_fit_flat")
     if maxima.size > MAX_MANUAL_PEAKS:
@@ -191,18 +324,7 @@ def fit_voigt_region(coordinates: np.ndarray, intensities: np.ndarray,
     min_width = max(step / 5.0, spread * 1e-7)
     max_fwhm = spread / 2.0
 
-    def component(values, height, center, sigma, gamma):
-        return height * voigt_profile(values - center, sigma, gamma) / voigt_profile(
-            0.0, sigma, gamma
-        )
-
-    def model(parameters, values):
-        total = (np.zeros_like(values) if fixed_background else
-                 parameters[0] + parameters[1] * (values - midpoint))
-        for offset in range(0 if fixed_background else 2, len(parameters), 4):
-            total = total + component(values, *parameters[offset : offset + 4])
-        return total
-
+    peak_offset = 0 if fixed_background else 2
     def fitted(indices):
         guess = [] if fixed_background else [(left + right) / 2.0, (right - left) / spread]
         lower = [] if fixed_background else [-np.inf, -np.inf]
@@ -216,11 +338,10 @@ def fit_voigt_region(coordinates: np.ndarray, intensities: np.ndarray,
                       min_width, min_width]
             upper += [np.inf, float(x[-1]) if search_bounds is None else search_high,
                       max_fwhm, max_fwhm]
-        result = least_squares(
-            lambda parameters: model(parameters, x) - residual_y,
-            guess,
-            bounds=(lower, upper),
-            x_scale="jac", max_nfev=120 if len(indices) <= 2 else 100,
+        result = _region_least_squares(
+            x, residual_y, guess, lower, upper, offset=peak_offset,
+            midpoint=midpoint, max_nfev=120 if len(indices) <= 2 else 100,
+            companions=[companion] * len(indices),
         )
         # A wide interval with several peaks may reach the iteration limit
         # while fitting a deliberately incomplete one-peak trial. The next
@@ -230,7 +351,6 @@ def fit_voigt_region(coordinates: np.ndarray, intensities: np.ndarray,
         return result.x, float(np.dot(result.fun, result.fun))
 
     strongest_first = sorted(maxima, key=lambda index: -smoothed[index])
-    peak_offset = 0 if fixed_background else 2
     if len(strongest_first) > 2:
         # For a multi-peak interval, fitting every smaller subset in turn is
         # prohibitively slow and poorly conditioned. Fit all well-separated
@@ -239,7 +359,8 @@ def fit_voigt_region(coordinates: np.ndarray, intensities: np.ndarray,
         if (min(parameters[peak_offset::4]) < peak_height_floor
                 or min(np.diff(np.sort(parameters[peak_offset + 1::4]))) < 2.0 * step):
             if corrected and fixed_count:
-                return fit_voigt_region(x, y, base, search_bounds=search_bounds)
+                return fit_voigt_region(x, y, base, search_bounds=search_bounds,
+                                        companion=companion, smoothed=detect)
             raise XRDDataError("peak_fit_flat")
     else:
         parameters, single_rss = fitted([int(strongest_first[0])])
@@ -257,24 +378,12 @@ def fit_voigt_region(coordinates: np.ndarray, intensities: np.ndarray,
     baseline_fit = np.interp(fit_x, x, base)
     if not fixed_background:
         baseline_fit += parameters[0] + parameters[1] * (fit_x - midpoint)
-    peaks = []
-    for offset in range(peak_offset, len(parameters), 4):
-        height, center, sigma, gamma = map(float, parameters[offset : offset + 4])
-        profile = component(fit_x, height, center, sigma, gamma)
-        half_maximum = voigt_profile(0.0, sigma, gamma) / 2.0
-        half_width = brentq(
-            lambda displacement: voigt_profile(displacement, sigma, gamma) - half_maximum,
-            0.0,
-            10.0 * (sigma + gamma),
-        )
-        peaks.append(
-            VoigtPeak(center, height, height / voigt_profile(0.0, sigma, gamma),
-                      sigma, gamma, 2.0 * half_width, profile)
-        )
+    peaks = [_voigt_peak(fit_x, parameters[i:i+4])
+             for i in range(peak_offset, len(parameters), 4)]
     peaks.sort(key=lambda peak: peak.center)
-    return VoigtRegionFit(fit_x, baseline_fit + sum((peak.profile for peak in peaks),
-                                                  np.zeros_like(fit_x)),
-                          baseline_fit, tuple(peaks))
+    lines = sum((_line(fit_x, peak.height, peak.center, peak.sigma, peak.gamma, companion)
+                 for peak in peaks), np.zeros_like(fit_x))
+    return VoigtRegionFit(fit_x, baseline_fit + lines, baseline_fit, tuple(peaks), companion)
 
 
 @lru_cache(maxsize=1)
@@ -331,6 +440,6 @@ def companion_two_theta(primary_two_theta: float, primary_wavelength: float,
 
 
 __all__ = ["fit_gaussian_peak", "fit_voigt_region", "draw_voigt_peak",
-           "drawn_voigt_profile",
-           "VoigtPeak", "VoigtRegionFit",
+           "drawn_voigt_profile", "refine_voigt_region",
+           "VoigtPeak", "VoigtRegionFit", "VoigtSeed",
            "MAX_MANUAL_PEAKS", "companion_two_theta"]

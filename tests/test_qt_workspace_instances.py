@@ -38,6 +38,9 @@ def test_native_duplicate_new_radiation_and_reset(window, kind):
     elif kind == POLES:
         copy.calculated.state.user_rotation[0, 0] = .5
         assert page.calculated.state.user_rotation[0, 0] != .5
+    elif kind == 'rietveld':
+        copy.store.instance.state.x_shift = .05
+        assert page.store.instance.state.x_shift == 0.
     else:
         copy.calculated.state.targets['hkl'] = (3, 2, 1)
         assert page.calculated.state.targets['hkl'] != (3, 2, 1)
@@ -130,7 +133,7 @@ def test_tab_load_and_queued_import_target_duplicate(window, project, tmp_path):
     assert window.pages[uid].items[source.uid].x_shift == .7
     assert encode(window.project.viewer) == baseline
     scan = tmp_path/'queued.xy'
-    scan.write_text('10 20\n11 30\n12 25\n')
+    scan.write_text('10 20\n11 30\n12 25\n', encoding="utf-8")
     window.open_external_files([str(scan)], activate=False)
     window._activate_workspace(STRUCTURES)
     window._external_import_timer.stop()
@@ -146,20 +149,20 @@ def test_tab_load_and_queued_import_target_duplicate(window, project, tmp_path):
 
 def test_reset_duplicate_retires_running_worker_without_touching_original(window, monkeypatch):
     from PySide6.QtTest import QTest
-    from xrd_workbench.ui_qt import viewer_page
+    from xrd_workbench.ui_qt.viewer import workers
     ready(window)
     uid = window.create_workspace(VIEWER, duplicate=True)
     old = window.pages[uid]
     old._phase_thread_pool.waitForDone(5000)
     QApplication.instance().processEvents()
     started, release = Event(), Event()
-    calculate = viewer_page.calculate_reflections
+    calculate = workers.calculate_reflections
     def delayed(*args, **kwargs):
         if not started.is_set():
             started.set()
             assert release.wait(8)
         return calculate(*args, **kwargs)
-    monkeypatch.setattr(viewer_page, 'calculate_reflections', delayed)
+    monkeypatch.setattr(workers, 'calculate_reflections', delayed)
     original = encode(window.project.viewer)
     try:
         old._row_cache.clear()
@@ -187,7 +190,7 @@ def test_queued_import_does_not_retarget_a_tab_removed_by_project_loading(window
     assert window.save_project_as(baseline)
     uid = window.create_workspace(VIEWER)
     source = tmp_path/'late.xy'
-    source.write_text('10 20\n11 30\n12 25\n')
+    source.write_text('10 20\n11 30\n12 25\n', encoding="utf-8")
     window.open_external_files([str(source)], activate=False)
     window._external_import_timer.stop()
     assert window.open_project(baseline), window.test_errors

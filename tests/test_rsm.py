@@ -12,7 +12,7 @@ from unittest.mock import Mock
 
 import numpy as np
 
-from xrd_workbench.bruker_raw import BrukerRawFile, RawRange, ScanPath
+from xrd_workbench.io.bruker_raw import BrukerRawFile, RawRange, ScanPath
 from xrd_workbench.cif_document import load_cif_document
 from xrd_workbench.models.project import RSM, RSM_DATA, SCAN
 from xrd_workbench.models.scan import Scan1D

@@ -28,7 +28,7 @@ from ..services.rsm import (
 )
 from .pyqtgraph_interaction import handle_navigation_drag
 from .plot_export import save_plot_dialog
-from .radiation import RadiationSelector
+from .radiation import RadiationSelectorGroup
 from .import_messages import show_import_warnings, import_error_text
 
 
@@ -128,7 +128,8 @@ def _numbered_files(selected: list[Path]) -> list[Path]:
 class ExperimentalRSM(QWidget):
     data = state_property("data")
 
-    def __init__(self, store, file_service, wavelength_provider, parent=None):
+    def __init__(self, store, file_service, wavelength_provider, parent=None, *,
+                 radiation_selector=None):
         super().__init__(parent)
         self.store = store
         self.file_service = file_service
@@ -157,6 +158,8 @@ class ExperimentalRSM(QWidget):
         self.source = QLabel()
         self.source.setWordWrap(True)
         form.addRow(self.source)
+        if radiation_selector is not None:
+            form.addRow(radiation_selector)
         self.first = QLineEdit()
         self.step = QLineEdit()
         self.last = QLineEdit()
@@ -670,7 +673,8 @@ class ExperimentalRSM(QWidget):
 
 
 class CalculatedRSM(QWidget):
-    def __init__(self, store, file_service, wavelength_provider, parent=None):
+    def __init__(self, store, file_service, wavelength_provider, parent=None, *,
+                 radiation_selector=None):
         super().__init__(parent)
         self.store = store
         self.file_service = file_service
@@ -689,6 +693,8 @@ class CalculatedRSM(QWidget):
         self.source = QLabel()
         self.source.setWordWrap(True)
         form.addRow(self.source)
+        if radiation_selector is not None:
+            form.addRow(radiation_selector)
         self.surface_label = QLabel()
         self.surface = HklEditor("0 0 1")
         self.inplane_label = QLabel()
@@ -947,13 +953,16 @@ class RSMPage(QWidget):
         self.radiation_settings = radiation_settings
         self.file_service = file_service
         layout = QVBoxLayout(self)
-        self.radiation_selector = RadiationSelector(radiation_settings)
+        # Both maps convert angles with the wavelength; each tab shows the
+        # shared selector.
+        self.radiation_selector = RadiationSelectorGroup(radiation_settings, self)
         self.radiation_selector.radiation_changed.connect(self.radiation_changed)
-        layout.addWidget(self.radiation_selector)
         self.tabs = QTabWidget()
         wavelength = lambda: float(self.radiation_settings.lines()[0][1])
-        self.experimental = ExperimentalRSM(store, file_service, wavelength)
-        self.calculated = CalculatedRSM(store, file_service, wavelength)
+        self.experimental = ExperimentalRSM(store, file_service, wavelength,
+                                            radiation_selector=self.radiation_selector.create())
+        self.calculated = CalculatedRSM(store, file_service, wavelength,
+                                        radiation_selector=self.radiation_selector.create())
         self.tabs.addTab(self.experimental, "")
         self.tabs.addTab(self.calculated, "")
         layout.addWidget(self.tabs, 1)

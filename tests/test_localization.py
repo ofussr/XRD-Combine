@@ -32,10 +32,10 @@ class LocalizationTests(unittest.TestCase):
             path, legacy = Path(folder)/'settings.json', Path(folder)/'legacy.json'
             with patch.object(catalog, '_settings_path', path), patch.object(catalog, '_legacy_settings_path', legacy):
                 for text in ('[]', 'null', '"text"', '5', 'false', '{', '{"language": []}'):
-                    path.write_text(text)
+                    path.write_text(text, encoding="utf-8")
                     with self.subTest(text=text):
                         self.assertEqual(catalog.load_language(), catalog.DEFAULT_LANGUAGE)
-                legacy.write_text('{"language": "fr"}')
+                legacy.write_text('{"language": "fr"}', encoding="utf-8")
                 self.assertEqual(catalog.load_language(), 'fr')
 
     def test_language_files_have_identical_stable_keys(self) -> None:

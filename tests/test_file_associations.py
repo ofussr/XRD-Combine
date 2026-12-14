@@ -18,7 +18,7 @@ from xrd_workbench.file_associations import (
 
 class FileAssociationTests(unittest.TestCase):
     def test_only_unambiguous_supported_formats_are_registered(self) -> None:
-        self.assertEqual(ASSOCIATION_SUFFIXES, (".xrdml", ".raw", ".xy", ".cif"))
+        self.assertEqual(ASSOCIATION_SUFFIXES, (".xrdml", ".raw", ".xy", ".cif", ".pdcif"))
 
     def test_shell_command_quotes_executable_and_file(self) -> None:
         executable = Path(r"C:\Program Files\XRD Combine\XRD Combine.exe")

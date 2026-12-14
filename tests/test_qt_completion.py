@@ -92,6 +92,9 @@ class NativeCompletionTests(unittest.TestCase):
     def tearDown(self):
         from PySide6.QtCore import QEvent
 
+        # A visible X11 window requests interactive exit confirmation.
+        # Dismiss only the test window after all preview assertions.
+        self.window.hide()
         self.window.close()
         self.window.deleteLater()
         self.theme.set_mode('system', persist=False)
@@ -241,11 +244,6 @@ class NativeCompletionTests(unittest.TestCase):
             for section in (page.center_section, preview.display_section, preview.atoms_section):
                 self.assertEqual(section.toggle.palette().color(QPalette.Button).lightnessF() < .5, dark)
                 self.assertEqual(section.toggle.palette().color(QPalette.ButtonText).lightnessF() > .5, dark)
-            icon = page.toolbar._actions['home'].icon().pixmap(24, 24).toImage()
-            pixels = [icon.pixelColor(x, y).lightnessF() for x in range(icon.width())
-                      for y in range(icon.height()) if icon.pixelColor(x, y).alpha() > 200]
-            self.assertTrue(pixels)
-            self.assertEqual(float(np.mean(pixels)) > .5, dark)
             self.assertEqual(self.settings.value(SETTINGS_KEY), mode)
             self.assertIs(preview.scene, scene)
             self.assertIs(page.cif_document, document.payload)
@@ -335,14 +333,12 @@ class NativeCompletionTests(unittest.TestCase):
         )
         self.assertIsNone(self.window.findChild(QStatusBar))
 
-    def test_debug_renderer_defaults_to_pyqtgraph_switches_all_plots_and_persists(self):
+    def test_debug_settings_leave_pyqtgraph_views_unchanged(self):
         from PySide6.QtWidgets import QMenu
-        from xrd_workbench.ui_qt.plot_renderer import SETTINGS_KEY
 
         document, page, _preview = self.open_preview()
         orientation = page.user_rotation.copy()
         self.application.processEvents()
-        self.assertEqual(self.window.plot_renderer_controller.mode, 'pyqtgraph')
         self.assertEqual(page.plot_renderer, 'pyqtgraph')
         self.assertEqual(
             self.window.pages[POLES].experimental.plot_renderer,
@@ -374,7 +370,6 @@ class NativeCompletionTests(unittest.TestCase):
         np.testing.assert_array_equal(page.user_rotation, orientation)
         self.assertTrue(page.point_groups)
         self.assertGreater(len(page.pyqtgraph_plot.plot_item.items), 10)
-        self.assertIsNone(self.settings.value(SETTINGS_KEY))
 
         for language in ('ru', 'fr', 'en'):
             set_language(language)
@@ -389,57 +384,31 @@ class NativeCompletionTests(unittest.TestCase):
             ))
 
         from xrd_workbench.ui_qt.debug_dialog import DebugDialog
-        debug_dialog = DebugDialog(self.window.plot_renderer_controller, self.window)
-        self.assertEqual(debug_dialog.renderer_combo.currentData(), 'pyqtgraph')
-        self.assertEqual(debug_dialog.renderer_combo.count(), 2)
+        debug_dialog = DebugDialog(self.window)
+        self.assertFalse(hasattr(debug_dialog, 'renderer_combo'))
         debug_dialog.close()
 
         from PySide6.QtWidgets import QDialog
         with patch('xrd_workbench.ui_qt.main_window.DebugDialog') as debug:
             debug.return_value.exec.return_value = QDialog.DialogCode.Accepted
-            debug.return_value.selected_renderer.return_value = 'matplotlib'
             debug.return_value.selected_render_policy.return_value = {'when_rotate': True, 'always': False}
             self.window.open_debug()
         self.application.processEvents()
-        self.assertEqual(page.plot_renderer, 'matplotlib')
+        self.assertEqual(page.plot_renderer, 'pyqtgraph')
         self.assertEqual(
             self.window.pages[POLES].experimental.plot_renderer,
-            'matplotlib',
+            'pyqtgraph',
         )
-        self.assertEqual(viewer.plot_renderer, 'matplotlib')
-        self.assertEqual(calculated_pattern.plot_renderer, 'matplotlib')
-        self.assertIs(viewer.plot_stack.currentWidget(), viewer.matplotlib_plot)
+        self.assertEqual(viewer.plot_renderer, 'pyqtgraph')
+        self.assertIs(viewer.plot_stack.currentWidget(), viewer.pyqtgraph_plot)
+        # The calculated pattern and Comparison are drawn with PyQtGraph only.
         self.assertIs(
             calculated_pattern.plot_stack.currentWidget(),
-            calculated_pattern.matplotlib_plot,
+            calculated_pattern.pyqtgraph_plot,
         )
-        self.assertIs(page.plot_stack.currentWidget(), page.matplotlib_plot)
-        self.assertEqual(self.settings.value(SETTINGS_KEY), 'matplotlib')
-
-        self.window.change_plot_renderer('pyqtgraph')
-        self.application.processEvents()
-        self.assertEqual(self.window.plot_renderer_controller.mode, 'pyqtgraph')
-        self.assertEqual(self.settings.value(SETTINGS_KEY), 'pyqtgraph')
-
-    def test_renderer_ignores_the_legacy_test_menu_preference(self):
-        from PySide6.QtCore import QSettings
-        from xrd_workbench.ui_qt.plot_renderer import (
-            LEGACY_SETTINGS_KEY,
-            SETTINGS_KEY,
-            PlotRendererController,
-        )
-
-        path = self.root / 'legacy-renderer.ini'
-        settings = QSettings(str(path), QSettings.Format.IniFormat)
-        settings.setValue(LEGACY_SETTINGS_KEY, 'matplotlib')
-        settings.sync()
-        controller = PlotRendererController(settings)
-
-        self.assertEqual(controller.mode, 'pyqtgraph')
-        self.assertIsNone(settings.value(SETTINGS_KEY))
-        controller.set_mode('matplotlib')
-        self.assertEqual(settings.value(SETTINGS_KEY), 'matplotlib')
-        controller.deleteLater()
+        self.assertTrue(calculated_pattern.pyqtgraph_plot.scan_plot_item.items)
+        self.assertIs(page.plot_stack.currentWidget(), page.pyqtgraph_plot)
+        np.testing.assert_array_equal(page.user_rotation, orientation)
 
     def test_debug_file_association_controls_register_and_remove(self):
         from xrd_workbench.file_associations import ASSOCIATION_SUFFIXES
@@ -465,7 +434,6 @@ class NativeCompletionTests(unittest.TestCase):
 
         associations = Associations()
         dialog = DebugDialog(
-            self.window.plot_renderer_controller,
             self.window,
             file_associations=associations,
         )
@@ -546,6 +514,33 @@ class NativeCompletionTests(unittest.TestCase):
         self.assertEqual(viewer.viewer_state.plot.phase_layout, 'separate')
         self.assertTrue(plot.phase_visible)
 
+    def test_comparison_uses_pyqtgraph(self):
+        document = self.store.add_scan(Scan1D(
+            'measurement', np.array([20.0, 30.0, 40.0]), np.array([2.0, 12.0, 3.0]),
+            self.root / 'measurement.xy', '2Theta'))
+        self.store.assign(document.uid, VIEWER, True)
+        self.application.processEvents()
+        self.window.open_comparison()
+        self.application.processEvents()
+        page = self.window.comparison_dialog.page
+        self.assertEqual(page.plot_renderer, 'pyqtgraph')
+        measurement = page.items[0]
+        substrate = page.add_scan(
+            Scan1D('substrate', np.array([20.0, 30.0, 40.0]),
+                   np.array([1.0, 5.0, 1.0]), self.root / 'substrate.xy', '2Theta'),
+            'substrate',
+        )
+        group_id = page.create_group(measurement, substrate)
+        page.tabs.setCurrentIndex(1)
+        page.refresh_gallery()
+        self.application.processEvents()
+        self.assertIn(group_id, page.gallery_plots)
+        page.open_viewer(page.comparison_state.active_assemblies()[0])
+        self.application.processEvents()
+        detail = next(iter(page.viewer_dialogs))
+        self.assertTrue(detail.plot.scan_plot_item.items)
+        detail.close()
+
     def test_comparison_reuses_pyqtgraph_and_keeps_all_y_modes(self):
         measurement_scan = Scan1D(
             'measurement',
@@ -556,7 +551,6 @@ class NativeCompletionTests(unittest.TestCase):
         )
         document = self.store.add_scan(measurement_scan)
         self.store.assign(document.uid, VIEWER, True)
-        self.window.change_plot_renderer('pyqtgraph')
         self.window.open_comparison()
         self.application.processEvents()
 
@@ -608,7 +602,7 @@ class NativeCompletionTests(unittest.TestCase):
         self.application.processEvents()
         detail = next(iter(page.viewer_dialogs))
         self.assertIsNotNone(detail.plot)
-        self.assertIsNone(detail.figure)
+        self.assertFalse(hasattr(detail, 'figure'))
         self.assertTrue(hasattr(detail, 'mode_button'))
         self.assertEqual(detail.y_mode, 'square')
         self.assertEqual(detail.plot.scale_mode, 'linear')
@@ -721,14 +715,10 @@ class NativeCompletionTests(unittest.TestCase):
         self.application.processEvents()
 
         viewer = self.window.pages[VIEWER]
-        self.window.change_plot_renderer('matplotlib')
-        self.application.processEvents()
-        viewer.scan_axis.set_xlim(20.0, 60.0)
-        viewer.scan_axis.set_ylim(5.0, 140.0)
-        self.window.change_plot_renderer('pyqtgraph')
-        self.application.processEvents()
         plot = viewer.pyqtgraph_plot
         self.assertIsNotNone(plot)
+        viewer._set_limits((20.0, 60.0), (5.0, 140.0))
+        self.application.processEvents()
         self.assertEqual(len(plot.scan_plot_item.items), 1)
         np.testing.assert_allclose(plot.scan_limits()[0], (20.0, 60.0))
         np.testing.assert_allclose(plot.scan_limits()[1], (5.0, 140.0))
@@ -1003,10 +993,10 @@ class NativeCompletionTests(unittest.TestCase):
         )
 
         expected_x, expected_y = plot.scan_limits()
-        self.window.change_plot_renderer('matplotlib')
         self.application.processEvents()
-        np.testing.assert_allclose(viewer.scan_axis.get_xlim(), expected_x)
-        np.testing.assert_allclose(viewer.scan_axis.get_ylim(), expected_y)
+        self.assertIs(viewer.plot_stack.currentWidget(), plot)
+        np.testing.assert_allclose(plot.scan_limits()[0], expected_x)
+        np.testing.assert_allclose(plot.scan_limits()[1], expected_y)
 
     def test_pyqtgraph_marker_receives_a_real_mouse_selection(self):
         from PySide6.QtCore import QPointF, Qt
@@ -1014,7 +1004,6 @@ class NativeCompletionTests(unittest.TestCase):
         from xrd_workbench.services.pole_figure import pole_display_position
 
         _document, page, _preview = self.open_preview()
-        self.window.change_plot_renderer('pyqtgraph')
         self.application.processEvents()
         page.selected_hkl = None
         group = next(
@@ -1229,7 +1218,7 @@ class NativeCompletionTests(unittest.TestCase):
         self.window.resize(900, 600)
         self.application.processEvents()
         self.assertEqual(page.plot_splitter.orientation(), Qt.Orientation.Vertical)
-        self.assertGreater(page.canvas.width(), 240)
+        self.assertGreater(page.pyqtgraph_plot.width(), 240)
         self.window.resize(1440, 900)
         self.application.processEvents()
         self.assertEqual(page.plot_splitter.orientation(), Qt.Orientation.Horizontal)
@@ -1239,31 +1228,28 @@ class NativeCompletionTests(unittest.TestCase):
             if context is None or not context.isValid():
                 self.skipTest('Qt offscreen platform has no valid OpenGL context')
         preview.style_combo.setCurrentIndex(1)
-        before = [axes.get_position().bounds for axes in page.figure.axes]
-        size = page.figure.get_size_inches().copy()
+        graphics = page.pyqtgraph_plot.graphics
+        self.assertEqual(page.export_widgets(), [graphics, preview.canvas])
         orientation = preview.canvas.orientation.copy()
-        exported = preview.figure_for_export(page.figure)
-        self.assertEqual(len(exported.axes), len(page.figure.axes) + 1)
-        np.testing.assert_allclose(page.figure.get_size_inches(), size)
-        self.assertEqual([axes.get_position().bounds for axes in page.figure.axes], before)
-        np.testing.assert_array_equal(preview.canvas.orientation, orientation)
-        self.assertTrue(exported.axes[-1].images)
-        pixels = exported.axes[-1].images[0].get_array()
-        self.assertGreater(float(np.std(pixels[:, :, :3])), 5)
+        width = graphics.width() + preview.canvas.width()
+        height = max(graphics.height(), preview.canvas.height())
         for extension in ('png', 'svg'):
             path = self.root / ('pole-with-structure.' + extension)
-            with patch('xrd_workbench.ui_qt.plot_toolbar.QFileDialog.getSaveFileName',
+            with patch('xrd_workbench.ui_qt.plot_export.QFileDialog.getSaveFileName',
                        return_value=(str(path), '')):
-                page.toolbar.save_figure()
+                page.save_figure()
             self.assertGreater(path.stat().st_size, 1000)
             if extension == 'png':
                 with Image.open(path) as image:
-                    self.assertAlmostEqual(image.width / image.height, 2 * size[0] / size[1], delta=.01)
+                    self.assertEqual(image.size, (2 * width, 2 * height))
+                    pixels = np.asarray(image.convert('RGB'))[:, 2 * graphics.width():]
+                self.assertGreater(float(np.std(pixels)), 5)
             else:
                 self.assertIn('<image ', path.read_text(encoding='utf-8'))
+        np.testing.assert_array_equal(preview.canvas.orientation, orientation)
         page.show_structure_var.set(False)
         page.structure_visibility_changed()
-        self.assertIs(preview.figure_for_export(page.figure), page.figure)
+        self.assertEqual(page.export_widgets(), [graphics])
 
 
 if __name__ == '__main__':

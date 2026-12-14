@@ -1,0 +1,21 @@
+# Synthetic exercise. Starting values only. See the accompanying guide.
+data_corundum
+_chemical_formula_sum 'Al2 O3'
+_cell_formula_units_Z 6
+_cell_length_a 4.75720
+_cell_length_b 4.75720
+_cell_length_c 12.998
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 120
+_space_group_name_H-M_alt 'R -3 c'
+_space_group_IT_coordinate_system_code H
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_B_iso_or_equiv
+Al1 Al 0 0 0.35050 0.42
+O1 O 0.30900 0 0.25 0.25

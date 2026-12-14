@@ -201,7 +201,7 @@ def test_nested_json_is_discarded_and_following_file_request_still_works(owner):
     # recursion limit; both messages are far below the byte-size limit.
     for depth in (32, 20000):
         path = instance.directory / f'{uuid.uuid4().hex}.request'
-        path.write_text('{"extra":' + '[' * depth + '0' + ']' * depth + '}')
+        path.write_text('{"extra":' + '[' * depth + '0' + ']' * depth + '}', encoding="utf-8")
         deadline = monotonic() + 2
         while path.exists() and instance.thread.isRunning() and monotonic() < deadline:
             sleep(.01)

@@ -1,10 +1,14 @@
-"""Export the visible Qt plot, including labels, legends and colour scales."""
+"""Export the visible Qt plot, including labels, legends and colour scales.
+
+A list of widgets is exported as one picture, the widgets placed side by side
+(the calculated pole figure with its structure drawing).
+"""
 
 from contextlib import contextmanager
 from pathlib import Path
 
 from pyqtgraph import ScatterPlotItem
-from PySide6.QtCore import QIODevice, QMarginsF, QPoint, QSaveFile, QSizeF
+from PySide6.QtCore import QIODevice, QMarginsF, QPoint, QRect, QSaveFile, QSize, QSizeF
 from PySide6.QtGui import QImage, QPageLayout, QPageSize, QPainter, QPalette, QPdfWriter
 from PySide6.QtSvg import QSvgGenerator
 from PySide6.QtWidgets import QFileDialog, QGraphicsView, QMessageBox, QWidget
@@ -16,8 +20,17 @@ _FILTERS = {f"{ext.upper()} (*.{ext})": ext for ext in ("png", "svg", "pdf")}
 _DPI = 96
 
 
-def _render(widget: QWidget, device) -> None:
-    if widget.width() <= 1 or widget.height() <= 1:
+def _parts(widget) -> list[QWidget]:
+    return list(widget) if isinstance(widget, (list, tuple)) else [widget]
+
+
+def _size(parts: list[QWidget]) -> QSize:
+    return QSize(sum(part.width() for part in parts), max(part.height() for part in parts))
+
+
+def _render(widget, device) -> None:
+    parts = _parts(widget)
+    if any(part.width() <= 1 or part.height() <= 1 for part in parts):
         raise OSError(localised("The plot has no visible area.", "Le graphique n’a pas de zone visible.",
                                 "У графика нет видимой области."))
     painter = QPainter()
@@ -27,20 +40,26 @@ def _render(widget: QWidget, device) -> None:
             "Не удалось создать изображение графика."))
     try:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(widget.rect(), widget.palette().color(QPalette.ColorRole.Window))
-        # A standalone PlotWidget (RSM) overloads render with a graphics-view
-        # signature. Use the QWidget overload for both a plot and a container.
-        QWidget.render(widget, painter, QPoint())
+        painter.fillRect(QRect(QPoint(), _size(parts)),
+                         parts[0].palette().color(QPalette.ColorRole.Window))
+        left = 0
+        for part in parts:
+            # A standalone PlotWidget (RSM) overloads render with a graphics-view
+            # signature. Use the QWidget overload for both a plot and a container.
+            QWidget.render(part, painter, QPoint(left, 0))
+            left += part.width()
     finally:
         painter.end()
 
 
 @contextmanager
-def _vector_graphics(widget: QWidget):
+def _vector_graphics(widget):
     # PyQtGraph normally draws the background from a cached pixmap.
-    views = widget.findChildren(QGraphicsView)
-    if isinstance(widget, QGraphicsView):
-        views.insert(0, widget)
+    views = []
+    for part in _parts(widget):
+        if isinstance(part, QGraphicsView):
+            views.append(part)
+        views.extend(part.findChildren(QGraphicsView))
     cached = [(view, view.cacheMode()) for view in views]
     symbols = {
         item for view in views if view.scene() is not None
@@ -59,9 +78,9 @@ def _vector_graphics(widget: QWidget):
             view.setCacheMode(previous)
 
 
-def plot_image(widget: QWidget) -> QImage:
+def plot_image(widget) -> QImage:
     """Render a PNG/clipboard image with twice the logical screen resolution."""
-    image = QImage(widget.size() * 2, QImage.Format.Format_RGB32)
+    image = QImage(_size(_parts(widget)) * 2, QImage.Format.Format_RGB32)
     image.setDevicePixelRatio(2.)
     image.setDotsPerMeterX(round(2 * _DPI / 0.0254))
     image.setDotsPerMeterY(round(2 * _DPI / 0.0254))
@@ -69,7 +88,7 @@ def plot_image(widget: QWidget) -> QImage:
     return image
 
 
-def write_plot(widget: QWidget, path: str | Path) -> None:
+def write_plot(widget, path: str | Path) -> None:
     suffix = Path(path).suffix.lower()
     if suffix not in {".png", ".svg", ".pdf"}:
         raise ValueError(localised(
@@ -82,19 +101,20 @@ def write_plot(widget: QWidget, path: str | Path) -> None:
             if not plot_image(widget).save(file, "PNG"):
                 raise OSError(file.errorString())
         else:
+            size = _size(_parts(widget))
             with _vector_graphics(widget):
                 if suffix == ".svg":
                     device = QSvgGenerator(QSvgGenerator.SvgVersion.Svg11)
                     device.setOutputDevice(file)
                     device.setResolution(_DPI)
-                    device.setSize(widget.size())
-                    device.setViewBox(widget.rect())
+                    device.setSize(size)
+                    device.setViewBox(QRect(QPoint(), size))
                 else:
                     device = QPdfWriter(file)
                     device.setResolution(_DPI)
                     # Preserve the shape and the visible limits of the plot.
-                    size = QSizeF(widget.width() * 72 / _DPI, widget.height() * 72 / _DPI)
-                    device.setPageSize(QPageSize(size, QPageSize.Unit.Point, "",
+                    points = QSizeF(size.width() * 72 / _DPI, size.height() * 72 / _DPI)
+                    device.setPageSize(QPageSize(points, QPageSize.Unit.Point, "",
                                                  QPageSize.SizeMatchPolicy.ExactMatch))
                     device.setPageMargins(QMarginsF(), QPageLayout.Unit.Point)
                 try:
@@ -108,9 +128,9 @@ def write_plot(widget: QWidget, path: str | Path) -> None:
             file.cancelWriting()
 
 
-def save_plot_dialog(widget: QWidget, default_path: str | Path, *,
+def save_plot_dialog(widget, default_path: str | Path, *,
                      parent: QWidget | None = None, title: str | None = None) -> str | None:
-    parent = parent if parent is not None else widget
+    parent = parent if parent is not None else _parts(widget)[0]
     path, selected = QFileDialog.getSaveFileName(
         parent, title or tr("text.save_figure"), str(Path(default_path).with_suffix("")),
         ";;".join(_FILTERS),

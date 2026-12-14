@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
@@ -204,4 +204,42 @@ class RadiationSelector(QWidget):
         self.radiation_changed.emit()
 
 
-__all__ = ["CustomRadiationDialog", "RadiationSelector"]
+class RadiationSelectorGroup(QObject):
+    """One radiation choice shown by a selector in each tab that uses it.
+
+    Every selector edits the same RadiationSettings; a change in one is
+    shown by the others and reported once through ``radiation_changed``.
+    """
+
+    radiation_changed = Signal()
+
+    def __init__(self, settings: RadiationSettings, parent=None) -> None:
+        super().__init__(parent)
+        self.settings = settings
+        self.selectors: list[RadiationSelector] = []
+
+    def create(self, **options) -> RadiationSelector:
+        selector = RadiationSelector(self.settings, **options)
+        selector.radiation_changed.connect(self._changed)
+        self.selectors.append(selector)
+        return selector
+
+    @property
+    def combo(self) -> QComboBox:
+        """The first selector's list; every selector shows the same choice."""
+        return self.selectors[0].combo
+
+    def _changed(self) -> None:
+        self.sync_from_settings()
+        self.radiation_changed.emit()
+
+    def sync_from_settings(self) -> None:
+        for selector in self.selectors:
+            selector.sync_from_settings()
+
+    def retranslate(self) -> None:
+        for selector in self.selectors:
+            selector.retranslate()
+
+
+__all__ = ["CustomRadiationDialog", "RadiationSelector", "RadiationSelectorGroup"]

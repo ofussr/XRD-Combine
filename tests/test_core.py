@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from xrd_workbench.bruker_raw import RawRange
+from xrd_workbench.io.bruker_raw import RawRange
 from xrd_workbench.atom_styles import (
     ELEMENTS,
     FALLBACK_COLOUR,
@@ -47,7 +47,6 @@ from xrd_workbench.models.scan import Scan1D, clone_scan
 from xrd_workbench.models.viewer import positive_data_x_limits
 from xrd_workbench.services.correction import apply_correction
 from xrd_workbench.services.diffraction import calculate_reflections, format_hkl_family
-from xrd_workbench.services.experimental_pole import scaled_axes_position
 from xrd_workbench.services.project_files import ProjectFileService
 from xrd_workbench.space_groups import SETTINGS, cell_parameter_rules, setting_from_user_text
 from xrd_workbench.services.pole_figure import (
@@ -183,7 +182,7 @@ class CoreTests(unittest.TestCase):
         from xrd_workbench.cif_lexer import lex_cif_text
         text = P1_CIF + "\nloop_\n_note_text\n'data_example'\n'loop_'\n'_example'\n'stop_'\n;\nsave_part\n;\n_note_end 'done'\n"
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder)/'strings.cif'; path.write_text(text)
+            path = Path(folder)/'strings.cif'; path.write_text(text, encoding="utf-8")
             document = load_cif_document(path)
         self.assertEqual(document.data.loop_column('_note_text'),
                          ['data_example', 'loop_', '_example', 'stop_', 'save_part'])
@@ -203,7 +202,7 @@ class CoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/'components.cif'
             for order in (rows, rows[::-1]):
-                path.write_text(template.replace('{rows}', '\n'.join(order)))
+                path.write_text(template.replace('{rows}', '\n'.join(order)), encoding="utf-8")
                 document = load_cif_document(path)
                 self.assertEqual(len(document.crystal.atoms), 2)
                 self.assertAlmostEqual(sum(atom.occupancy for atom in document.crystal.atoms), 1.)
@@ -218,7 +217,7 @@ class CoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/'boundary.cif'
             for position, expected in (('0.999999', .999999), ('0.9999999999', 0.)):
-                path.write_text(P1_CIF.replace('Si1 Si 0 0 0', f'Si1 Si {position} 0 0'))
+                path.write_text(P1_CIF.replace('Si1 Si 0 0 0', f'Si1 Si {position} 0 0'), encoding="utf-8")
                 self.assertAlmostEqual(load_cif_document(path).crystal.atoms[0].fractional[0], expected)
 
     def test_symmetry_rejects_singular_scaling_shear_and_incompatible_metrics(self) -> None:
@@ -246,12 +245,12 @@ class CoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/'partial.xrdml'
             for invalid in ('NaN NaN', 'garbage garbage'):
-                path.write_text('<xrdMeasurements>' + block('10 20') + block(invalid) + block('30 40') + '</xrdMeasurements>')
+                path.write_text('<xrdMeasurements>' + block('10 20') + block(invalid) + block('30 40') + '</xrdMeasurements>', encoding="utf-8")
                 scans = read_xrdml(path)
                 self.assertEqual([scan.metadata['scan_index'] for scan in scans], [1, 3])
                 np.testing.assert_array_equal(scans[1].y, [30.,40.])
                 self.assertEqual([issue['index'] for issue in scans[0].metadata['import_issues']], [2])
-                path.write_text('<xrdMeasurements>' + block(invalid) + '</xrdMeasurements>')
+                path.write_text('<xrdMeasurements>' + block(invalid) + '</xrdMeasurements>', encoding="utf-8")
                 with self.assertRaises(XRDDataError) as caught:
                     read_xrdml(path)
                 self.assertEqual(caught.exception.code, 'xrdml_no_valid_scan')
@@ -260,7 +259,7 @@ class CoreTests(unittest.TestCase):
         second = P1_CIF.replace('data_Si', 'data_O').replace('5.431', '8').replace("'Si'", "'O'").replace('Si1 Si 0 0 0', 'O1 O .25 .25 .25')
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/'two.cif'
-            path.write_text(P1_CIF + '\n' + second)
+            path.write_text(P1_CIF + '\n' + second, encoding="utf-8")
             with self.assertRaises(XRDDataError) as caught:
                 read_cif_data(path)
             self.assertEqual(caught.exception.code, 'cif_multiple_blocks')
@@ -269,7 +268,7 @@ class CoreTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     load_cif_document(path)
             # A scalar string that resembles a block marker is still a value.
-            path.write_text(P1_CIF + "\n_note 'data_another'\n")
+            path.write_text(P1_CIF + "\n_note 'data_another'\n", encoding="utf-8")
             self.assertEqual(read_cif_data(path).get('_note'), 'data_another')
 
     def test_cif_and_manual_cells_reject_invalid_physical_parameters(self) -> None:
@@ -288,7 +287,7 @@ class CoreTests(unittest.TestCase):
                 for tag, number in zip(tags, cell):
                     old = '5.431' if 'length' in tag else '90'
                     text = text.replace(f'{tag} {old}', f'{tag} {"1e309" if number == float("inf") else number}')
-                path.write_text(text)
+                path.write_text(text, encoding="utf-8")
                 with self.subTest(cell=cell):
                     with self.assertRaises(XRDDataError):
                         Crystal.from_cif(read_cif_data(path))
@@ -323,7 +322,7 @@ class CoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/'settings.json'
             for text in ('[]', 'null', '"text"', '5', 'false', '{'):
-                path.write_text(text)
+                path.write_text(text, encoding="utf-8")
                 with self.subTest(text=text), patch.object(styles, '_settings_path', return_value=path), \
                         patch.object(styles, '_palette', 'jmol'), patch.object(styles, '_custom', {}):
                     styles._load_settings()
@@ -687,20 +686,6 @@ class CoreTests(unittest.TestCase):
         horizontal_gap = max(left - 50.0, 50.0 - (left + 30.0), 0.0)
         vertical_gap = max(bottom - 50.0, 50.0 - (bottom + 13.0), 0.0)
         self.assertLessEqual(math.hypot(horizontal_gap, vertical_gap), 13.1)
-
-    def test_experimental_pole_zoom_scales_finished_axes_about_cursor(self) -> None:
-        position = (0.1, 0.2, 0.6, 0.6)
-        cursor = (0.4, 0.5)
-        zoomed = scaled_axes_position(position, cursor, 1.25)
-        self.assertEqual(zoomed[2:], (0.75, 0.75))
-        self.assertAlmostEqual(
-            (cursor[0] - zoomed[0]) / zoomed[2],
-            (cursor[0] - position[0]) / position[2],
-        )
-        self.assertAlmostEqual(
-            (cursor[1] - zoomed[1]) / zoomed[3],
-            (cursor[1] - position[1]) / position[3],
-        )
 
     def test_raw_pole_ranges_are_available_in_the_viewer(self) -> None:
         ranges = [

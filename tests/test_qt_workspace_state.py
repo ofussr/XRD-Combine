@@ -42,7 +42,6 @@ def structures_page(ui):
     from xrd_workbench.ui_qt.structures_page import StructuresPage
     original = ui.window.pages[STRUCTURES]
     return StructuresPage(ui.store, original.radiation_settings,
-        plot_renderer_controller=ui.window.plot_renderer_controller,
         scene_preparer=ui.window.structure_preparation)
 
 
@@ -68,7 +67,7 @@ def test_partial_xrdml_import_keeps_good_ranges_and_shows_warning(ui, monkeypatc
         return ('<scan><dataPoints><positions axis="2Theta"><startPosition>20</startPosition>'
                 f'<endPosition>21</endPosition></positions><counts>{counts}</counts></dataPoints></scan>')
     path = ui.root/'partial.xrdml'
-    path.write_text('<xrdMeasurements>' + block('10 20') + block('NaN NaN') + block('30 40') + '</xrdMeasurements>')
+    path.write_text('<xrdMeasurements>' + block('10 20') + block('NaN NaN') + block('30 40') + '</xrdMeasurements>', encoding="utf-8")
     warnings = []
     monkeypatch.setattr(QMessageBox, 'warning', lambda *args: warnings.append(args[2]))
     docs = ui.window.import_paths([path], workspace='viewer')
@@ -92,22 +91,17 @@ def test_changed_pole_source_does_not_bypass_rejection_through_xy_fallback(ui, m
     assert set(ui.store.documents) == before
 
 
-@pytest.mark.parametrize('renderer', ['matplotlib', 'pyqtgraph'])
-def test_structure_calculation_table_and_navigation_survive_recreation(ui, renderer):
+def test_structure_calculation_table_and_navigation_survive_recreation(ui):
     doc = add_cif(ui)
     ui.store.assign(doc.uid, STRUCTURES)
-    ui.window.change_plot_renderer(renderer)
     workspace = ui.window.pages[STRUCTURES]
     pattern, table = workspace.calculated_pattern, workspace.reflection_table
     pattern.minimum_edit.setText('12'); pattern.maximum_edit.setText('75')
     pattern.intensity_edit.setText('0.3'); pattern.fwhm_edit.setText('0.27')
     pattern.calculate()
     pattern.profile_radio.setChecked(True)
-    if renderer == 'matplotlib':
-        pattern.axis.set_xlim(22, 36); pattern.axis.set_ylim(0, 83)
-    else:
-        pattern.pyqtgraph_plot.set_scan_range((22, 36), (0, 83))
-        pattern.pyqtgraph_plot.range_changed.emit('scan')
+    pattern.pyqtgraph_plot.set_scan_range((22, 36), (0, 83))
+    pattern.pyqtgraph_plot.range_changed.emit('scan')
     expected_view = pattern.state.viewport
     table.minimum_edit.setText('16'); table.maximum_edit.setText('65')
     table.calculate()
@@ -125,18 +119,15 @@ def test_structure_calculation_table_and_navigation_survive_recreation(ui, rende
         assert restored.profile_radio.isChecked()
         assert float(restored.fwhm_edit.text()) == .27
         assert (restored.state.minimum, restored.state.maximum, restored.state.threshold) == (12, 75, .3)
-        actual = ((restored.axis.get_xlim(), restored.axis.get_ylim()) if renderer == 'matplotlib'
-                  else restored.pyqtgraph_plot.scan_limits())
-        np.testing.assert_allclose(actual, expected_view)
+        np.testing.assert_allclose(restored.pyqtgraph_plot.scan_limits(), expected_view)
         assert reflected.state.selected_reflection == selected
         assert reflected.table.selectedItems()[0].text(0) == selected[0]
         assert reflected.table.columnWidth(0) == 240
         assert reflected.state.sort_column == 3 and reflected.state.sort_descending
         assert fresh.tabs.currentIndex() == 2
-        if renderer == 'pyqtgraph':
-            restored.pyqtgraph_plot.reset_requested.emit()
-            assert restored.state.viewport is None
-            assert restored.pyqtgraph_plot.scan_limits()[0] == pytest.approx((12, 75))
+        restored.pyqtgraph_plot.reset_requested.emit()
+        assert restored.state.viewport is None
+        assert restored.pyqtgraph_plot.scan_limits()[0] == pytest.approx((12, 75))
     finally:
         dispose(ui, fresh)
 
@@ -339,3 +330,71 @@ def test_rsm_recreation_restores_accepted_maps_and_rejects_invalid_drafts(ui):
         assert len(restored.plot.getPlotItem().items) == 1
     finally:
         dispose(ui, fresh)
+
+
+def test_anomalous_setting_is_shared_by_pages_and_kept_in_app_settings(ui):
+    from PySide6.QtCore import QSettings
+    from xrd_workbench.models.project import VIEWER
+    from xrd_workbench.ui_qt.anomalous_scattering import SETTINGS_KEY, AnomalousScatteringSetting
+    ini = ui.root / 'anomalous.ini'
+    setting = ui.window.anomalous_setting
+    setting.settings = QSettings(str(ini), QSettings.Format.IniFormat)  # keep user settings untouched
+    doc = add_cif(ui)
+    ui.store.assign(doc.uid, STRUCTURES)
+    workspace = ui.window.pages[STRUCTURES]
+    viewer_check = ui.window.pages[VIEWER].anomalous_check
+    assert setting.enabled and viewer_check.isChecked() and workspace.anomalous_checks[0].isChecked()
+    table = workspace.reflection_table
+    table.calculate()
+    with_dispersion = [row.intensity for row in table.rows]
+    viewer_check.setChecked(False)
+    assert not setting.enabled and not workspace.anomalous_checks[0].isChecked()
+    without = [row.intensity for row in table.rows]
+    assert len(without) == len(with_dispersion) and without != with_dispersion
+    assert not AnomalousScatteringSetting(QSettings(str(ini), QSettings.Format.IniFormat)).enabled
+    workspace.anomalous_checks[1].setChecked(True)
+    assert viewer_check.isChecked()
+    assert QSettings(str(ini), QSettings.Format.IniFormat).value(SETTINGS_KEY) in (True, 'true')
+    assert [row.intensity for row in table.rows] == with_dispersion
+
+
+def _inside(widget, container):
+    while widget is not None:
+        if widget is container:
+            return True
+        widget = widget.parentWidget()
+    return False
+
+
+def test_radiation_and_anomalous_controls_sit_in_the_tabs_that_use_them(ui):
+    from xrd_workbench.models.project import POLES, RSM
+    structures = ui.window.pages[STRUCTURES]
+    doc = add_cif(ui)
+    ui.store.assign(doc.uid, STRUCTURES)
+    pattern, table = structures.calculated_pattern, structures.reflection_table
+    selectors = structures.radiation_selector.selectors
+    assert len(selectors) == 2
+    assert _inside(selectors[0], pattern.settings_group) and _inside(selectors[1], table.settings_group)
+    assert not any(_inside(s, structures.structure_viewer) for s in selectors)
+    checks = structures.anomalous_checks
+    assert _inside(checks[0], pattern.settings_group) and _inside(checks[1], table.settings_group)
+    assert not any(_inside(c, structures.structure_viewer) for c in checks)
+
+    table.calculate()
+    selectors[0].combo.setCurrentIndex(selectors[0].combo.findData('cu_ka12'))
+    assert selectors[1].combo.currentData() == 'cu_ka12'
+    assert {row.radiation for row in table.rows} == {'Cu Kα1', 'Cu Kα2'}
+    checks[1].setChecked(False)
+    assert not checks[0].isChecked() and not ui.window.anomalous_setting.enabled
+    checks[0].setChecked(True)
+
+    poles = ui.window.pages[POLES]
+    (pole_selector,) = poles.radiation_selector.selectors
+    assert _inside(pole_selector, poles.calculated) and not _inside(pole_selector, poles.experimental)
+
+    rsm = ui.window.pages[RSM]
+    experimental, calculated = rsm.radiation_selector.selectors
+    assert _inside(experimental, rsm.experimental) and _inside(calculated, rsm.calculated)
+    calculated.combo.setCurrentIndex(calculated.combo.findData('co_ka1'))
+    assert experimental.combo.currentData() == 'co_ka1'
+    assert rsm.radiation_settings.lines()[0][1] == pytest.approx(1.78897)

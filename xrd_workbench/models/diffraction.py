@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 
 import numpy as np
@@ -27,6 +27,7 @@ class DiffractionAtom:
     z: float
     occupancy: float = 1.0
     b_iso: float = 0.0
+    u_star: tuple[float, ...] | None = field(default=None, repr=False)
 
 
 @dataclass

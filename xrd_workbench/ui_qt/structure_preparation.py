@@ -72,12 +72,13 @@ class StructurePreparation(QObject):
     failed = Signal(object, str)
     busy_changed = Signal(bool)
 
-    def __init__(self, store=None, parent=None) -> None:
+    def __init__(self, store=None, parent=None, *, defer_start=False) -> None:
         super().__init__(parent)
         self.store = store
         self._entries: dict[int, _Entry] = {}
         self._queue: deque[_Entry] = deque()
         self._active_task = None
+        self._defer_start = defer_start
         self._busy = False
         self._closed = False
         # Workers own plain Python data only, including after a window closes.
@@ -94,6 +95,8 @@ class StructurePreparation(QObject):
         return self._busy
 
     def prepare_project(self) -> None:
+        self._defer_start = False
+        self._start_next()
         if self.store is not None:
             for document in self.store.documents.values():
                 if document.kind in {CIF, CELL_PHASE}:
@@ -136,7 +139,7 @@ class StructurePreparation(QObject):
             self.request(document.payload)
 
     def _start_next(self) -> None:
-        if self._closed or self._active_task is not None:
+        if self._closed or self._defer_start or self._active_task is not None:
             return
         while self._queue:
             entry = self._queue.popleft()

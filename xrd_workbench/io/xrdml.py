@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Iterable, Type
@@ -81,6 +82,66 @@ def _position_axes(
     return axes, default_axis
 
 
+def _powder_metadata(measurement: ET.Element) -> dict:
+    """Keep reported optics separate from the settings chosen for a fit."""
+    info = {}
+
+    def read(parent, tag, key, unit=None):
+        node = _first(parent, tag)
+        if node is None or (unit and node.get("unit", "").lower() != unit):
+            return
+        try:
+            number = float((node.text or "").replace(",", "."))
+        except ValueError:
+            return
+        if np.isfinite(number) and number > 0:
+            info[key] = number
+
+    radiation = _first(measurement, "usedWavelength")
+    if radiation is not None:
+        for tag in ("kAlpha1", "kAlpha2", "kBeta"):
+            read(radiation, tag, tag, "angstrom")
+        read(radiation, "ratioKAlpha2KAlpha1", "ratioKAlpha2KAlpha1")
+    incident = _first(measurement, "incidentBeamPath")
+    if incident is not None:
+        read(incident, "radius", "radius_mm", "mm")
+        slit = _first(incident, "divergenceSlit")
+        if slit is not None:
+            kind = slit.get("{http://www.w3.org/2001/XMLSchema-instance}type", "")
+            if kind.split(":")[-1] == "fixedDivergenceSlitType":
+                # Some instruments give just the physical opening in mm and a
+                # nominal angle in the component name. Never infer it from a mask.
+                matches = re.findall(r"(?<![\d.,/+-])(\d+(?:[.,]\d+)?)(?:\s*/\s*(\d+))?\s*°",
+                                     slit.get("name", ""))
+                if len(matches) == 1:
+                    a, b = matches[0]
+                    denominator = float(b or 1)
+                    if denominator > 0:
+                        angle = float(a.replace(",", "."))/denominator
+                        if 0 < angle < 180:
+                            info["fixed_slit_deg"] = angle
+    diffracted = _first(measurement, "diffractedBeamPath")
+    if diffracted is not None:
+        read(diffracted, "radius", "detector_radius_mm", "mm")
+        detector = _first(diffracted, "detector")
+        if detector is not None:
+            read(detector, "pitchEquatorial", "pitch_mm", "mm")
+            read(detector, "activeLength", "active_length_deg", "deg")
+            read(detector, "activeChannelsEquatorial", "equatorial_channels")
+            mode = _first(detector, "mode")
+            if mode is not None:
+                info["detector_mode"] = (mode.text or "").strip()
+        filt = _first(diffracted, "filter")
+        if filt is not None and filt.get("name"):
+            info["filter"] = filt.get("name")
+    for path, key in ((incident, "incident_soller"), (diffracted, "diffracted_soller")):
+        if path is not None:
+            soller = _first(path, "sollerSlit")
+            if soller is not None and soller.get("name"):
+                info[key] = soller.get("name")
+    return info
+
+
 def read_xrdml(
     path: str | Path,
     *,
@@ -102,6 +163,12 @@ def read_xrdml(
     if not data_blocks:
         raise XRDDataError("xrdml_no_data")
 
+    optics = {}
+    for measurement in _children(root, "xrdMeasurement"):
+        info = _powder_metadata(measurement)
+        if info:
+            for data in _children(measurement, "dataPoints"):
+                optics[data] = dict(info)
     result: list[Scan1D] = []
     errors: list[XRDDataError] = []
     for index, block in enumerate(data_blocks, start=1):
@@ -119,10 +186,13 @@ def read_xrdml(
             label = sample_name or source.stem
             if len(data_blocks) > 1:
                 label = f"{label} – #{index}"
+            metadata = {"format": "XRDML", "scan_index": index, "axes": axes}
+            if block in optics:
+                metadata["powder_optics"] = optics[block]
             scan = scan_factory(
                 name=label, x=axes[axis_name], y=intensity, source=source,
                 axis_name=axis_name,
-                metadata={"format": "XRDML", "scan_index": index, "axes": axes},
+                metadata=metadata,
             )
         except (ValueError, ArithmeticError) as exc:
             errors.append(XRDDataError("xrdml_scan_invalid", index=index, detail=str(exc)))

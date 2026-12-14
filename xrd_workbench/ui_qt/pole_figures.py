@@ -5,9 +5,10 @@ from pathlib import Path
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QTabWidget
 
 from ..localization import tr
+from .anomalous_scattering import AnomalousScatteringSetting
 from ..models.project import POLES, POLE_DATA, CIF, CELL_PHASE, SCAN
 from ..services.experimental_pole import load_experimental_pole, load_scan_poles
-from .radiation import RadiationSelector
+from .radiation import RadiationSelectorGroup
 from .experimental_pole import ExperimentalPolePage
 from .calculated_pole import CalculatedPolePage
 from .pole_widgets import show_error
@@ -24,15 +25,16 @@ class PolesPage(QWidget):
         file_service,
         parent=None,
         *,
-        plot_renderer_controller=None,
         scene_preparer=None,
+        anomalous_setting=None,
     ):
         super().__init__(parent)
+        self.anomalous_setting = (anomalous_setting if anomalous_setting is not None
+                                  else AnomalousScatteringSetting(parent=self))
         self.workspace = POLES
         self.store = store
         self.radiation_settings = radiation_settings
         self.file_service = file_service
-        self.plot_renderer_controller = plot_renderer_controller
         self._raw_token = None
         self._calculated_token = None
         self._initializing = True
@@ -40,9 +42,9 @@ class PolesPage(QWidget):
         self._refreshing = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
-        self.radiation_selector = RadiationSelector(radiation_settings)
+        # Only the calculated tab uses the radiation; it shows the selector.
+        self.radiation_selector = RadiationSelectorGroup(radiation_settings, self)
         self.radiation_selector.radiation_changed.connect(self.sync_radiation)
-        layout.addWidget(self.radiation_selector)
         self.tabs = QTabWidget()
         self.experimental = ExperimentalPolePage(on_open_raw=self.open_raw, state=store.poles.experimental)
         self.calculated = CalculatedPolePage(
@@ -53,20 +55,11 @@ class PolesPage(QWidget):
             overlay_documents_provider=self.structure_documents,
             scene_preparer=scene_preparer,
             state=store.poles.calculated,
+            anomalous_provider=lambda: self.anomalous_setting.enabled,
+            radiation_selector=self.radiation_selector.create(),
         )
-        if self.plot_renderer_controller is not None:
-            self.experimental.set_plot_renderer(
-                self.plot_renderer_controller.mode
-            )
-            self.calculated.set_plot_renderer(
-                self.plot_renderer_controller.mode
-            )
-            self.plot_renderer_controller.changed.connect(
-                self.experimental.set_plot_renderer
-            )
-            self.plot_renderer_controller.changed.connect(
-                self.calculated.set_plot_renderer
-            )
+        # Pole colours follow the application-wide setting; no checkbox here.
+        self.anomalous_setting.changed.connect(lambda _enabled: self.calculated.radiation_changed())
         self.tabs.addTab(self.experimental, "")
         self.tabs.addTab(self.calculated, "")
         layout.addWidget(self.tabs, 1)

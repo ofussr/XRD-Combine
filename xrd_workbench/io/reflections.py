@@ -78,8 +78,21 @@ def write_reflection_csv(
             )
 
 
+def write_table_csv(path: str | os.PathLike[str], rows: Iterable[Sequence[object]]) -> None:
+    """Write already formatted rows; the file is replaced only when complete."""
+
+    from .atomic import atomic_output
+
+    with atomic_output(path) as temporary:
+        with temporary.open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.writer(stream, delimiter=";")
+            for row in rows:
+                writer.writerow(["" if value is None else value for value in row])
+
+
 __all__ = [
     "read_scattering_factors",
     "scattering_factor_path",
     "write_reflection_csv",
+    "write_table_csv",
 ]

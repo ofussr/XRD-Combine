@@ -1,40 +1,26 @@
-#!/usr/bin/env python3
-"""
-Чтение двоичных файлов Siemens/Bruker RAW.
+"""Siemens/Bruker RAW reader (RAW1.01 = v3, RAW4.00 = v4). No Qt imports.
 
-Поддерживаются:
-    RAW1.01 — RAW v3;
-    RAW4.00 — RAW v4.
+Intensities are kept as recorded: no normalisation, interpolation or gap
+filling. Export (CSV, JSON report) is in ``bruker_raw_export``; the
+command-line tool is ``python -m xrd_workbench.tools.bruker_raw``.
 
-Библиотека сохраняет исходные интенсивности без нормировки, интерполяции
-и заполнения пропусков.
-
-Примеры:
-    python bruker_raw.py scan.raw
-    python bruker_raw.py scan.raw --csv scan.csv
-    python bruker_raw.py scan.raw --plot scan.png --log
-    python bruker_raw.py multi_range.raw --range 4 --csv range_4.csv
-
-Использование из другого сценария:
-    from bruker_raw import read_bruker_raw
+    from xrd_workbench.io.bruker_raw import read_bruker_raw
 
     raw = read_bruker_raw("scan.raw")
     scan = raw.ranges[0]
-    x = scan.axis
-    y = scan.intensity
+    x, y = scan.axis, scan.intensity
 """
 
 from __future__ import annotations
 
-import argparse
-import csv
-import json
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from ..models.data_errors import XRDDataError
 
 
 MAGIC_V3 = b"RAW1.01\x00"
@@ -94,7 +80,7 @@ class MeasurementGeometry:
 
 @dataclass
 class RawRange:
-    """Один измерительный диапазон внутри RAW-файла."""
+    """One measurement range inside a RAW file."""
 
     index: int
     scan_type: str
@@ -128,7 +114,7 @@ class RawRange:
 
     @property
     def intensity(self) -> np.ndarray:
-        """Первый измерительный канал, обычно основная интенсивность."""
+        """First measurement channel, normally the main intensity."""
         if self.channel_count == 0:
             return np.empty(self.point_count, dtype=float)
         return self.data[:, 0]
@@ -156,7 +142,7 @@ class RawRange:
         return np.full(self.point_count, self.phi_start)
 
     def coordinate(self, drive_name: str) -> np.ndarray:
-        """Вернуть меняющуюся либо постоянную координату указанного привода."""
+        """Return the varying or constant coordinate of the named drive."""
         if self.scan_path.primary_drive is not None:
             start = self.drives.get(drive_name, np.nan)
             step = self.scan_path.drive_steps.get(drive_name, 0.0)
@@ -192,7 +178,7 @@ class RawRange:
 
 @dataclass
 class BrukerRawFile:
-    """Общее представление RAW v3 и RAW v4."""
+    """Common representation of RAW v3 and RAW v4."""
 
     path: Path
     version: int
@@ -269,16 +255,22 @@ def _text(data: bytes, offset: int, length: int) -> str:
     return raw.decode("cp1252", errors="replace").strip()
 
 
-def _validate_slice(data: bytes, offset: int, length: int, description: str) -> None:
+def _validate_slice(
+    data: bytes, offset: int, length: int, part: str, **part_values: Any
+) -> None:
+    """Refuse a byte range beyond the file; ``part`` names the header read."""
     if offset < 0 or length < 0 or offset + length > len(data):
-        raise ValueError(
-            f"{description}: диапазон байтов {offset}:{offset + length} "
-            f"выходит за размер файла {len(data)}."
+        raise XRDDataError(
+            "raw_truncated",
+            part=(f"data_error.raw_part.{part}", part_values),
+            start=offset,
+            end=offset + length,
+            size=len(data),
         )
 
 
 def _channel_names(names: list[str], count: int) -> list[str]:
-    """Сформировать неповторяющиеся имена каналов."""
+    """Make channel names unique."""
     result: list[str] = []
     used: dict[str, int] = {}
 
@@ -366,37 +358,34 @@ def _classify_file_geometry(ranges: list[RawRange]) -> MeasurementGeometry:
 
 
 def read_bruker_raw(path: str | Path) -> BrukerRawFile:
-    """Автоматически определить версию Bruker RAW и прочитать файл."""
+    """Detect the Bruker RAW version and read the file."""
     path = Path(path)
     data = path.read_bytes()
 
     if len(data) < 8:
-        raise ValueError("Файл слишком короткий: отсутствует сигнатура Bruker RAW.")
+        raise XRDDataError("raw_too_short")
     if data[:8] == MAGIC_V3:
         raw = _read_v3(path, data)
     elif data[:8] == MAGIC_V4:
         raw = _read_v4(path, data)
     else:
         signature = data[:8].rstrip(b"\x00")
-        raise ValueError(
-            f"Неподдерживаемая сигнатура {signature!r}. "
-            "Поддерживаются RAW1.01 и RAW4.00."
-        )
+        raise XRDDataError("raw_signature", signature=repr(signature))
 
     raw.geometry = _classify_file_geometry(raw.ranges)
     return raw
 
 
 def read_raw1_01(path: str | Path) -> BrukerRawFile:
-    """Совместимое имя функции из прежнего специализированного считывателя."""
+    """Compatible name kept from the former RAW1.01-only reader."""
     raw = read_bruker_raw(path)
     if raw.version != 3:
-        raise ValueError(f"Ожидался RAW v3, получен RAW v{raw.version}.")
+        raise XRDDataError("raw_expected_v3", version=raw.version)
     return raw
 
 
 def _read_v3(path: Path, data: bytes) -> BrukerRawFile:
-    _validate_slice(data, 0, V3_FILE_HEADER_SIZE, "Заголовок RAW v3")
+    _validate_slice(data, 0, V3_FILE_HEADER_SIZE, "v3_header")
 
     status_code = _u32(data, 8)
     statuses = {
@@ -447,9 +436,7 @@ def _read_v3(path: Path, data: bytes) -> BrukerRawFile:
     offset = V3_FILE_HEADER_SIZE
 
     for index in range(declared_ranges):
-        _validate_slice(
-            data, offset, V3_RANGE_HEADER_SIZE, f"Заголовок диапазона {index}"
-        )
+        _validate_slice(data, offset, V3_RANGE_HEADER_SIZE, "range_header", index=index)
 
         header_size = _u32(data, offset)
         point_count = _u32(data, offset + 4)
@@ -457,24 +444,24 @@ def _read_v3(path: Path, data: bytes) -> BrukerRawFile:
         supplementary_size = _u32(data, offset + 256)
 
         if header_size != V3_RANGE_HEADER_SIZE:
-            raise ValueError(
-                f"Диапазон {index}: ожидался заголовок длиной "
-                f"{V3_RANGE_HEADER_SIZE} байта, получено {header_size}."
+            raise XRDDataError(
+                "raw_range_header_size",
+                index=index,
+                expected=V3_RANGE_HEADER_SIZE,
+                size=header_size,
             )
         if datum_size == 0:
             datum_size = 4
         if datum_size % 4:
-            raise ValueError(
-                f"Диапазон {index}: размер точки {datum_size} "
-                "не кратен размеру float32."
-            )
+            raise XRDDataError("raw_datum_size", index=index, size=datum_size)
 
         supplementary_offset = offset + header_size
         _validate_slice(
             data,
             supplementary_offset,
             supplementary_size,
-            f"Дополнительный заголовок диапазона {index}",
+            "range_supplement",
+            index=index,
         )
         supplementary_raw = data[
             supplementary_offset : supplementary_offset + supplementary_size
@@ -519,7 +506,7 @@ def _read_v3(path: Path, data: bytes) -> BrukerRawFile:
 
         data_offset = supplementary_offset + supplementary_size
         byte_count = point_count * datum_size
-        _validate_slice(data, data_offset, byte_count, f"Данные диапазона {index}")
+        _validate_slice(data, data_offset, byte_count, "range_data", index=index)
 
         channel_count = datum_size // 4
         values = np.frombuffer(
@@ -622,10 +609,7 @@ def _read_v3(path: Path, data: bytes) -> BrukerRawFile:
 
     trailing = data[offset:]
     if trailing and any(byte != 0 for byte in trailing):
-        raise ValueError(
-            f"После последнего диапазона осталось {len(trailing)} "
-            "ненулевых лишних байт."
-        )
+        raise XRDDataError("raw_trailing_bytes", count=len(trailing))
 
     return BrukerRawFile(
         path=path,
@@ -639,7 +623,7 @@ def _read_v3(path: Path, data: bytes) -> BrukerRawFile:
 
 
 def _read_v4(path: Path, data: bytes) -> BrukerRawFile:
-    _validate_slice(data, 0, 61, "Заголовок RAW v4")
+    _validate_slice(data, 0, 61, "v4_header")
 
     date = _text(data, 12, 12)
     time = _text(data, 24, 10)
@@ -653,35 +637,32 @@ def _read_v4(path: Path, data: bytes) -> BrukerRawFile:
     range_marker: int | None = None
 
     while offset < len(data):
-        _validate_slice(data, offset, 4, "Тип глобального сегмента RAW v4")
+        _validate_slice(data, offset, 4, "v4_segment_type")
         segment_type = _u32(data, offset)
         if segment_type in (0, 160):
             range_marker = segment_type
             break
 
-        _validate_slice(data, offset, 8, "Заголовок глобального сегмента RAW v4")
+        _validate_slice(data, offset, 8, "v4_segment_header")
         segment_size = _u32(data, offset + 4)
         if segment_size < 8:
-            raise ValueError(
-                f"Глобальный сегмент при смещении {offset}: "
-                f"недопустимая длина {segment_size}."
-            )
-        _validate_slice(
-            data, offset, segment_size, f"Глобальный сегмент при смещении {offset}"
-        )
+            raise XRDDataError("raw_segment_size", offset=offset, size=segment_size)
+        _validate_slice(data, offset, segment_size, "v4_segment", offset=offset)
         metadata["global_segments"].append(
             {"type": segment_type, "size": segment_size}
         )
 
         if segment_type == 10:
             if segment_size < 36:
-                raise ValueError("Сегмент VarInfo RAW v4 короче 36 байт.")
+                raise XRDDataError("raw_segment_short", segment="VarInfo", length=36)
             name = _text(data, offset + 12, 24)
             value = _text(data, offset + 36, segment_size - 36)
             metadata["variables"][name] = value
         elif segment_type == 30:
             if segment_size < 120:
-                raise ValueError("Сегмент HardwareConfiguration короче 120 байт.")
+                raise XRDDataError(
+                    "raw_segment_short", segment="HardwareConfiguration", length=120
+                )
             metadata.update(
                 {
                     "alpha_average": _f64(data, offset + 72),
@@ -694,7 +675,7 @@ def _read_v4(path: Path, data: bytes) -> BrukerRawFile:
             )
         elif segment_type == 60:
             if segment_size < 76:
-                raise ValueError("Сегмент DriveAlignment короче 76 байт.")
+                raise XRDDataError("raw_segment_short", segment="DriveAlignment", length=76)
             metadata["drive_alignments"].append(
                 {
                     "name": _text(data, offset + 12, 24),
@@ -718,13 +699,10 @@ def _read_v4(path: Path, data: bytes) -> BrukerRawFile:
 
     ranges: list[RawRange] = []
     while offset < len(data):
-        _validate_slice(data, offset, 160, f"Основной заголовок диапазона {len(ranges)}")
+        _validate_slice(data, offset, 160, "v4_range_header", index=len(ranges))
         range_marker = _u32(data, offset)
         if range_marker not in (0, 160):
-            raise ValueError(
-                f"При смещении {offset} ожидался диапазон RAW v4, "
-                f"получен сегмент типа {range_marker}."
-            )
+            raise XRDDataError("raw_not_range", offset=offset, marker=range_marker)
 
         index = len(ranges)
         scan_type = _text(data, offset + 32, 24) or "Unknown"
@@ -739,10 +717,7 @@ def _read_v4(path: Path, data: bytes) -> BrukerRawFile:
         extended_size = _u32(data, offset + 140)
 
         if datum_size == 0 or datum_size % 4:
-            raise ValueError(
-                f"Диапазон {index}: размер точки {datum_size} "
-                "не является положительным кратным float32."
-            )
+            raise XRDDataError("raw_datum_size", index=index, size=datum_size)
 
         extended_offset = offset + 160
         extended_end = extended_offset + extended_size
@@ -750,7 +725,8 @@ def _read_v4(path: Path, data: bytes) -> BrukerRawFile:
             data,
             extended_offset,
             extended_size,
-            f"Дополнительные заголовки диапазона {index}",
+            "range_supplements",
+            index=index,
         )
 
         drives: dict[str, float] = {}
@@ -759,15 +735,15 @@ def _read_v4(path: Path, data: bytes) -> BrukerRawFile:
         cursor = extended_offset
 
         while cursor < extended_end:
-            _validate_slice(
-                data, cursor, 8, f"Сегмент дополнительного заголовка диапазона {index}"
-            )
+            _validate_slice(data, cursor, 8, "range_supplement_segment", index=index)
             segment_type = _u32(data, cursor)
             segment_size = _u32(data, cursor + 4)
             if segment_size < 8 or cursor + segment_size > extended_end:
-                raise ValueError(
-                    f"Диапазон {index}: недопустимый дополнительный сегмент "
-                    f"типа {segment_type}, длина {segment_size}."
+                raise XRDDataError(
+                    "raw_extra_segment",
+                    index=index,
+                    segment_type=segment_type,
+                    size=segment_size,
                 )
 
             segment: dict[str, Any] = {
@@ -793,12 +769,12 @@ def _read_v4(path: Path, data: bytes) -> BrukerRawFile:
             cursor += segment_size
 
         if cursor != extended_end:
-            raise ValueError(f"Диапазон {index}: нарушена граница заголовков.")
+            raise XRDDataError("raw_header_boundary", index=index)
 
         channel_count = datum_size // 4
         data_offset = extended_end
         byte_count = point_count * datum_size
-        _validate_slice(data, data_offset, byte_count, f"Данные диапазона {index}")
+        _validate_slice(data, data_offset, byte_count, "range_data", index=index)
         values = np.frombuffer(
             data,
             dtype="<f4",
@@ -840,7 +816,7 @@ def _read_v4(path: Path, data: bytes) -> BrukerRawFile:
         offset = data_offset + byte_count
 
     if not ranges and range_marker is None:
-        raise ValueError("В RAW v4 не найдено ни одного измерительного диапазона.")
+        raise XRDDataError("raw_v4_empty")
 
     return BrukerRawFile(
         path=path,
@@ -977,29 +953,27 @@ def pole_grid(
     raw: BrukerRawFile, channel: int = 0
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Вернуть оси φ, χ и матрицу полюсной фигуры.
+    Return the φ and χ axes and the pole-figure intensity matrix.
 
-    Незаписанные элементы остаются NaN. Интерполяция не выполняется.
+    Unrecorded cells stay NaN; nothing is interpolated.
     """
     if not raw.is_pole_figure:
-        raise ValueError("Файл не распознан как полюсная фигура.")
+        raise XRDDataError("raw_not_pole_figure")
 
     nonempty = [scan for scan in raw.ranges if scan.point_count]
     if not nonempty:
-        raise ValueError("Во всех диапазонах отсутствуют точки.")
+        raise XRDDataError("raw_no_points")
     for scan in nonempty:
         if channel >= scan.channel_count:
-            raise ValueError(
-                f"Диапазон {scan.index}: отсутствует канал с номером {channel}."
-            )
+            raise XRDDataError("raw_missing_channel", index=scan.index, channel=channel)
 
     phi_start = nonempty[0].start_angle
     step = nonempty[0].step_size
     for scan in nonempty[1:]:
         if not np.isclose(scan.start_angle, phi_start):
-            raise ValueError("Начальные значения φ в диапазонах различаются.")
+            raise XRDDataError("raw_phi_start")
         if not np.isclose(scan.step_size, step):
-            raise ValueError("Шаг φ в диапазонах различается.")
+            raise XRDDataError("raw_phi_step")
 
     point_count = max(scan.point_count for scan in raw.ranges)
     phi = phi_start + step * np.arange(point_count)
@@ -1014,367 +988,11 @@ def pole_grid(
     return phi, chi[order], intensity[order]
 
 
-def export_csv(
-    raw: BrukerRawFile,
-    output: str | Path,
-    range_index: int | None = None,
-    channel: int = 0,
-) -> None:
-    """
-    Выгрузить данные в CSV.
-
-    Полюсная фигура без выбранного диапазона:
-        chi_deg, phi_deg, intensity
-
-    Один выбранный или единственный диапазон:
-        сканируемая ось и все измерительные каналы
-
-    Несколько остальных диапазонов:
-        range, x, intensity и начальные положения приводов
-    """
-    output = Path(output)
-    selected = _select_ranges(raw, range_index)
-
-    if raw.is_pole_figure and range_index is None:
-        phi, chi, intensity = pole_grid(raw, channel)
-        with output.open("w", newline="", encoding="utf-8") as handle:
-            writer = csv.writer(handle)
-            writer.writerow(["chi_deg", "phi_deg", "intensity"])
-            for row, chi_value in enumerate(chi):
-                valid = np.isfinite(intensity[row])
-                for phi_value, value in zip(phi[valid], intensity[row, valid]):
-                    writer.writerow((f"{chi_value:.12g}", f"{phi_value:.12g}", f"{value:.12g}"))
-        return
-
-    if len(selected) == 1:
-        scan = selected[0]
-        table = np.column_stack((scan.axis, scan.data))
-        axis_label = f"{scan.axis_name}_deg"
-        header = ",".join([axis_label, *scan.channel_names])
-        np.savetxt(
-            output,
-            table,
-            delimiter=",",
-            header=header,
-            comments="",
-            fmt="%.12g",
-        )
-        return
-
-    drive_names = sorted({name for scan in selected for name in scan.drives})
-    with output.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(
-            ["range", "scan_axis", "x", "intensity", *drive_names]
-        )
-        for scan in selected:
-            if channel >= scan.channel_count:
-                raise ValueError(
-                    f"Диапазон {scan.index}: отсутствует канал {channel}."
-                )
-            drive_coordinates = {
-                name: scan.coordinate(name) for name in drive_names
-            }
-            for point_index, (point, value) in enumerate(
-                zip(scan.axis, scan.data[:, channel])
-            ):
-                coordinates = [
-                    drive_coordinates[name][point_index]
-                    for name in drive_names
-                ]
-                writer.writerow(
-                    [
-                        scan.index,
-                        scan.axis_name,
-                        f"{point:.12g}",
-                        f"{value:.12g}",
-                        *[f"{coordinate:.12g}" for coordinate in coordinates],
-                    ]
-                )
-
-
-def plot_raw(
-    raw: BrukerRawFile,
-    output: str | Path | None = None,
-    range_index: int | None = None,
-    channel: int = 0,
-    logarithmic: bool = False,
-) -> None:
-    """Построить обычный скан либо полюсную фигуру."""
-    import matplotlib.pyplot as plt
-
-    if raw.is_pole_figure and range_index is None:
-        _plot_pole_figure(raw, output, channel, logarithmic)
-        return
-
-    selected = _select_ranges(raw, range_index)
-    figure, axis = plt.subplots(figsize=(8, 5))
-    for scan in selected:
-        if channel >= scan.channel_count:
-            raise ValueError(
-                f"Диапазон {scan.index}: отсутствует канал {channel}."
-            )
-        label = scan.scan_type if len(selected) == 1 else f"Диапазон {scan.index}"
-        axis.plot(scan.axis, scan.data[:, channel], label=label)
-
-    x_names = {scan.axis_name for scan in selected}
-    axis.set_xlabel(
-        f"{next(iter(x_names))}, °" if len(x_names) == 1 else "Координата скана"
-    )
-    axis.set_ylabel("Интенсивность, отсчёты")
-    axis.grid(alpha=0.25)
-    if logarithmic:
-        axis.set_yscale("log")
-    if len(selected) > 1:
-        axis.legend()
-    axis.set_title(raw.path.name)
-    figure.tight_layout()
-
-    if output is None:
-        plt.show()
-    else:
-        figure.savefig(output, dpi=200)
-        plt.close(figure)
-
-
-def _plot_pole_figure(
-    raw: BrukerRawFile,
-    output: str | Path | None,
-    channel: int,
-    logarithmic: bool,
-) -> None:
-    import matplotlib.pyplot as plt
-    from matplotlib.colors import LogNorm
-
-    phi, chi, intensity = pole_grid(raw, channel)
-    masked = np.ma.masked_invalid(intensity)
-    cmap = plt.get_cmap("turbo").copy()
-    cmap.set_bad("white")
-
-    norm = None
-    if logarithmic:
-        masked = np.ma.masked_less_equal(masked, 0)
-        positive = masked.compressed()
-        if positive.size == 0:
-            raise ValueError("Для логарифмической шкалы нет положительных значений.")
-        norm = LogNorm(vmin=max(1.0, positive.min()), vmax=positive.max())
-
-    figure, axis = plt.subplots(figsize=(8, 7), subplot_kw={"projection": "polar"})
-    mesh = axis.pcolormesh(
-        np.deg2rad(phi),
-        chi,
-        masked,
-        shading="auto",
-        cmap=cmap,
-        norm=norm,
-    )
-    axis.set_theta_zero_location("N")
-    axis.set_theta_direction(-1)
-    axis.set_ylim(0, np.nanmax(chi))
-    first = next(scan for scan in raw.ranges if scan.point_count)
-    axis.set_title(
-        f"{raw.path.name}\n2θ = {first.two_theta:g}°, θ = {first.theta:g}°"
-    )
-    axis.set_ylabel("χ, °")
-    figure.colorbar(mesh, ax=axis, pad=0.1, label="Интенсивность, отсчёты")
-    figure.tight_layout()
-
-    if output is None:
-        plt.show()
-    else:
-        figure.savefig(output, dpi=200)
-        plt.close(figure)
-
-
-def _select_ranges(
+def select_ranges(
     raw: BrukerRawFile, range_index: int | None
 ) -> list[RawRange]:
     if range_index is None:
         return raw.ranges
     if range_index < 0 or range_index >= len(raw.ranges):
-        raise ValueError(
-            f"Диапазон {range_index} отсутствует; допустимы номера "
-            f"0–{len(raw.ranges) - 1}."
-        )
+        raise XRDDataError("raw_no_range", index=range_index, last=len(raw.ranges) - 1)
     return [raw.ranges[range_index]]
-
-
-def print_summary(raw: BrukerRawFile) -> None:
-    metadata = raw.metadata
-    print(f"Файл: {raw.path}")
-    print(f"Формат: Siemens/Bruker {raw.magic} (RAW v{raw.version})")
-    print(f"Дата и время: {raw.date} {raw.time}")
-    if metadata.get("status"):
-        print(f"Состояние: {metadata['status']}")
-    if metadata.get("user"):
-        print(f"Пользователь: {metadata['user']}")
-    if metadata.get("site"):
-        print(f"Место: {metadata['site']}")
-    if metadata.get("creator"):
-        print(f"Создан: {metadata['creator']}")
-    if metadata.get("anode"):
-        wavelength = metadata.get("alpha1")
-        suffix = f"; Kα1 = {wavelength:g} Å" if wavelength is not None else ""
-        print(f"Анод: {metadata['anode']}{suffix}")
-    print(f"Диапазонов: {len(raw.ranges)}")
-    print(f"Тип измерения: {raw.measurement_type}")
-
-    if raw.is_pole_figure:
-        sizes = np.array([scan.point_count for scan in raw.ranges])
-        maximum = int(sizes.max(initial=0))
-        full = int(np.count_nonzero(sizes == maximum)) if maximum else 0
-        partial = int(np.count_nonzero((sizes > 0) & (sizes < maximum)))
-        empty = int(np.count_nonzero(sizes == 0))
-        first = next(scan for scan in raw.ranges if scan.point_count)
-        print(
-            f"Полных диапазонов: {full}; частичных: {partial}; "
-            f"пустых: {empty}; точек в полном диапазоне: {maximum}"
-        )
-        print(
-            f"2θ = {first.two_theta:g}°; θ = {first.theta:g}°; "
-            f"χ = {min(scan.chi for scan in raw.ranges):g}–"
-            f"{max(scan.chi for scan in raw.ranges):g}°"
-        )
-        print(
-            f"φ: начало {first.start_angle:g}°, шаг {first.step_size:g}°"
-        )
-        return
-
-    if raw.is_rsm:
-        nonempty = [scan for scan in raw.ranges if scan.point_count]
-        sizes = np.asarray([scan.point_count for scan in raw.ranges], dtype=int)
-        maximum = int(sizes.max(initial=0))
-        partial = int(np.count_nonzero((sizes > 0) & (sizes < maximum)))
-        empty = int(np.count_nonzero(sizes == 0))
-        two_theta = np.asarray(
-            [scan.drives["2Theta"] for scan in nonempty], dtype=float
-        )
-        print(
-            f"RSM: {len(nonempty)} записанных диапазонов; "
-            f"частичных: {partial}; пустых: {empty}; "
-            f"2Theta = {two_theta.min():g}–{two_theta.max():g}°"
-        )
-
-    shown = raw.ranges if len(raw.ranges) <= 10 else raw.ranges[:5] + raw.ranges[-2:]
-    for scan in shown:
-        end = float(scan.axis[-1]) if scan.point_count else scan.start_angle
-        channels = ", ".join(scan.channel_names) or "-"
-        print(
-            f"Диапазон {scan.index}: {scan.scan_type}; ось {scan.axis_name}; "
-            f"{scan.start_angle:g}–{end:g}°; шаг {scan.step_size:g}°; "
-            f"точек {scan.point_count}; каналы: {channels}"
-        )
-        fixed = [
-            f"{name}={value:g}°"
-            for name, value in scan.drives.items()
-            if name not in scan.scan_path.moving_drives and np.isfinite(value)
-        ]
-        if fixed:
-            print("  Постоянные координаты: " + "; ".join(fixed))
-    if len(raw.ranges) > len(shown):
-        print(f"  … пропущено диапазонов: {len(raw.ranges) - len(shown)}")
-
-
-def raw_metadata_report(raw: BrukerRawFile) -> dict[str, Any]:
-    """Build a JSON-ready diagnostic report without intensity arrays."""
-    ranges: list[dict[str, Any]] = []
-    for scan in raw.ranges:
-        ranges.append(
-            {
-                "index": scan.index,
-                "scan_type": scan.scan_type,
-                "axis_name": scan.axis_name,
-                "axis_start": float(scan.axis[0]) if scan.point_count else None,
-                "axis_end": float(scan.axis[-1]) if scan.point_count else None,
-                "point_count": int(scan.point_count),
-                "channel_count": int(scan.channel_count),
-                "channel_names": scan.channel_names,
-                "step_size": scan.step_size,
-                "time_per_step": scan.time_per_step,
-                "drives": scan.drives,
-                "generator_voltage": scan.generator_voltage,
-                "generator_current": scan.generator_current,
-                "wavelength": scan.wavelength,
-                "scan_path": {
-                    "primary_drive": scan.scan_path.primary_drive,
-                    "drive_steps": scan.scan_path.drive_steps,
-                    "source": scan.scan_path.source,
-                    "reason": scan.scan_path.reason,
-                },
-                "metadata": scan.metadata,
-            }
-        )
-    return {
-        "path": str(raw.path),
-        "version": raw.version,
-        "magic": raw.magic,
-        "date": raw.date,
-        "time": raw.time,
-        "measurement_type": raw.measurement_type,
-        "geometry": {
-            "kind": raw.geometry.kind,
-            "inner_drives": raw.geometry.inner_drives,
-            "outer_drives": raw.geometry.outer_drives,
-            "source": raw.geometry.source,
-            "reason": raw.geometry.reason,
-        },
-        "metadata": raw.metadata,
-        "ranges": ranges,
-    }
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Чтение Siemens/Bruker RAW v3 и RAW v4."
-    )
-    parser.add_argument("raw", type=Path, help="исходный файл .raw")
-    parser.add_argument("--csv", type=Path, help="выгрузить данные в CSV")
-    parser.add_argument(
-        "--plot",
-        nargs="?",
-        const="show",
-        help="показать график либо сохранить его в указанный PNG/PDF/SVG",
-    )
-    parser.add_argument(
-        "--range", type=int, dest="range_index", help="номер отдельного диапазона"
-    )
-    parser.add_argument(
-        "--channel", type=int, default=0, help="номер измерительного канала"
-    )
-    parser.add_argument(
-        "--log", action="store_true", help="логарифмическая шкала интенсивности"
-    )
-    parser.add_argument(
-        "--json",
-        type=Path,
-        dest="json_output",
-        help=(
-            "сохранить метаданные и исходные заголовки в JSON "
-            "без массивов интенсивности"
-        ),
-    )
-    args = parser.parse_args()
-
-    raw = read_bruker_raw(args.raw)
-    print_summary(raw)
-
-    if args.csv:
-        export_csv(raw, args.csv, args.range_index, args.channel)
-        print(f"CSV сохранён: {args.csv}")
-
-    if args.json_output:
-        args.json_output.write_text(
-            json.dumps(raw_metadata_report(raw), indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        print(f"JSON сохранён: {args.json_output}")
-
-    if args.plot:
-        output = None if args.plot == "show" else Path(args.plot)
-        plot_raw(raw, output, args.range_index, args.channel, args.log)
-        if output is not None:
-            print(f"График сохранён: {output}")
-
-
-if __name__ == "__main__":
-    main()
