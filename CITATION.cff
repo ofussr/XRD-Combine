@@ -12,3 +12,311 @@ version: 3.0.5
 date-released: 2026-12-14
 doi: 10.5281/zenodo.22809711
 license: MIT
+
+references:
+  - type: article
+    title: Automatic collection of powder data from photographs
+    authors:
+      - family-names: Sonneveld
+        given-names: E. J.
+      - family-names: Visser
+        given-names: J. W.
+    journal: Journal of Applied Crystallography
+    year: 1975
+    volume: 8
+    start: 1
+    doi: 10.1107/S0021889875009417
+    end: 7
+  - type: article
+    title: A fully automatic program for finding the unit cell from powder data
+    authors:
+      - family-names: Visser
+        given-names: J. W.
+    journal: Journal of Applied Crystallography
+    year: 1969
+    volume: 2
+    start: 89
+    doi: 10.1107/S0021889869006649
+    end: 95
+  - type: article
+    title: Indexing of powder diffraction patterns for low-symmetry lattices by the successive dichotomy method
+    authors:
+      - family-names: Boultif
+        given-names: A.
+      - family-names: Louër
+        given-names: D.
+    journal: Journal of Applied Crystallography
+    year: 1991
+    volume: 24
+    start: 987
+    doi: 10.1107/S0021889891006441
+    end: 993
+  - type: article
+    title: Powder pattern indexing with the dichotomy method
+    authors:
+      - family-names: Boultif
+        given-names: A.
+      - family-names: Louër
+        given-names: D.
+    journal: Journal of Applied Crystallography
+    year: 2004
+    volume: 37
+    start: 724
+    doi: 10.1107/S0021889804014876
+    end: 731
+  - type: article
+    title: A profile refinement method for nuclear and magnetic structures
+    authors:
+      - family-names: Rietveld
+        given-names: H. M.
+    journal: Journal of Applied Crystallography
+    year: 1969
+    volume: 2
+    start: 65
+    doi: 10.1107/S0021889869006558
+    end: 71
+  - type: article
+    title: Unit-cell refinement from powder diffraction scans
+    authors:
+      - family-names: Pawley
+        given-names: G. S.
+    journal: Journal of Applied Crystallography
+    year: 1981
+    volume: 14
+    start: 357
+    doi: 10.1107/S0021889881009618
+    end: 361
+  - type: article
+    title: Ab-initio structure determination of LiSbWO6 by X-ray powder diffraction
+    authors:
+      - family-names: Le Bail
+        given-names: A.
+      - family-names: Duroy
+        given-names: H.
+      - family-names: Fourquet
+        given-names: J. L.
+    journal: Materials Research Bulletin
+    year: 1988
+    volume: 23
+    start: 447
+    doi: 10.1016/0025-5408(88)90019-0
+    end: 452
+  - type: article
+    title: Quantitative phase analysis from neutron powder diffraction data using the Rietveld method
+    authors:
+      - family-names: Hill
+        given-names: R. J.
+      - family-names: Howard
+        given-names: C. J.
+    journal: Journal of Applied Crystallography
+    year: 1987
+    volume: 20
+    start: 467
+    doi: 10.1107/S0021889887086199
+    end: 474
+  - type: article
+    title: Choice of collimators for a crystal spectrometer for neutron diffraction
+    authors:
+      - family-names: Caglioti
+        given-names: G.
+      - family-names: Paoletti
+        given-names: A.
+      - family-names: Ricci
+        given-names: F. P.
+    journal: Nuclear Instruments
+    year: 1958
+    volume: 3
+    start: 223
+    doi: 10.1016/0369-643X(58)90029-X
+    end: 228
+  - type: article
+    title: A correction for powder diffraction peak asymmetry due to axial divergence
+    authors:
+      - family-names: Finger
+        given-names: L. W.
+      - family-names: Cox
+        given-names: D. E.
+      - family-names: Jephcoat
+        given-names: A. P.
+    journal: Journal of Applied Crystallography
+    year: 1994
+    volume: 27
+    start: 892
+    doi: 10.1107/S0021889894004218
+    end: 900
+  - type: article
+    title: Phenomenological model of anisotropic peak broadening in powder diffraction
+    authors:
+      - family-names: Stephens
+        given-names: P. W.
+    journal: Journal of Applied Crystallography
+    year: 1999
+    volume: 32
+    start: 281
+    doi: 10.1107/S0021889898006001
+    end: 289
+  - type: article
+    title: 'Correction of intensities for preferred orientation in powder diffractometry: application of the March model'
+    authors:
+      - family-names: Dollase
+        given-names: W. A.
+    journal: Journal of Applied Crystallography
+    year: 1986
+    volume: 19
+    start: 267
+    doi: 10.1107/S0021889886089458
+    end: 272
+  - type: book
+    title: International Tables for Crystallography
+    entry: 'Chapter 4.6: Powder dictionary (pdCIF)'
+    authors:
+      - family-names: Toby
+        given-names: B. H.
+      - family-names: Hester
+        given-names: J. R.
+      - family-names: Rowles
+        given-names: M. R.
+    year: 2026
+    volume: G
+    doi: 10.1107/97809553602060001015
+  - type: article
+    title: 'pdCIFplotter: visualizing powder diffraction data in pdCIF format'
+    authors:
+      - family-names: Rowles
+        given-names: M. R.
+    journal: Journal of Applied Crystallography
+    year: 2022
+    volume: 55
+    start: 631
+    doi: 10.1107/S1600576722003478
+    end: 637
+  - type: article
+    title: 'Outcomes of the International Union of Crystallography Commission on Powder Diffraction Round Robin on Quantitative Phase Analysis: samples 1a to 1h'
+    authors:
+      - family-names: Madsen
+        given-names: I. C.
+      - family-names: Scarlett
+        given-names: N. V. Y.
+      - family-names: Cranswick
+        given-names: L. M. D.
+      - family-names: Lwin
+        given-names: T.
+    journal: Journal of Applied Crystallography
+    year: 2001
+    volume: 34
+    start: 409
+    doi: 10.1107/S0021889801007476
+    end: 426
+  - type: article
+    title: 'Dara: Automated Multiple-Hypothesis Phase Identification and Refinement from Powder X-ray Diffraction'
+    authors:
+      - family-names: Fei
+        given-names: Y.
+      - family-names: McDermott
+        given-names: M. J.
+      - family-names: Rom
+        given-names: C. L.
+      - family-names: Wang
+        given-names: S.
+      - family-names: Ceder
+        given-names: G.
+    journal: Chemistry of Materials
+    year: 2026
+    volume: 38
+    start: 1364
+    doi: 10.1021/acs.chemmater.5c02820
+    end: 1376
+  - type: data
+    title: 'Supplementary Data for "Dara: Automated multiple-hypothesis phase identification and refinement from powder X-ray diffraction"'
+    authors:
+      - family-names: Fei
+        given-names: Y.
+      - family-names: McDermott
+        given-names: M.
+      - family-names: Rom
+        given-names: C.
+      - family-names: Wang
+        given-names: S.
+      - family-names: Ceder
+        given-names: G.
+    version: v1
+    publisher:
+      name: Zenodo
+    doi: 10.5281/zenodo.17410051
+    year: 2025
+  - type: article
+    title: 'opXRD: Open Experimental Powder X-Ray Diffraction Database'
+    authors:
+      - family-names: Hollarek
+        given-names: Daniel
+      - family-names: Schopmans
+        given-names: Henrik
+      - family-names: Östreicher
+        given-names: Jona
+      - family-names: Teufel
+        given-names: Jonas
+      - family-names: Cao
+        given-names: Bin
+      - family-names: Alwen
+        given-names: Adie
+      - family-names: Schweidler
+        given-names: Simon
+      - family-names: Singh
+        given-names: Mriganka
+      - family-names: Kodalle
+        given-names: Tim
+      - family-names: Hu
+        given-names: Hanlin
+      - family-names: Heymans
+        given-names: Gregoire
+      - family-names: Abdelsamie
+        given-names: Maged
+      - family-names: Hardiagon
+        given-names: Arthur
+      - family-names: Wieczorek
+        given-names: Alexander
+      - family-names: Zhuk
+        given-names: Siarhei
+      - family-names: Schwaiger
+        given-names: Ruth
+      - family-names: Siol
+        given-names: Sebastian
+      - family-names: Coudert
+        given-names: François-Xavier
+      - family-names: Wolf
+        given-names: Moritz
+      - family-names: Sutter-Fella
+        given-names: Carolin M.
+      - family-names: Breitung
+        given-names: Ben
+      - family-names: Hodge
+        given-names: Andrea M.
+      - family-names: Zhang
+        given-names: Tong-yi
+      - family-names: Friederich
+        given-names: Pascal
+    journal: Advanced Intelligent Discovery
+    year: 2026
+    volume: 2
+    start: e202500044
+    doi: 10.1002/aidi.202500044
+  - type: data
+    title: 'opXRD: Open Experimental Powder X-ray Diffraction Database'
+    authors:
+      - family-names: Hollarek
+        given-names: D.
+      - family-names: Friederich
+        given-names: P.
+    version: v11
+    publisher:
+      name: Zenodo
+    doi: 10.5281/zenodo.15298026
+    year: 2025
+  - type: data
+    title: Diffraction Data for SRM 660c
+    authors:
+      - name: National Institute of Standards and Technology
+    version: v1.0.1
+    publisher:
+      name: NIST Public Data Repository
+    doi: 10.18434/mds2-2315
