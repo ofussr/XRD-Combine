@@ -79,6 +79,7 @@ from .session_actions import SessionActions
 from .saved_records import PreservedTab, SavedRecordsDialog, saved_records
 from .file_drop import SourceFileDrop
 from .import_messages import import_warning_messages, import_error_text
+from .new_year_overlay import NewYearOverlay
 
 
 class _LogoInput(QObject):
@@ -434,6 +435,7 @@ class MainWindow(SessionActions, QMainWindow):
         )
         body.addWidget(self.project_splitter, 1)
 
+        NewYearOverlay(central)
         if install:
             self.setCentralWidget(central)
         return central

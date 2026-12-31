@@ -20,6 +20,9 @@ runtime_files = (
     "startup_splash.png",
 )
 datas = [(str(resources / name), ".") for name in runtime_files]
+for name in ("new_year_trees.png", "new_year_ded_moroz.png"):
+    if (resources / name).is_file():
+        datas.append((str(resources / name), "."))
 datas += [
     (str(project / "xrd_workbench" / "pivo.json"), "."),
     (str(project / "LICENSE"), "."),
